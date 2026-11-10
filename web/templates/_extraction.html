@@ -1,0 +1,97 @@
+{# Block "Извлечено" of a post; the HTMX target is #extraction-<post id>. #}
+{% macro quote_line(item) %}
+{% if item.get("quote") %}
+<blockquote>«{{ item.quote }}»{% if item.get("quote_ok") is sameas false %} <span class="status fail">цитата не найдена</span>{% endif %}</blockquote>
+{% endif %}
+{% endmacro %}
+{% set target = "#extraction-" ~ post.id %}
+<div class="extraction">
+{% if message %}<p class="status ok">{{ message }}</p>{% endif %}
+{% if error %}<p class="status fail">{{ error }}</p>{% endif %}
+
+{% if ex is none %}
+<p><b>Извлечения нет.</b> {{ status_hint }}</p>
+{% else %}
+<p class="meta">
+  снимок промпта: <code>{{ ex.snapshot_hash[:8] }}</code>
+  · модель: {{ ex.model }}
+  · цена: {{ ex.cost_usd|usd }}
+  · найденных цитат: {% if ex.quote_ok_share is not none %}{{ (ex.quote_ok_share * 100)|round|int }}%{% else %}—{% endif %}
+  · {{ ex.created_at|local_dt }}
+  {% if ex.review == "ok" %}· отметка: <b>верно</b>{% elif ex.review == "wrong" %}· отметка: <b>ошибка</b>{% if ex.review_note %} — {{ ex.review_note }}{% endif %}{% endif %}
+</p>
+{% if data.get("skip") %}<p>Модель пропустила пост{% if data.get("skip_reason") %}: {{ data.skip_reason }}{% endif %}.</p>{% endif %}
+<p><b>Итог:</b> {{ data.get("summary") or "—" }}</p>
+<p><b>Темы:</b> {{ (data.get("topics") or [])|join(", ") or "—" }}
+  · <b>Страны:</b> {{ (data.get("countries") or [])|join(", ") or "—" }}</p>
+{% if data.get("entities") %}<p><b>Имена:</b> {{ data.entities|join(", ") }}</p>{% endif %}
+
+{% set claims = (data.get("claims") or [])|rejectattr("kind", "equalto", "forecast")|list %}
+{% set forecasts = (data.get("claims") or [])|selectattr("kind", "equalto", "forecast")|list %}
+
+<h4>Утверждения</h4>
+{% for c in claims %}
+<div class="item">
+  <b>{{ kind_labels.get(c.kind, c.kind) }}</b>{% if c.get("confidence") is not none %} (уверенность {{ c.confidence }}){% endif %}: {{ c.text }}
+  {{ quote_line(c) }}
+</div>
+{% else %}<p>—</p>{% endfor %}
+
+<h4>Прогнозы</h4>
+{% for c in forecasts %}
+{% set fc = c.get("forecast") or {} %}
+<div class="item">
+  {{ c.text }}
+  <div class="meta">
+    срок: {{ fc.get("deadline_text") or fc.get("deadline") or "не указан" }}{% if fc.get("deadline") and fc.get("deadline_text") %} ({{ fc.deadline }}){% endif %}
+    · вероятность: {% set p = probabilities.get(c.id) %}{% if p is not none %}{{ (p * 100)|round|int }}%{% else %}—{% endif %}
+    · уверенность {{ c.get("confidence", "—") }}
+    {% if fc.get("criterion") %}· критерий: {{ fc.criterion }}{% endif %}
+  </div>
+  {{ quote_line(c) }}
+</div>
+{% else %}<p>—</p>{% endfor %}
+
+<h4>Цифры</h4>
+{% for n in data.get("numbers") or [] %}
+<div class="item">
+  {{ n.get("metric") or "—" }}{% if n.get("country") %} ({{ n.country }}){% endif %}{% if n.get("period") %}, {{ n.period }}{% endif %}:
+  <b>{{ n.get("value") if n.get("value") is not none else "—" }}</b> {{ n.get("unit") or "" }}
+  {% if n.get("cited_source") %}<span class="meta">· источник: {{ n.cited_source }}</span>{% endif %}
+  {{ quote_line(n) }}
+</div>
+{% else %}<p>—</p>{% endfor %}
+
+<h4>События</h4>
+{% for e in data.get("events") or [] %}
+<div class="item">
+  {{ e.get("who") }} — {{ e.get("action") }}{% if e.get("whom") %} → {{ e.whom }}{% endif %}{% if e.get("place") %}, {{ e.place }}{% endif %}{% if e.get("event_date") %} <span class="meta">({{ e.event_date }})</span>{% endif %}
+  {{ quote_line(e) }}
+</div>
+{% else %}<p>—</p>{% endfor %}
+
+<form hx-post="/posts/{{ post.id }}/review" hx-target="{{ target }}" hx-swap="innerHTML" class="review">
+  <button type="submit" name="review" value="ok">Верно</button>
+  <input type="text" name="comment" maxlength="{{ comment_limit }}" placeholder="Комментарий к ошибке" size="40">
+  <button type="submit" name="review" value="wrong">Ошибка</button>
+</form>
+{% endif %}
+
+{% if metric_values %}
+<h4>Метрики</h4>
+<ul class="metric-values">
+{% for name, type, value in metric_values %}
+  <li>{{ name }}: <b>{{ value|metric_value(type) }}</b></li>
+{% endfor %}
+</ul>
+{% endif %}
+
+{% if can_reextract %}
+<form hx-post="/posts/{{ post.id }}/reextract" hx-target="{{ target }}" hx-swap="innerHTML"
+      hx-indicator="#reextract-wait-{{ post.id }}" hx-disabled-elt="find button"
+      hx-confirm="Извлечь заново? Это платный вызов DeepSeek." class="review">
+  <button type="submit">Извлечь заново (≈ {{ estimate|usd }})</button>
+  <span id="reextract-wait-{{ post.id }}" class="htmx-indicator">идёт извлечение…</span>
+</form>
+{% endif %}
+</div>

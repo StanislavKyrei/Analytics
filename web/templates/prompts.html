@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}Промпты — geo-analytics{% endblock %}
+{% block content %}
+<h1>Промпты</h1>
+<p class="hint">Активная версия читается при каждом вызове модели: новая активная версия действует на следующие вызовы. Старые версии не удаляются.</p>
+
+{% for s in sections %}
+{% include "_prompt_versions.html" %}
+{% endfor %}
+{% endblock %}

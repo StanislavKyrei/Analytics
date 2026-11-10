@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Новая версия — {{ label }} — geo-analytics{% endblock %}
+{% block content %}
+<p><a href="/prompts">← Промпты</a></p>
+<h1>Новая версия: {{ label }}</h1>
+
+{% if error %}<p class="status fail">{{ error }}</p>{% endif %}
+{% if has_active %}
+<p class="hint">В поле — текст активной версии. Новая версия создаётся неактивной: включить её можно на странице «Промпты».</p>
+{% else %}
+<p class="hint">У этого типа ещё нет версий — введите текст с нуля. Новая версия создаётся неактивной.</p>
+{% endif %}
+
+<form method="post" action="/prompts/{{ kind }}" class="stack">
+  <label>Текст промпта
+    <textarea name="text" rows="24" class="wide" required>{{ form.text }}</textarea>
+  </label>
+  <label>Заметка (что изменено, необязательно)
+    <input type="text" name="note" value="{{ form.note }}">
+  </label>
+  <button type="submit">Создать версию</button>
+</form>
+{% endblock %}

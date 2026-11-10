@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}{{ ch.title or "Канал" }} — geo-analytics{% endblock %}
+{% block content %}
+<p><a href="/channels">← Все каналы</a></p>
+<h1>{{ ch.title or ("@" ~ ch.username if ch.username else "(без названия)") }}</h1>
+<dl class="info">
+  <dt>Username</dt><dd>{% if ch.username %}@{{ ch.username }}{% else %}—{% endif %}</dd>
+  <dt>Описание</dt><dd class="text">{{ ch.description or "—" }}</dd>
+  <dt>Статус</dt><dd>{{ status_label(ch.status) }}</dd>
+</dl>
+
+{% include "_channel_review.html" %}
+{% endblock %}

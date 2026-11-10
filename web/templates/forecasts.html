@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block title %}Прогнозы — geo-analytics{% endblock %}
+{% block content %}
+<h1>Прогнозы</h1>
+
+<p>
+  {% for key, (title, _fixed) in tabs.items() %}
+  {% if key == tab %}<strong>{{ title }}{% if key == "due" %} ({{ due_count }}){% endif %}</strong>{% else %}<a href="{{ tab_urls[key] }}">{{ title }}{% if key == "due" %} ({{ due_count }}){% endif %}</a>{% endif %}{% if not loop.last %} · {% endif %}
+  {% endfor %}
+</p>
+
+{% if tab == "rating" %}
+<table>
+  <thead>
+    <tr>
+      <th>Канал</th><th class="num">n</th><th class="num">Brier</th>
+      <th class="num">Сглаженный</th><th class="num">Доля сбывшихся</th>
+    </tr>
+  </thead>
+  <tbody>
+  {% for r in ratings %}
+    <tr>
+      <td><a href="/channels/{{ r.channel_id }}">{% if r.username %}@{{ r.username }}{% else %}канал {{ r.channel_id }}{% endif %}</a></td>
+      <td class="num">{{ r.n }}</td>
+      {% if r.shown %}
+      <td class="num">{{ "%.3f"|format(r.brier) }}</td>
+      <td class="num">{{ "%.3f"|format(r.smoothed) }}</td>
+      <td class="num">{{ (r.hit_share * 100)|round|int }}%</td>
+      {% else %}
+      <td class="num hint" colspan="3">мало данных (n &lt; {{ min_rated }})</td>
+      {% endif %}
+    </tr>
+  {% else %}
+    <tr><td colspan="5">Исходов пока нет.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+<p class="hint">Точность высказанных прогнозов, а не предсказательная сила. Brier: чем меньше, тем точнее. Сглаженный — Brier, подтянутый к среднему по каналам.</p>
+{% else %}
+<form method="get" action="/forecasts" class="filters">
+  <input type="hidden" name="tab" value="{{ tab }}">
+  <label>Канал
+    <select name="channel_id">
+      <option value="">— все —</option>
+      {% for c in channels %}
+      <option value="{{ c.id }}"{% if channel_id == c.id %} selected{% endif %}>{{ ("@" ~ c.username) if c.username else (c.title or ("канал " ~ c.id)) }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  {% if tab == "all" %}
+  <label>Статус
+    <select name="status">
+      <option value="">— любой —</option>
+      {% for key, label in status_labels.items() %}
+      <option value="{{ key }}"{% if status == key %} selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  {% endif %}
+  <button type="submit">Показать</button>
+</form>
+
+{% if tab == "due" %}
+<p class="hint">Срок прогноза прошёл, исхода нет: отметьте, сбылся ли он. «Аннулировать» — прогноз нельзя проверить, он не попадёт в рейтинг.</p>
+{% elif tab == "unverifiable" %}
+<p class="hint">У этих прогнозов нет срока, поэтому они сами не попадают в «К проверке».</p>
+{% endif %}
+<p class="hint">Найдено: {{ total }}</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>Прогноз</th><th class="num">Вероятность</th><th>Срок</th><th>Канал</th>
+      <th>Источник</th><th>Статус</th><th></th>
+    </tr>
+  </thead>
+  <tbody>
+  {% for r in rows %}
+    {% include "_forecast_row.html" %}
+  {% else %}
+    <tr><td colspan="7">Прогнозов нет.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+<p class="pager">
+  {% if prev_url %}<a href="{{ prev_url }}">← назад</a>{% endif %}
+  {% if next_url %}<a href="{{ next_url }}">дальше →</a>{% endif %}
+</p>
+{% endif %}
+{% endblock %}

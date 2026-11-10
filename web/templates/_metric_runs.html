@@ -1,0 +1,83 @@
+{# Recompute over history. runs_view: "section" (form + table), "confirm" (estimate + button), "list" (table). #}
+{% macro confirm_block() %}
+<span id="run-confirm">
+{% if error %}
+  <span class="status fail">{{ error }}</span>
+{% elif run_n_posts == 0 %}
+  <button type="submit" disabled>Подтвердить и запустить</button>
+  <span class="meta">Нечего считать: у всех подходящих постов уже есть значение.</span>
+{% else %}
+  <span class="meta">К пересчёту: {{ run_n_text }}, ≈ {{ run_estimate|usd }}
+    (цена по средней стоимости metric_run; без данных — запасная).</span>
+  <button type="submit">Подтвердить и запустить</button>
+{% endif %}
+</span>
+{% endmacro %}
+
+{% macro runs_table() %}
+<div id="metric-runs"{% if polling %} hx-get="/metrics/{{ m.id }}/runs" hx-trigger="every 5s" hx-swap="outerHTML"{% endif %}>
+{% if error and runs_view == "list" %}
+  <p class="status fail">{{ error }}</p>
+{% endif %}
+{% if run_rows %}
+  <table>
+    <thead>
+      <tr><th>Создан</th><th>Каналы</th><th>С даты</th><th class="num">Версия</th><th>Статус</th>
+        <th>Прогресс</th><th class="num">Цена</th><th></th></tr>
+    </thead>
+    <tbody>
+    {% for r in run_rows %}
+      <tr id="run-{{ r.run.id }}">
+        <td>{{ r.run.created_at|local_dt }}</td>
+        <td>{{ r.channels }}</td>
+        <td>{{ r.since }}</td>
+        <td class="num">{{ r.run.metric_version }}</td>
+        <td>{{ r.status }}</td>
+        <td><progress max="100" value="{{ r.percent }}"></progress>
+          {{ r.run.done }} / {{ r.run.total }} ({{ r.percent }}%)</td>
+        <td class="num">{{ r.run.cost_usd|usd }}</td>
+        <td>
+          {% if r.can_stop %}
+          <form method="post" action="/metrics/{{ m.id }}/runs/{{ r.run.id }}/stop" class="inline"
+                hx-post="/metrics/{{ m.id }}/runs/{{ r.run.id }}/stop" hx-target="#metric-runs"
+                hx-swap="outerHTML">
+            <button type="submit">Остановить</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+{% else %}
+  <p class="meta">Запусков пока не было.</p>
+{% endif %}
+</div>
+{% endmacro %}
+
+{% if runs_view == "section" %}
+<div id="metric-run-section">
+  <p class="meta">Значения метрики (текущая версия {{ m.version }}) считаются для уже разобранных постов
+    в фоне, воркером; это платные вызовы DeepSeek. Ни один канал не отмечен — все каналы.</p>
+  <form hx-post="/metrics/{{ m.id }}/runs" hx-target="#metric-runs" hx-swap="outerHTML">
+    <div hx-get="/metrics/{{ m.id }}/runs/estimate" hx-trigger="change" hx-include="closest form"
+         hx-target="#run-confirm" hx-swap="outerHTML">
+      <fieldset>
+        <legend>Каналы</legend>
+        {% for ch in run_channels %}
+        <label class="inline"><input type="checkbox" name="channels" value="{{ ch.id }}">
+          {{ ch.title or ch.username or ch.id }}</label>
+        {% endfor %}
+      </fieldset>
+      <label>С даты <input type="date" name="since" value="{{ run_since }}"></label>
+      <span class="meta">необязательно; пусто — вся история</span>
+    </div>
+    {{ confirm_block() }}
+  </form>
+  {{ runs_table() }}
+</div>
+{% elif runs_view == "confirm" %}
+{{ confirm_block() }}
+{% else %}
+{{ runs_table() }}
+{% endif %}

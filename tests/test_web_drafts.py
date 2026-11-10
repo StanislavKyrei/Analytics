@@ -1,0 +1,330 @@
+"""Admin "Редакция": make a draft from a story, edit, approve, publish (bot is a fake)."""
+
+import pytest
+from sqlalchemy import func, select
+
+from core.bot import BotError
+from core.db.models import Draft, LlmUsage, Prompt
+from core.drafts import MAX_TEXT
+from core.llm_gateway import BudgetExceeded, LLMError, PeakHoursDeferred
+from tests.test_web_digests import (
+    SETTINGS,
+    FakeLLM,
+    client,  # noqa: F401  (fixture)
+    make_channel,
+    make_digest,
+    make_post,
+    story,
+    use_llm,
+)
+from web.app import app
+from web.deps import get_app_settings, get_sender
+
+
+class FakeSender:
+    def __init__(self, result=777, error=None):
+        self.result = result
+        self.error = error
+        self.calls: list[tuple] = []
+
+    def __call__(self, chat_id, text, **kwargs):
+        self.calls.append((chat_id, text))
+        if self.error:
+            raise self.error
+        return self.result
+
+
+def use_sender(sender) -> None:
+    app.dependency_overrides[get_sender] = lambda: sender
+
+
+def configure_chat(chat_id="-1001") -> None:
+    settings = SETTINGS.model_copy(update={"publish_chat_id": chat_id})
+    app.dependency_overrides[get_app_settings] = lambda: settings
+
+
+@pytest.fixture
+def ready(db):
+    if db.scalar(select(Prompt).where(Prompt.kind == "draft", Prompt.is_active)) is None:
+        db.add(Prompt(kind="draft", version=9001, text="ПРОМПТ ЧЕРНОВИКА", is_active=True))
+        db.flush()
+    return db
+
+
+@pytest.fixture
+def digest(ready):
+    channel = make_channel(ready, 1)
+    post = make_post(ready, channel, 11)
+    result = make_digest(
+        ready,
+        [
+            story(
+                "oil",
+                [{"channel_id": channel.id, "post_ids": [post.id], "text": "Нефть дорожает"}],
+            )
+        ],
+    )
+    ready.commit()
+    return result
+
+
+def make_draft(db, digest, status="draft", text="Текст поста", **kw) -> Draft:
+    draft = Draft(digest_id=digest.id, story_key="oil", text=text, status=status, **kw)
+    db.add(draft)
+    db.flush()
+    db.commit()  # the routes roll back on errors: keep the setup
+    return draft
+
+
+HX = {"HX-Request": "true"}
+
+
+# --- digest page button and menu ---
+
+
+def test_digest_page_has_draft_button_with_estimate(client, digest):  # noqa: F811
+    text = client.get(f"/digests/{digest.id}").text
+    assert f'hx-post="/digests/{digest.id}/stories/oil/draft"' in text
+    assert "Черновик поста (≈ $" in text
+
+
+def test_menu_has_editorial(client):  # noqa: F811
+    response = client.get("/drafts")
+    assert response.status_code == 200
+    assert 'href="/drafts"' in response.text and "Редакция" in response.text
+    assert "Черновиков пока нет" in response.text
+
+
+# --- creation ---
+
+
+def test_create_from_story(client, db, digest):  # noqa: F811
+    llm = FakeLLM({"text": "Готовый пост про нефть"})
+    use_llm(llm)
+
+    response = client.post(f"/digests/{digest.id}/stories/oil/draft")
+
+    assert response.status_code == 303
+    draft = db.scalars(select(Draft)).one()
+    assert response.headers["location"] == f"/drafts/{draft.id}"
+    assert (draft.digest_id, draft.story_key, draft.status) == (digest.id, "oil", "draft")
+    assert draft.text == "Готовый пост про нефть"
+    assert len(llm.calls) == 1 and llm.calls[0]["purpose"] == "draft"
+
+
+def test_create_htmx_redirect(client, db, digest):  # noqa: F811
+    use_llm(FakeLLM({"text": "Пост"}))
+    response = client.post(f"/digests/{digest.id}/stories/oil/draft", headers=HX)
+    draft = db.scalars(select(Draft)).one()
+    assert response.status_code == 200
+    assert response.headers["HX-Redirect"] == f"/drafts/{draft.id}"
+
+
+@pytest.mark.parametrize(
+    ("error", "text"),
+    [
+        (BudgetExceeded("x"), "лимит"),
+        (PeakHoursDeferred("x"), "часы пик"),
+        (LLMError("сбой"), "Ошибка обращения к DeepSeek: сбой"),
+    ],
+)
+def test_create_llm_errors_are_400(client, db, digest, error, text):  # noqa: F811
+    use_llm(FakeLLM(error))
+    response = client.post(f"/digests/{digest.id}/stories/oil/draft")
+    assert response.status_code == 400
+    assert text in response.text
+    assert db.scalar(select(func.count()).select_from(Draft)) == 0
+
+
+def test_create_unusable_answer_is_400(client, db, digest):  # noqa: F811
+    use_llm(FakeLLM({"text": ""}, {"nope": 1}))
+    response = client.post(f"/digests/{digest.id}/stories/oil/draft")
+    assert response.status_code == 400
+    assert "Не удалось получить черновик" in response.text
+    assert db.scalar(select(func.count()).select_from(Draft)) == 0
+
+
+def test_create_unknown_story_and_digest(client, digest):  # noqa: F811
+    llm = FakeLLM()
+    use_llm(llm)
+    response = client.post(f"/digests/{digest.id}/stories/nope/draft")
+    assert response.status_code == 400 and "нет сюжета" in response.text
+    assert client.post("/digests/999999/stories/oil/draft").status_code == 404
+    assert llm.calls == []
+
+
+# --- list and editor ---
+
+
+def test_list_shows_status_title_and_links(client, db, digest):  # noqa: F811
+    d1 = make_draft(db, digest)
+    make_draft(db, digest, status="approved")
+    d3 = make_draft(db, digest, status="published", published_msg_id=5)
+    d3.story_key = "gone"
+    db.flush()
+
+    text = client.get("/drafts").text
+
+    assert "черновик" in text and "одобрен" in text and "опубликован" in text
+    assert "Сюжет oil" in text  # title from the digest
+    assert "gone" in text  # key when the story is not found
+    assert f'href="/drafts/{d1.id}"' in text and f'href="/digests/{digest.id}"' in text
+
+
+def test_editor_shows_text_and_actions(client, db, digest):  # noqa: F811
+    draft = make_draft(db, digest, text="Строка 1\n<b>строка 2</b>")
+    text = client.get(f"/drafts/{draft.id}").text
+    assert "Строка 1" in text and "&lt;b&gt;строка 2&lt;/b&gt;" in text
+    assert "<b>строка 2</b>" not in text
+    assert 'hx-confirm="Опубликовать в канал?"' in text
+    assert "Сначала одобрите черновик" in text  # publish disabled for a draft
+
+
+def test_editor_unknown_is_404(client):  # noqa: F811
+    assert client.get("/drafts/999999").status_code == 404
+    assert client.post("/drafts/999999/save", data={"text": "x"}).status_code == 404
+    assert client.post("/drafts/999999/approve").status_code == 404
+    assert client.post("/drafts/999999/publish").status_code == 404
+    assert client.post("/drafts/999999/preview", data={"text": "x"}).status_code == 404
+
+
+def test_publish_button_needs_chat_id(client, db, digest):  # noqa: F811
+    draft = make_draft(db, digest, status="approved")
+    assert "Задайте PUBLISH_CHAT_ID в .env" in client.get(f"/drafts/{draft.id}").text
+    configure_chat()
+    text = client.get(f"/drafts/{draft.id}").text
+    assert "Задайте PUBLISH_CHAT_ID" not in text
+    assert "Сначала одобрите" not in text
+
+
+def test_preview_escapes_text_and_counts(client, db, digest):  # noqa: F811
+    draft = make_draft(db, digest)
+    response = client.post(
+        f"/drafts/{draft.id}/preview", data={"text": "<script>alert(1)</script>\nвторая"}
+    )
+    assert response.status_code == 200
+    assert "<script>" not in response.text
+    assert "&lt;script&gt;" in response.text and "вторая" in response.text
+    assert f"из {MAX_TEXT}" in response.text
+    assert "слишком длинный" not in response.text
+
+    long = client.post(f"/drafts/{draft.id}/preview", data={"text": "а" * (MAX_TEXT + 1)})
+    assert "слишком длинный" in long.text
+    db.refresh(draft)
+    assert draft.text == "Текст поста"  # preview saves nothing
+
+
+# --- edit, approve ---
+
+
+def test_save_edit(client, db, digest):  # noqa: F811
+    draft = make_draft(db, digest)
+    response = client.post(f"/drafts/{draft.id}/save", data={"text": "  Новый текст  "})
+    assert response.status_code == 303
+    assert response.headers["location"] == f"/drafts/{draft.id}?notice=saved"
+    db.refresh(draft)
+    assert (draft.text, draft.status) == ("Новый текст", "draft")
+
+
+@pytest.mark.parametrize("text", ["", "   ", "а" * (MAX_TEXT + 1)])
+def test_save_invalid_is_400(client, db, digest, text):  # noqa: F811
+    draft = make_draft(db, digest)
+    response = client.post(f"/drafts/{draft.id}/save", data={"text": text})
+    assert response.status_code == 400 and "status fail" in response.text
+    db.refresh(draft)
+    assert draft.text == "Текст поста"
+
+
+def test_approve_then_edit_returns_to_draft(client, db, digest):  # noqa: F811
+    draft = make_draft(db, digest)
+    response = client.post(f"/drafts/{draft.id}/approve", headers=HX)
+    assert response.status_code == 200
+    assert response.headers["HX-Redirect"] == f"/drafts/{draft.id}?notice=approved"
+    db.refresh(draft)
+    assert draft.status == "approved"
+    assert "Черновик одобрен" in client.get(f"/drafts/{draft.id}?notice=approved").text
+
+    response = client.post(f"/drafts/{draft.id}/save", data={"text": "Правка"})
+    assert response.headers["location"].endswith("notice=reverted")
+    db.refresh(draft)
+    assert (draft.text, draft.status) == ("Правка", "draft")
+    page = client.get(f"/drafts/{draft.id}?notice=reverted").text
+    assert "Одобрение снято" in page
+    assert "zzz" not in client.get(f"/drafts/{draft.id}?notice=zzz").text
+
+
+def test_approve_twice_is_400(client, db, digest):  # noqa: F811
+    draft = make_draft(db, digest, status="approved")
+    response = client.post(f"/drafts/{draft.id}/approve")
+    assert response.status_code == 400 and "уже одобрен" in response.text
+
+
+# --- publish ---
+
+
+def test_publish_approved(client, db, digest):  # noqa: F811
+    draft = make_draft(db, digest, status="approved", text="Пост к публикации")
+    sender = FakeSender(result=4242)
+    use_sender(sender)
+    configure_chat("-1001")
+
+    response = client.post(f"/drafts/{draft.id}/publish", headers=HX)
+
+    assert response.status_code == 200
+    assert response.headers["HX-Redirect"] == f"/drafts/{draft.id}?notice=published"
+    assert sender.calls == [("-1001", "Пост к публикации")]
+    db.refresh(draft)
+    assert (draft.status, draft.published_msg_id) == ("published", 4242)
+
+    page = client.get(f"/drafts/{draft.id}").text
+    assert "4242" in page and "<textarea" not in page  # read-only
+
+
+@pytest.mark.parametrize("status", ["draft", "published"])
+def test_publish_requires_approved(client, db, digest, status):  # noqa: F811
+    draft = make_draft(
+        db, digest, status=status, published_msg_id=1 if status == "published" else None
+    )
+    sender = FakeSender()
+    use_sender(sender)
+    configure_chat()
+
+    response = client.post(f"/drafts/{draft.id}/publish")
+
+    assert response.status_code == 400 and "status fail" in response.text
+    assert sender.calls == []
+    db.refresh(draft)
+    assert draft.status == status
+
+
+def test_publish_without_chat_id_is_400(client, db, digest):  # noqa: F811
+    draft = make_draft(db, digest, status="approved")
+    sender = FakeSender()
+    use_sender(sender)
+
+    response = client.post(f"/drafts/{draft.id}/publish")
+
+    assert response.status_code == 400 and "PUBLISH_CHAT_ID" in response.text
+    assert sender.calls == []
+    db.refresh(draft)
+    assert draft.status == "approved"
+
+
+def test_publish_bot_error_keeps_approved(client, db, digest):  # noqa: F811
+    draft = make_draft(db, digest, status="approved")
+    use_sender(FakeSender(error=BotError("Bot API: chat not found")))
+    configure_chat()
+
+    response = client.post(f"/drafts/{draft.id}/publish")
+
+    assert response.status_code == 400
+    assert "Не удалось опубликовать" in response.text and "chat not found" in response.text
+    db.refresh(draft)
+    assert (draft.status, draft.published_msg_id) == ("approved", None)
+
+
+def test_no_llm_usage_for_non_llm_actions(client, db, digest):  # noqa: F811
+    draft = make_draft(db, digest)
+    client.post(f"/drafts/{draft.id}/save", data={"text": "x"})
+    client.post(f"/drafts/{draft.id}/approve")
+    assert db.scalar(select(func.count()).select_from(LlmUsage)) == 0

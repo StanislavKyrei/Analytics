@@ -1,0 +1,10 @@
+.git
+.claude
+.env
+.env.*
+*.session
+__pycache__
+.venv
+.pytest_cache
+.ruff_cache
+secrets

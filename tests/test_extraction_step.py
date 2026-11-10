@@ -1,0 +1,283 @@
+import logging
+import re
+from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
+
+from pydantic import SecretStr
+from sqlalchemy import select
+
+from core.config import Settings
+from core.db.models import Channel, Extraction, Post, Prompt
+from core.extraction.step import BATCH_SIZE, extraction_step
+from core.llm_gateway import BudgetExceeded, LLMError, LLMResult, PeakHoursDeferred
+from worker import main as worker_main
+
+LONG = "Министр сообщил, что поставки нефти в регионе вырастут на пять процентов."
+BASE = datetime(2026, 11, 1, tzinfo=UTC)
+_POST_RE = re.compile(r"=== Пост (\d+) \|")
+
+
+class FakeLLM:
+    """Answers every post of the call; `script` items (answer or exception) are used first."""
+
+    def __init__(self, *script):
+        self.script = list(script)
+        self.calls: list[dict] = []
+
+    def __call__(self, session, **kwargs):
+        ids = [int(i) for i in _POST_RE.findall(kwargs["user"])]
+        self.calls.append({"priority": kwargs["priority"], "ids": ids})
+        if self.script:
+            item = self.script.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            if item is not None:
+                return LLMResult(text="", data=item, cost_usd=0.01, model="fake")
+        data = {
+            "posts": [{"post_id": i, "skip": False, "summary": "итог", "claims": []} for i in ids]
+        }
+        return LLMResult(text="", data=data, cost_usd=0.01, model="fake")
+
+
+def _prompt(db):
+    if db.scalar(select(Prompt).where(Prompt.kind == "extraction", Prompt.is_active)) is None:
+        db.add(Prompt(kind="extraction", version=9001, text="ПРОМПТ", is_active=True))
+        db.flush()
+
+
+def _channel(db, tg_id, status="active"):
+    channel = Channel(tg_id=tg_id, username=f"ch{tg_id}", status=status)
+    db.add(channel)
+    db.flush()
+    return channel
+
+
+def _post(db, channel, n, day=0, backfill=False, text=LONG, status="new"):
+    post = Post(
+        channel_id=channel.id,
+        tg_msg_id=n,
+        date=BASE + timedelta(days=day, minutes=n),
+        text=text,
+        is_backfill=backfill,
+        status=status,
+    )
+    db.add(post)
+    db.flush()
+    return post
+
+
+def _statuses(db, posts):
+    return [db.get(Post, p.id).status for p in posts]
+
+
+def test_daily_before_backfill_newest_first_batches_of_eight(db):
+    _prompt(db)
+    a = _channel(db, 9101)
+    old_daily = [_post(db, a, n, day=1) for n in range(1, 11)]  # 10 posts, day 1
+    new_daily = [_post(db, a, n, day=5) for n in range(11, 14)]  # 3 posts, day 5 (newer)
+    hist = [_post(db, a, n, day=-30, backfill=True) for n in range(20, 22)]
+    llm = FakeLLM()
+
+    processed = extraction_step(db, llm=llm)
+
+    assert processed == 15
+    assert [c["priority"] for c in llm.calls] == ["daily", "daily", "backfill"]
+    first, second, third = (c["ids"] for c in llm.calls)
+    assert len(first) == BATCH_SIZE
+    # newest first: the three day-5 posts open the first batch (newest message first)
+    assert first[:3] == [p.id for p in reversed(new_daily)]
+    assert set(first[3:]) <= {p.id for p in old_daily}
+    assert len(second) == 5 and set(first) | set(second) == {p.id for p in old_daily + new_daily}
+    assert set(third) == {p.id for p in hist}
+    assert set(_statuses(db, old_daily + new_daily + hist)) == {"done"}
+
+
+def test_batch_has_posts_of_one_channel(db):
+    _prompt(db)
+    a, b = _channel(db, 9201), _channel(db, 9202)
+    posts = []
+    for n in range(1, 7):  # interleaved dates: a, b, a, b, ...
+        posts.append(_post(db, a if n % 2 else b, n, day=n))
+    llm = FakeLLM()
+
+    extraction_step(db, llm=llm)
+
+    owners = {p.id: p.channel_id for p in posts}
+    assert len(llm.calls) == 2
+    for call in llm.calls:
+        assert len({owners[i] for i in call["ids"]}) == 1
+    # the channel of the newest post (b, n=6) goes first
+    assert owners[llm.calls[0]["ids"][0]] == b.id
+
+
+def test_prefilter_skips_without_llm_and_batch_is_filled_with_the_rest(db):
+    _prompt(db)
+    a = _channel(db, 9301)
+    ads = [_post(db, a, n, day=9, text="Купите курс! #реклама erid: abc") for n in range(1, 4)]
+    tiny = _post(db, a, 4, day=9, text="ок")
+    good = [_post(db, a, n, day=1) for n in range(5, 7)]
+    only_ads = _channel(db, 9302)
+    ad_only_posts = [_post(db, only_ads, n, day=20, text="реклама") for n in range(1, 3)]
+    llm = FakeLLM()
+
+    processed = extraction_step(db, llm=llm)
+
+    assert processed == 3 + 1 + 2 + 2
+    assert len(llm.calls) == 1
+    assert set(llm.calls[0]["ids"]) == {p.id for p in good}
+    assert set(_statuses(db, ads + [tiny] + ad_only_posts)) == {"skipped"}
+    assert set(_statuses(db, good)) == {"done"}
+
+
+def test_model_skip_marks_post_skipped(db):
+    _prompt(db)
+    a = _channel(db, 9401)
+    post = _post(db, a, 1)
+    answer = {"posts": [{"post_id": post.id, "skip": True, "summary": "", "claims": []}]}
+
+    assert extraction_step(db, llm=FakeLLM(answer)) == 1
+
+    assert db.get(Post, post.id).status == "skipped"
+    assert db.scalar(select(Extraction).where(Extraction.post_id == post.id)) is not None
+
+
+def test_error_after_two_failures_then_next_batch_continues(db):
+    _prompt(db)
+    a, b = _channel(db, 9501), _channel(db, 9502)
+    bad = [_post(db, a, n, day=9) for n in range(1, 3)]  # newest channel goes first
+    good = [_post(db, b, n, day=1) for n in range(1, 3)]
+    broken = {"posts": "not a list"}
+    llm = FakeLLM(broken, broken)  # two attempts for the first batch
+
+    processed = extraction_step(db, llm=llm)
+
+    assert processed == 4
+    assert len(llm.calls) == 3
+    assert set(_statuses(db, bad)) == {"error"}
+    assert set(_statuses(db, good)) == {"done"}
+    assert db.scalar(select(Extraction).where(Extraction.post_id == bad[0].id)) is None
+
+
+def test_one_invalid_answer_is_retried(db):
+    _prompt(db)
+    a = _channel(db, 9551)
+    posts = [_post(db, a, n) for n in range(1, 3)]
+    llm = FakeLLM({"posts": "not a list"})
+
+    assert extraction_step(db, llm=llm) == 2
+
+    assert len(llm.calls) == 2
+    assert set(_statuses(db, posts)) == {"done"}
+
+
+def test_budget_exceeded_stops_the_step_and_keeps_posts_new(db):
+    _prompt(db)
+    a, b = _channel(db, 9601), _channel(db, 9602)
+    first = [_post(db, a, n, day=9) for n in range(1, 3)]
+    rest = [_post(db, b, n, day=1) for n in range(1, 3)]
+    hist = [_post(db, b, n, day=1, backfill=True) for n in range(10, 12)]
+    llm = FakeLLM(None, BudgetExceeded("limit"))
+
+    processed = extraction_step(db, llm=llm)
+
+    assert processed == 2
+    assert len(llm.calls) == 2  # no attempts for the history either
+    assert set(_statuses(db, first)) == {"done"}
+    assert set(_statuses(db, rest + hist)) == {"new"}
+
+
+def test_other_llm_error_stops_the_step(db):
+    _prompt(db)
+    a, b = _channel(db, 9651), _channel(db, 9652)
+    first = [_post(db, a, 1, day=9)]
+    second = [_post(db, b, 1, day=1)]
+    llm = FakeLLM(LLMError("network"))
+
+    assert extraction_step(db, llm=llm) == 0
+
+    assert len(llm.calls) == 1
+    assert set(_statuses(db, first + second)) == {"new"}
+
+
+def test_peak_hours_skip_backfill_but_daily_is_processed(db):
+    _prompt(db)
+    a, b = _channel(db, 9701), _channel(db, 9702)
+    daily = [_post(db, a, n, day=1) for n in range(1, 3)]
+    hist_a = [_post(db, a, n, day=-30, backfill=True) for n in range(10, 12)]
+    hist_b = [_post(db, b, n, day=-20, backfill=True) for n in range(10, 12)]
+    llm = FakeLLM(None, PeakHoursDeferred("peak"))
+
+    processed = extraction_step(db, llm=llm)
+
+    assert processed == 2
+    assert [c["priority"] for c in llm.calls] == ["daily", "backfill"]  # one backfill attempt only
+    assert set(_statuses(db, daily)) == {"done"}
+    assert set(_statuses(db, hist_a + hist_b)) == {"new"}
+
+
+def test_max_batches_limits_the_step(db):
+    _prompt(db)
+    a = _channel(db, 9801)
+    posts = [_post(db, a, n) for n in range(1, BATCH_SIZE * 3 + 1)]
+    llm = FakeLLM()
+
+    assert extraction_step(db, max_batches=2, llm=llm) == BATCH_SIZE * 2
+
+    assert len(llm.calls) == 2
+    assert _statuses(db, posts).count("new") == BATCH_SIZE
+    assert extraction_step(db, max_batches=2, llm=llm) == BATCH_SIZE  # resumes where it stopped
+
+
+def test_rejected_channels_and_done_posts_are_left_alone(db):
+    _prompt(db)
+    rejected = _channel(db, 9901, status="rejected")
+    live = _channel(db, 9902)
+    skipped_by_status = [_post(db, rejected, 1), _post(db, live, 1, status="done")]
+    llm = FakeLLM()
+
+    assert extraction_step(db, llm=llm) == 0
+
+    assert llm.calls == []
+    assert _statuses(db, skipped_by_status) == ["new", "done"]
+
+
+# --- worker: LLM steps -----------------------------------------------------------------------
+
+
+def _settings(key):
+    return Settings(deepseek_api_key=SecretStr(key) if key is not None else None)
+
+
+def test_worker_skips_llm_steps_without_key(monkeypatch, caplog):
+    monkeypatch.setattr(worker_main, "_warned_no_key", False)
+    called = []
+    steps = [("one", lambda s: called.append(1) or 1)]
+
+    with caplog.at_level(logging.WARNING, logger="worker"):
+        assert worker_main.run_llm_steps(_settings(None), lambda: nullcontext(None), steps) == {}
+        assert worker_main.run_llm_steps(_settings("  "), lambda: nullcontext(None), steps) == {}
+
+    assert called == []
+    assert sum("DEEPSEEK_API_KEY" in r.message for r in caplog.records) == 1  # warned once
+
+
+def test_worker_step_errors_do_not_stop_other_steps(db):
+    def budget(session):
+        raise BudgetExceeded("limit")
+
+    def peak(session):
+        raise PeakHoursDeferred("peak")
+
+    def broken(session):
+        raise RuntimeError("boom")
+
+    steps = [("a", budget), ("b", peak), ("c", broken), ("d", lambda s: 5)]
+
+    result = worker_main.run_llm_steps(_settings("key"), lambda: nullcontext(db), steps)
+
+    assert result == {"d": 5}
+
+
+def test_worker_default_steps_have_extraction_after_quick_analysis():
+    assert [name for name, _ in worker_main.LLM_STEPS[:2]] == ["channel_quick", "extraction"]
+    assert worker_main.EXTRACTION_BATCHES_PER_TICK == 10

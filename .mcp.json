@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "geo": {
+      "command": "docker",
+      "args": ["compose", "--profile", "tools", "run", "--rm", "-T", "mcp"]
+    }
+  }
+}

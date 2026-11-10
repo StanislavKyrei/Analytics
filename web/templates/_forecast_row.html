@@ -1,0 +1,29 @@
+{# One forecast row; the outcome buttons replace the row by HTMX (outerHTML). Needs r, tab. #}
+{% set f = r.forecast %}
+<tr id="forecast-{{ f.id }}">
+  <td class="text">{{ f.text }}{% if f.criterion %}<br><span class="hint">Критерий: {{ f.criterion }}</span>{% endif %}</td>
+  <td class="num">{% if f.probability is none %}—{% else %}{{ (f.probability * 100)|round|int }}%{% endif %}</td>
+  <td>{% if f.deadline %}{{ f.deadline.strftime("%d.%m.%Y") }}{% elif f.deadline_text %}{{ f.deadline_text }}{% else %}—{% endif %}</td>
+  <td><a href="/channels/{{ r.channel_id }}">{% if r.channel_username %}@{{ r.channel_username }}{% else %}канал {{ r.channel_id }}{% endif %}</a></td>
+  <td>{% if r.post.url %}<a href="{{ r.post.url }}" target="_blank" rel="noopener noreferrer">пост</a>{% else %}—{% endif %}</td>
+  <td>{{ status_labels.get(r.status, r.status) }}{% if f.outcome %}: {{ outcome_labels.get(f.outcome, f.outcome) }}<br><span class="hint">{{ f.resolved_at|local_dt }}</span>{% endif %}</td>
+  <td>
+    {% if f.outcome is none %}
+    {% for value, label in (("yes", "Да"), ("no", "Нет"), ("void", "Аннулировать")) %}
+    <form method="post" action="/forecasts/{{ f.id }}/outcome" class="inline"
+          hx-post="/forecasts/{{ f.id }}/outcome" hx-target="#forecast-{{ f.id }}" hx-swap="outerHTML">
+      <input type="hidden" name="outcome" value="{{ value }}">
+      <input type="hidden" name="tab" value="{{ tab }}">
+      <button type="submit">{{ label }}</button>
+    </form>
+    {% endfor %}
+    {% else %}
+    <form method="post" action="/forecasts/{{ f.id }}/outcome" class="inline"
+          hx-post="/forecasts/{{ f.id }}/outcome" hx-target="#forecast-{{ f.id }}" hx-swap="outerHTML">
+      <input type="hidden" name="outcome" value="none">
+      <input type="hidden" name="tab" value="{{ tab }}">
+      <button type="submit">Сбросить</button>
+    </form>
+    {% endif %}
+  </td>
+</tr>

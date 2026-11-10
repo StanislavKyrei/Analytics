@@ -1,0 +1,207 @@
+from contextlib import nullcontext
+from datetime import UTC, datetime
+
+import pytest
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from core.collector.channels import (
+    approve_review,
+    normalize_username,
+    queue_channel,
+    reject_review,
+    request_pause,
+    subtract_months,
+)
+from core.collector.cli import main
+from core.db.models import Channel, Setting
+
+NOW = datetime(2026, 11, 9, 10, 30, tzinfo=UTC)
+
+
+def test_subtract_months():
+    assert subtract_months(NOW, 12) == datetime(2025, 11, 9, 10, 30, tzinfo=UTC)
+    assert subtract_months(NOW, 10) == datetime(2026, 1, 9, 10, 30, tzinfo=UTC)
+    assert subtract_months(NOW, 11) == datetime(2025, 12, 9, 10, 30, tzinfo=UTC)
+    assert subtract_months(NOW, 1) == datetime(2026, 10, 9, 10, 30, tzinfo=UTC)
+
+
+def test_subtract_months_clamps_day():
+    day31 = datetime(2026, 3, 31, 8, 0, tzinfo=UTC)
+    assert subtract_months(day31, 1) == datetime(2026, 2, 28, 8, 0, tzinfo=UTC)
+    assert subtract_months(day31, 13) == datetime(2025, 2, 28, 8, 0, tzinfo=UTC)
+    assert subtract_months(datetime(2024, 5, 31, tzinfo=UTC), 3) == datetime(
+        2024, 2, 29, tzinfo=UTC
+    )
+
+
+def test_request_pause(db: Session):
+    db.merge(Setting(key="request_pause_seconds", value=2.5))
+    db.flush()
+    assert request_pause(db) == 2.5
+    db.merge(Setting(key="request_pause_seconds", value="bad"))
+    db.flush()
+    assert request_pause(db) == 1.0
+
+
+# --- queue_channel -----------------------------------------------------------------------
+
+
+def test_normalize_username():
+    assert normalize_username("@Foo") == "Foo"
+    assert normalize_username("https://t.me/foo/123?x=1") == "foo"
+    assert normalize_username(" t.me/foo ") == "foo"
+
+
+def test_queue_channel_creates_new_row(db: Session):
+    result = queue_channel(db, "https://t.me/Some_Chan", 6, role="news", purpose="why")
+    ch = result.channel
+    assert result.created is True
+    assert (ch.username, ch.status, ch.backfill_months) == ("some_chan", "new", 6)
+    assert (ch.role_main, ch.purpose, ch.tg_id) == ("news", "why", None)
+    assert ch.backfill_since is None
+    assert queue_channel(db, "x_chan", 1, role="", purpose="").channel.role_main is None
+
+
+def test_queue_channel_twice_no_duplicate(db: Session):
+    first = queue_channel(db, "@Chan", 12, role="news")
+    first.channel.status = "paused"
+    db.flush()
+    second = queue_channel(db, "chan", 3, role="other")
+    assert second.created is False
+    assert second.channel.id == first.channel.id
+    assert (second.channel.status, second.channel.backfill_months) == ("paused", 12)
+    assert second.channel.role_main == "news"
+    assert db.scalar(select(func.count()).select_from(Channel)) == 1
+
+
+def test_queue_channel_after_rejected_creates_new_row(db: Session):
+    first = queue_channel(db, "@chan", 12).channel
+    first.status = "rejected"
+    db.flush()
+    second = queue_channel(db, "@Chan", 6)
+    assert second.created is True
+    assert second.channel.id != first.id
+    assert second.channel.status == "new"
+    assert db.scalar(select(func.count()).select_from(Channel)) == 2
+    assert queue_channel(db, "@chan", 1).created is False  # live one blocks again
+
+
+@pytest.mark.parametrize("username", ["", "@", "abc", "1chan", "bad-name", "a" * 33, "кириллица"])
+def test_queue_channel_bad_username(db: Session, username):
+    with pytest.raises(ValueError, match="username"):
+        queue_channel(db, username, 12)
+    assert db.scalar(select(func.count()).select_from(Channel)) == 0
+
+
+@pytest.mark.parametrize("months", [0, -3])
+def test_queue_channel_bad_months(db: Session, months):
+    with pytest.raises(ValueError, match="месяц"):
+        queue_channel(db, "@chan", months)
+    assert db.scalar(select(func.count()).select_from(Channel)) == 0
+
+
+# --- CLI ---------------------------------------------------------------------------------
+
+
+def test_cli_queues_channel_without_telegram(db: Session, capsys):
+    """No collector, no Telegram settings: the CLI only writes a 'new' row."""
+    argv = ["add-channel", "@Chan", "--months", "6", "--role", "news", "--purpose", "why"]
+    assert main(argv, session_factory=lambda: nullcontext(db)) == 0
+    ch = db.scalar(select(Channel).where(Channel.username == "chan"))
+    assert (ch.status, ch.backfill_months, ch.role_main, ch.purpose, ch.tg_id) == (
+        "new",
+        6,
+        "news",
+        "why",
+        None,
+    )
+    assert "поставлен в очередь, данные получит воркер" in capsys.readouterr().out
+
+    # The second run reports it and creates no duplicate.
+    assert main(["add-channel", "@Chan"], session_factory=lambda: nullcontext(db)) == 0
+    assert "уже есть" in capsys.readouterr().out
+    assert db.scalar(select(func.count()).select_from(Channel)) == 1
+
+
+def test_cli_bad_input(db: Session, capsys):
+    for argv in (["add-channel", "@x"], ["add-channel", "@Chan", "--months", "0"]):
+        assert main(argv, session_factory=lambda: nullcontext(db)) == 1
+        assert "Ошибка" in capsys.readouterr().err
+    assert db.scalar(select(func.count()).select_from(Channel)) == 0
+
+
+def test_channels_module_does_not_import_telegram():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, core.collector.channels as c; "
+        "sys.exit('core.collector.telegram' in sys.modules or 'telethon' in sys.modules)"
+    )
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 0
+
+
+# --- analyze_only and the review decision -------------------------------------------------
+
+
+def review_channel(db: Session, username="chan", **kw) -> Channel:
+    ch = queue_channel(db, username, 1, analyze_only=True).channel
+    ch.status = "review"
+    ch.quick = {"counts": {"1": 5, "3": 20, "6": 40, "12": 90}, "sample": [], "suggestion": None}
+    for key, value in kw.items():
+        setattr(ch, key, value)
+    db.flush()
+    return ch
+
+
+def test_queue_channel_analyze_only_flag(db: Session):
+    ch = queue_channel(db, "@quick_one", 1, analyze_only=True).channel
+    assert (ch.status, ch.analyze_only) == ("new", True)
+    plain = queue_channel(db, "@plain_one", 1).channel
+    assert plain.analyze_only is False
+    again = queue_channel(db, "@quick_one", 6, analyze_only=False)
+    assert again.created is False and again.channel.id == ch.id and again.channel.analyze_only
+
+
+def test_approve_review_moves_to_backfill(db: Session):
+    ch = review_channel(db, error="old")
+    out = approve_review(db, ch, 6, "news", "why", NOW)
+    assert out is ch
+    assert ch.status == "backfill" and ch.error is None and ch.analyze_only is False
+    assert ch.backfill_months == 6
+    assert ch.backfill_since == datetime(2026, 5, 9, 10, 30, tzinfo=UTC)
+    assert ch.backfill_total == 40
+    assert (ch.role_main, ch.purpose) == ("news", "why")
+    assert ch.quick is not None  # the sample stays for the profile step
+
+
+def test_approve_review_empty_role_is_none(db: Session):
+    ch = review_channel(db, role_main="old")
+    approve_review(db, ch, 1, "", None, NOW)
+    assert (ch.role_main, ch.purpose, ch.backfill_total) == (None, None, 5)
+
+
+@pytest.mark.parametrize("months", [0, 2, 24, -1])
+def test_approve_review_bad_period(db: Session, months):
+    ch = review_channel(db)
+    with pytest.raises(ValueError, match="1, 3, 6 или 12"):
+        approve_review(db, ch, months, None, None, NOW)
+    assert ch.status == "review"
+
+
+@pytest.mark.parametrize("status", ["new", "active", "rejected", "backfill"])
+def test_approve_and_reject_review_need_review_status(db: Session, status):
+    ch = review_channel(db, status=status)
+    with pytest.raises(ValueError, match="быстрого анализа"):
+        approve_review(db, ch, 3, None, None, NOW)
+    with pytest.raises(ValueError, match="быстрого анализа"):
+        reject_review(db, ch)
+    assert ch.status == status
+
+
+def test_reject_review(db: Session):
+    ch = review_channel(db)
+    assert reject_review(db, ch) is ch
+    assert (ch.status, ch.error) == ("rejected", "Отклонён после быстрого анализа")
+    assert queue_channel(db, "chan", 1).created is True  # a rejected one does not block

@@ -1,0 +1,94 @@
+{# Trial run of an extraction version. view: "form" (whole block), "button" (price button), "result". #}
+{% macro run_button() %}
+<span id="trial-button">
+{% if channel_id is none %}
+  <button type="submit" disabled>Запустить</button> <span class="meta">Нет каналов.</span>
+{% elif n_posts == 0 %}
+  <button type="submit" disabled>Запустить</button> <span class="meta">Нет подходящих постов.</span>
+{% else %}
+  <button type="submit">Запустить (≈ {{ estimate|usd }}, {{ n_posts_text }})</button>
+{% endif %}
+</span>
+{% endmacro %}
+
+{% macro quote_mark(ok) %}{% if ok %}<span title="цитата найдена в тексте">✓</span>{% else %}<span class="status fail" title="цитата не найдена в тексте">✗</span>{% endif %}{% endmacro %}
+
+{% macro side(v) %}
+{% if v is none %}
+  <span class="meta">Извлечения нет</span>
+{% elif v.skip %}
+  <span class="meta">Пост пропущен{% if v.skip_reason %}: {{ v.skip_reason }}{% endif %}</span>
+{% else %}
+  <div>{{ v.summary or "—" }}</div>
+  {% if v.claims %}
+  <div class="meta">Утверждения:</div>
+  <ul>
+    {% for c in v.claims %}<li>{{ quote_mark(c.quote_ok) }} [{{ c.kind }}] {{ c.text }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+  {% if v.forecasts %}
+  <div class="meta">Прогнозы:</div>
+  <ul>
+    {% for f in v.forecasts %}<li>{{ quote_mark(f.quote_ok) }} {{ f.text }}{% if f.deadline %} (срок: {{ f.deadline }}){% endif %}{% if f.confidence is not none %}, уверенность {{ f.confidence }}{% endif %}</li>{% endfor %}
+  </ul>
+  {% endif %}
+  <div class="meta">Доля найденных цитат: {{ share_label(v.share) }}</div>
+{% endif %}
+{% endmacro %}
+
+{% if view == "form" %}
+<div id="prompt-trial">
+  <p class="meta">Версия прогоняется по выбранным постам без сохранения: в базу ничего не пишется,
+    метрики не считаются, это платный вызов DeepSeek. Слева — сохранённое извлечение поста,
+    справа — результат этой версии.</p>
+  <form hx-post="/prompts/{{ prompt.id }}/trial" hx-target="#trial-result" hx-swap="innerHTML"
+        hx-indicator="#trial-wait" hx-disabled-elt="find button">
+    <label>Канал
+      <select name="channel_id" hx-get="/prompts/{{ prompt.id }}/trial/estimate" hx-trigger="change"
+              hx-include="closest form" hx-target="#trial-button" hx-swap="outerHTML">
+        {% for ch in channels %}
+        <option value="{{ ch.id }}"{% if ch.id == channel_id %} selected{% endif %}>{{ ch.title or ch.username or ch.id }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Выборка
+      <select name="mode" hx-get="/prompts/{{ prompt.id }}/trial/estimate" hx-trigger="change"
+              hx-include="closest form" hx-target="#trial-button" hx-swap="outerHTML">
+        {% for key, label in modes.items() %}
+        <option value="{{ key }}"{% if key == mode %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {{ run_button() }}
+    <span id="trial-wait" class="htmx-indicator">идёт прогон…</span>
+  </form>
+  <div id="trial-result"></div>
+</div>
+{% elif view == "button" %}
+{{ run_button() }}
+{% else %}
+{% if error %}
+<p class="status fail">{{ error }}</p>
+{% else %}
+{% if warning %}
+<p class="status fail">{{ warning }} Прогон остановлен, показаны обработанные посты{% if not_run %}; не обработано: {{ not_run }}{% endif %}.</p>
+{% endif %}
+<p class="meta">Цена прогона: <b>{{ cost|usd }}</b> · постов: {{ rows|length }}
+  · средняя доля цитат: сейчас {{ share_label(totals.old_share) }}, новая версия {{ share_label(totals.new_share) }}
+  · в базу ничего не записано</p>
+<table>
+  <thead><tr><th>Пост</th><th>Сейчас</th><th>Новая версия</th></tr></thead>
+  <tbody>
+  {% for r in rows %}
+    <tr>
+      <td>{% if r.post.url %}<a href="{{ r.post.url }}" target="_blank" rel="noopener">{{ r.post.url }}</a>
+        {% else %}пост №{{ r.post.id }}{% endif %}
+        <div class="meta">{{ r.post.date|local_dt }} · {{ (r.post.text or "")|clip(preview) }}</div></td>
+      <td>{{ side(r.old) }}</td>
+      <td>{% if r.error %}<span class="status fail">{{ r.error }}</span>{% else %}{{ side(r.new) }}{% endif %}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endif %}

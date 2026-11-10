@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}{{ "Изменить метрику" if metric else "Новая метрика" }} — geo-analytics{% endblock %}
+{% block content %}
+<p><a href="/metrics">← Метрики</a></p>
+<h1>{{ "Изменить метрику" if metric else "Новая метрика" }}</h1>
+
+{% if error %}<p class="status fail">{{ error }}</p>{% endif %}
+{% if metric %}
+<p class="hint">Изменение инструкции, типа или параметров создаст новую версию (сейчас версия {{ metric.version }}); прежние значения останутся под старой версией. Название, группа и «где считать» версию не меняют.</p>
+{% endif %}
+
+{% set action = "/metrics/" ~ metric.id if metric else "/metrics" %}
+<form method="post" action="{{ action }}" class="stack">
+  <label>Название
+    <input type="text" name="name" value="{{ form.name }}" required>
+  </label>
+  <label>Код (латиница, цифры и _; не меняется после создания)
+    {% if metric %}
+    <input type="text" name="code" value="{{ form.code }}" readonly>
+    {% else %}
+    <input type="text" name="code" value="{{ form.code }}" placeholder="tone" required>
+    {% endif %}
+  </label>
+  <label>Инструкция (что модель должна определить по посту)
+    <textarea name="instruction" rows="5" required>{{ form.instruction }}</textarea>
+  </label>
+  <label>Тип
+    <select name="type" id="metric-type">
+      {% for value, label in types %}
+      <option value="{{ value }}"{% if form.type == value %} selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>Параметры (JSON)
+    <textarea name="params" rows="2">{{ form.params }}</textarea>
+  </label>
+  <ul class="hint">
+    {% for value, label in types %}
+    <li>{{ label }}: {{ type_hints[value] }}</li>
+    {% endfor %}
+  </ul>
+
+  <fieldset>
+    <legend>Где считать</legend>
+    <label><input type="radio" name="scope" value="all"{% if form.scope == "all" %} checked{% endif %}> все каналы</label>
+    <label><input type="radio" name="scope" value="roles"{% if form.scope == "roles" %} checked{% endif %}> по ролям</label>
+    <div>
+      {% for r in roles %}
+      <label><input type="checkbox" name="roles" value="{{ r }}"{% if r in form.roles %} checked{% endif %}> {{ r }}</label>
+      {% else %}
+      <span class="hint">Ролей пока нет — добавьте их на странице «Расходы и настройки».</span>
+      {% endfor %}
+    </div>
+    <label><input type="radio" name="scope" value="channels"{% if form.scope == "channels" %} checked{% endif %}> по каналам</label>
+    <div>
+      {% for ch in channels %}
+      <label><input type="checkbox" name="channels" value="{{ ch.id }}"{% if ch.id|string in form.channels %} checked{% endif %}> {{ ch.title or ("@" ~ ch.username if ch.username else "канал " ~ ch.id) }}</label>
+      {% else %}
+      <span class="hint">Каналов пока нет.</span>
+      {% endfor %}
+    </div>
+  </fieldset>
+
+  <label>Группа (необязательно)
+    <input type="text" name="group" value="{{ form.group }}" list="metric-groups">
+    <datalist id="metric-groups">
+      {% for g in groups %}<option value="{{ g }}">{% endfor %}
+    </datalist>
+  </label>
+  <button type="submit">Сохранить</button>
+</form>
+{% endblock %}

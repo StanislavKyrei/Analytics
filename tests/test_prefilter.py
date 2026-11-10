@@ -1,0 +1,48 @@
+import pytest
+
+from core.extraction.prefilter import skip_reason
+
+LONG = "Центробанк сохранил ключевую ставку на прежнем уровне и пообещал не спешить со смягчением."
+
+
+def test_normal_post_not_skipped():
+    assert skip_reason(LONG) is None
+
+
+@pytest.mark.parametrize("text", ["", "   ", None, "Всем привет!", "Доброе утро, друзья"])
+def test_short_post_without_digits_and_links(text):
+    assert skip_reason(text) == "короткий пост без цифр и ссылок"
+
+
+def test_short_post_with_digit_not_skipped():
+    assert skip_reason("Нефть 85") is None
+
+
+@pytest.mark.parametrize("text", ["Читайте: https://example.com", "Смотри t.me/chan", "www.ya.ru"])
+def test_short_post_with_link_not_skipped(text):
+    assert skip_reason(text) is None
+
+
+def test_length_boundary():
+    assert skip_reason("а" * 39) is not None
+    assert skip_reason("а" * 40) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        LONG + " erid: 2VtzqwP",
+        LONG + " ERID=2Vtzqw",
+        LONG + " Реклама. ООО Ромашка",
+        LONG + " #реклама",
+        LONG + " #РЕКЛАМА",
+        "Партнёрский пост: " + LONG,
+        "партнерский   пост " + LONG,
+    ],
+)
+def test_ads_skipped_regardless_of_length_and_case(text):
+    assert skip_reason(text) == "реклама"
+
+
+def test_erid_inside_word_is_not_an_ad():
+    assert skip_reason(LONG + " Встреча с Sheridan прошла вчера.") is None

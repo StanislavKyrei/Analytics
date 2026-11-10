@@ -1,0 +1,59 @@
+{# Review block. While the quick analysis has no answer, it polls itself every 5 s (outerHTML). #}
+{% if ch.status != "review" %}
+<div id="channel-review">
+  {% if error %}<p class="status fail">{{ error }}</p>{% endif %}
+  <p class="meta">Канал уже не ожидает решения: <a href="/channels/{{ ch.id }}">открыть страницу канала</a>.</p>
+</div>
+{% elif analyzing %}
+<div id="channel-review" hx-get="/channels/{{ ch.id }}/review" hx-trigger="every 5s" hx-swap="outerHTML">
+  {% if error %}<p class="status fail">{{ error }}</p>{% endif %}
+  <h2>Анализ…</h2>
+  <p class="meta">Быстрый анализ идёт: воркер читает последние посты канала, модель предлагает роль
+    и цель. Страница обновляется сама каждые 5 секунд.</p>
+  <form method="post" action="/channels/{{ ch.id }}/reject">
+    <button type="submit">Отклонить</button>
+  </form>
+</div>
+{% else %}
+<div id="channel-review">
+  <h2>Результат быстрого анализа</h2>
+  {% if error %}<p class="status fail">{{ error }}</p>{% endif %}
+  {% if advice %}
+  <dl class="info">
+    <dt>Темы (по мнению модели)</dt><dd>{{ topic_labels|join(", ") or "—" }}</dd>
+    <dt>Сторона</dt><dd>{{ advice.side or "—" }}</dd>
+    <dt>Комментарий</dt><dd class="text">{{ advice.comment or "—" }}</dd>
+  </dl>
+  <p class="hint">Темы и сторона — подсказка, они нигде не сохраняются. Роль и цель можно поправить.</p>
+  {% else %}
+  <p class="meta">Образца текстов для анализа не нашлось — рекомендаций нет, выберите роль и цель сами.</p>
+  {% endif %}
+
+  <form method="post" action="/channels/{{ ch.id }}/approve" class="stack">
+    <label>Роль
+      <select name="role">
+        <option value="">— не задана —</option>
+        {% for r in roles %}
+        <option value="{{ r }}"{% if form.role == r %} selected{% endif %}>{{ r }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Цель (зачем канал в системе, до {{ purpose_max }} символов)
+      <textarea name="purpose" rows="2" maxlength="{{ purpose_max }}">{{ form.purpose }}</textarea>
+    </label>
+    <fieldset>
+      <legend>За какой период загрузить историю</legend>
+      {% for o in options %}
+      <label class="inline"><input type="radio" name="months" value="{{ o.months }}"{% if form.months|int == o.months %} checked{% endif %}>
+        {{ o.label }}: {% if o.count is none %}—{% else %}{{ o.count }} сообщ.{% endif %},
+        разбор ≈ {{ o.cost|usd }}</label><br>
+      {% endfor %}
+    </fieldset>
+    <p class="hint">Цена — оценка: число сообщений × средняя цена разбора поста.</p>
+    <div>
+      <button type="submit">Добавить</button>
+      <button type="submit" formaction="/channels/{{ ch.id }}/reject" formnovalidate>Отклонить</button>
+    </div>
+  </form>
+</div>
+{% endif %}

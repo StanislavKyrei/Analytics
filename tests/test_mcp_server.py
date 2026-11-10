@@ -1,0 +1,101 @@
+import asyncio
+import json
+import subprocess
+import sys
+from contextlib import nullcontext
+from datetime import UTC, datetime
+
+import pytest
+from mcp.server.fastmcp.exceptions import ToolError
+
+from core.db.models import Channel, Post
+from mcp_server.server import TOOL_NAMES, build_server
+
+
+def make_server(db):
+    # nullcontext: the test session is owned (and rolled back) by the `db` fixture.
+    return build_server(lambda: nullcontext(db))
+
+
+def test_server_registers_nine_tools(db):
+    tools = asyncio.run(make_server(db).list_tools())
+    assert sorted(t.name for t in tools) == sorted(TOOL_NAMES)
+    assert len(tools) == 9
+    for tool in tools:
+        assert tool.description, tool.name
+        assert any("а" <= ch.lower() <= "я" for ch in tool.description), tool.name
+        # The session is internal: it must not leak into the tool schema.
+        assert "session" not in tool.inputSchema.get("properties", {})
+
+
+def test_tool_arguments_in_schema(db):
+    tools = {t.name: t for t in asyncio.run(make_server(db).list_tools())}
+    assert tools["channel_posts"].inputSchema["required"] == ["channel"]
+    assert tools["search_posts"].inputSchema["required"] == ["query"]
+    assert tools["get_post"].inputSchema["required"] == ["post_id"]
+    assert not tools["list_channels"].inputSchema.get("required")
+
+
+def test_call_tool_returns_data(db):
+    channel = Channel(tg_id=9801, username="mcpsrv9801", title="Сервер", status="active")
+    db.add(channel)
+    db.flush()
+    db.add(
+        Post(
+            channel_id=channel.id,
+            tg_msg_id=1,
+            date=datetime(2026, 3, 1, 12, tzinfo=UTC),
+            text="Нефть дорожает",
+            url="https://t.me/mcpsrv9801/1",
+            status="done",
+        )
+    )
+    db.flush()
+    server = make_server(db)
+    result = asyncio.run(server.call_tool("list_channels", {}))
+    rows = _payload(result)
+    assert any(r["username"] == "@mcpsrv9801" and r["posts"] == 1 for r in rows)
+
+
+def test_call_tool_user_error_is_tool_error(db):
+    server = make_server(db)
+    with pytest.raises(ToolError, match="не найден"):
+        asyncio.run(server.call_tool("get_post", {"post_id": 987654321}))
+    with pytest.raises(ToolError, match="Пустой"):
+        asyncio.run(server.call_tool("search_posts", {"query": " "}))
+
+
+def test_session_is_closed_after_call(db):
+    opened = []
+
+    class Tracker:
+        def __enter__(self):
+            opened.append("enter")
+            return db
+
+        def __exit__(self, *exc):
+            opened.append("exit")
+
+    server = build_server(lambda: Tracker())
+    asyncio.run(server.call_tool("list_metrics", {}))
+    assert opened == ["enter", "exit"]
+
+
+def test_import_prints_nothing_to_stdout():
+    code = "import mcp_server.server, mcp_server.queries"
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == ""
+
+
+def _payload(result):
+    """Extract the tool data from the call_tool result (tuple, list of content or dict)."""
+    if isinstance(result, tuple):
+        content, structured = result
+        if structured is not None:
+            return structured.get("result", structured)
+        result = content
+    if isinstance(result, list):
+        items = [json.loads(block.text) for block in result]
+        return items if len(items) != 1 or not isinstance(items[0], list) else items[0]
+    return result

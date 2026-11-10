@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+{% from "_settings_forms.html" import render %}
+{% block title %}Расходы и настройки — geo-analytics{% endblock %}
+{% block content %}
+<h1>Расходы и настройки</h1>
+
+{% if message %}<p class="status ok">{{ message }}</p>{% endif %}
+{% if error %}<p class="status fail">{{ error }}</p>{% endif %}
+
+{# Section: spending (view only). #}
+<section id="spending">
+  <h2>Расход за месяц</h2>
+  <dl class="info">
+    <dt>Потрачено</dt><dd>{{ budget.spent|usd }}</dd>
+    <dt>Лимит на месяц</dt><dd>{{ budget.limit|usd }}</dd>
+    <dt>Остаток до лимита</dt><dd>{{ budget.left_limit|usd }}</dd>
+    <dt>Резерв</dt><dd>{{ budget.reserve|usd }}</dd>
+    <dt>Остаток до резерва</dt><dd>{{ budget.left_reserve|usd }} <span class="hint">(после него загрузка истории останавливается, ежедневная работа идёт до лимита)</span></dd>
+    <dt>Средняя цена поста (извлечение)</dt><dd>{{ avg_post_cost|usd }}</dd>
+    <dt>Доля кеша (извлечение)</dt><dd>{% if cache_share is none %}—{% else %}{{ (cache_share * 100)|round(1) }}%{% endif %}</dd>
+  </dl>
+
+  <h3>По назначениям</h3>
+  <table>
+    <thead><tr><th>Назначение</th><th class="num">Расход</th></tr></thead>
+    <tbody>
+    {% for purpose, cost in by_purpose.items() %}
+      <tr><td>{{ purpose_label(purpose) }}</td><td class="num">{{ cost|usd }}</td></tr>
+    {% else %}
+      <tr><td colspan="2">В этом месяце вызовов пока не было.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+
+  <h3>По дням</h3>
+  {% if chart.days %}
+  <div id="spend-chart" style="width: 100%; max-width: 50rem; height: 18rem;"></div>
+  {% else %}
+  <p class="hint">Данных для графика пока нет.</p>
+  {% endif %}
+</section>
+
+{# Section: editable settings; every form saves on its own and replaces its block via HTMX. #}
+<section id="current-settings">
+  <h2>Настройки</h2>
+  {% for name in ("limits", "prices", "peak", "digest_times", "confidence", "roles", "schools") %}
+  {{ render(name, sections[name]) }}
+  {% endfor %}
+</section>
+
+<section id="calls">
+  <h2>Последние вызовы</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Время</th><th>Назначение</th><th>Приоритет</th>
+        <th class="num">Постов</th><th class="num">Вход</th><th class="num">Кеш</th><th class="num">Выход</th>
+        <th class="num">Цена</th><th>Пик</th><th>Результат</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for c in calls %}
+      <tr>
+        <td>{{ c.ts|local_dt }}</td>
+        <td>{{ purpose_label(c.purpose) }}</td>
+        <td>{{ c.priority }}</td>
+        <td class="num">{{ c.items if c.items is not none else "—" }}</td>
+        <td class="num">{{ c.input_tokens }}</td>
+        <td class="num">{{ c.cached_tokens }}</td>
+        <td class="num">{{ c.output_tokens }}</td>
+        <td class="num">{{ c.cost_usd|usd }}</td>
+        <td>{{ "да" if c.is_peak else "нет" }}</td>
+        <td>{% if c.ok %}ок{% else %}<span class="status fail">ошибка</span>{% if c.error %}<br><span class="hint">{{ c.error|clip(200) }}</span>{% endif %}{% endif %}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="10">Вызовов LLM пока не было.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+{% if chart.days %}
+<script src="/static/echarts.min.js"></script>
+<script>
+  (function () {
+    var chart = echarts.init(document.getElementById("spend-chart"));
+    chart.setOption({
+      tooltip: { trigger: "axis", valueFormatter: function (v) { return "$" + v; } },
+      grid: { left: 60, right: 20, top: 20, bottom: 30 },
+      xAxis: { type: "category", data: {{ chart.days|tojson }} },
+      yAxis: { type: "value", name: "$" },
+      series: [{ type: "bar", data: {{ chart.costs|tojson }} }]
+    });
+    window.addEventListener("resize", function () { chart.resize(); });
+  })();
+</script>
+{% endif %}
+{% endblock %}

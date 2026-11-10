@@ -1,0 +1,46 @@
+{# Versions of one prompt kind; "Сделать активной" replaces the whole block by HTMX. #}
+<section id="prompts-{{ s.kind }}">
+  <h2>{{ s.label }}</h2>
+  {% if s.versions %}
+  <table>
+    <thead>
+      <tr>
+        <th class="num">Версия</th><th>Активна</th><th>Заметка</th><th>Создана</th>
+        {% if s.kind == "extraction" %}
+        <th class="num">Извлечений</th><th class="num">Доля цитат</th><th class="num">Ошибок</th>
+        {% endif %}
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for v in s.versions %}
+      {% set p = v.prompt %}
+      <tr>
+        <td class="num"><a href="/prompts/{{ p.id }}">v{{ p.version }}</a></td>
+        <td>{{ "✓" if p.is_active else "" }}</td>
+        <td>{{ p.note or "" }}</td>
+        <td>{{ p.created_at|local_dt }}</td>
+        {% if s.kind == "extraction" %}
+        <td class="num">{{ v.stats.extractions if v.stats else 0 }}</td>
+        <td class="num">{{ share_label(v.stats.quote_ok_share_avg if v.stats else None) }}</td>
+        <td class="num">{{ v.stats.wrong if v.stats else 0 }}</td>
+        {% endif %}
+        <td>
+          <a class="inline" href="/prompts/{{ p.id }}">Посмотреть</a>
+          {% if not p.is_active %}
+          <form method="post" action="/prompts/{{ p.id }}/activate" class="inline"
+                hx-post="/prompts/{{ p.id }}/activate" hx-target="#prompts-{{ s.kind }}"
+                hx-swap="outerHTML">
+            <button type="submit">Сделать активной</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p>Нет версий (стартовый файл ещё не загружен).</p>
+  {% endif %}
+  <p><a href="/prompts/{{ s.kind }}/new">Новая версия</a></p>
+</section>

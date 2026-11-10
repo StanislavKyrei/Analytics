@@ -1,0 +1,63 @@
+"""Read-only PostgreSQL role for the MCP server.
+
+Run once (and after any password change): `python -m mcp_server.db_role`.
+The password comes from MCP_DB_PASSWORD and is never printed.
+"""
+
+import sys
+
+import psycopg
+from psycopg import sql
+from sqlalchemy.engine import make_url
+
+from core.config import get_settings
+
+READER_ROLE = "mcp_reader"
+
+
+def ensure_reader_role(conn: psycopg.Connection, role: str, password: str) -> None:
+    """Create the read-only role or update its password; grant SELECT on everything.
+
+    Idempotent. Grants cover existing tables and, via default privileges, tables created
+    later by the current user (so new migrations need no extra step). Commits on success.
+    """
+    if not password:
+        raise ValueError("password must not be empty")
+    role_id = sql.Identifier(role)
+    pwd = sql.Literal(password)
+    exists = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone()
+    verb = "ALTER" if exists else "CREATE"
+    conn.execute(sql.SQL("{} ROLE {} LOGIN PASSWORD {}").format(sql.SQL(verb), role_id, pwd))
+    db_name = conn.execute("SELECT current_database()").fetchone()[0]
+    for statement in (
+        "GRANT CONNECT ON DATABASE {db} TO {role}",
+        "GRANT USAGE ON SCHEMA public TO {role}",
+        "GRANT SELECT ON ALL TABLES IN SCHEMA public TO {role}",
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO {role}",
+    ):
+        conn.execute(
+            sql.SQL(statement).format(db=sql.Identifier(db_name), role=role_id),
+        )
+    conn.commit()
+
+
+def main() -> int:
+    settings = get_settings()
+    if settings.mcp_db_password is None:
+        print("Ошибка: переменная MCP_DB_PASSWORD не задана. Впишите пароль в .env.")
+        return 1
+    password = settings.mcp_db_password.get_secret_value()
+    url = make_url(settings.database_url.get_secret_value()).set(drivername="postgresql")
+    try:
+        with psycopg.connect(url.render_as_string(hide_password=False)) as conn:
+            ensure_reader_role(conn, READER_ROLE, password)
+    except psycopg.Error as exc:
+        # Only the exception class: the message could echo the statement with the password.
+        print(f"Ошибка базы данных ({type(exc).__name__}): роль не создана.")
+        return 1
+    print(f"Роль {READER_ROLE} готова: только чтение.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,601 @@
+"""Channels section: list with progress, add form, pause/resume, per-channel post feed."""
+
+from datetime import UTC, date, datetime, timedelta
+from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, Form, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session
+
+from core.collector.channels import approve_review, queue_channel, reject_review
+from core.config import get_settings
+from core.db.models import Channel, Extraction, Forecast, Post, Setting
+from core.extraction.schema import TOPICS
+from core.forecasts import MIN_RATED, channel_ratings
+from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMError, PeakHoursDeferred
+from core.llm_gateway.stats import estimate_cost
+from core.metrics.aggregate import channel_charts
+from core.profile.profile import build_profile
+from web.deps import LlmDep, SessionDep
+from web.templating import status_label, templates
+
+PAGE_SIZE = 50
+TOPIC_LABELS = {
+    "sanctions_trade": "Санкции и торговля",
+    "money_markets": "Деньги и рынки",
+    "war_security": "Война и безопасность",
+    "energy_commodities": "Энергия и сырьё",
+    "politics": "Политика",
+    "other": "Другое",
+}
+VERDICT_LABELS = {
+    "confirmed": "роль подтверждается",
+    "partial": "роль подтверждается частично",
+    "not_confirmed": "роль не подтверждается",
+}
+PERIODS = ((1, "1 месяц"), (3, "3 месяца"), (6, "6 месяцев"), (12, "12 месяцев"))
+DEFAULT_ANALYZE_MONTHS = 12
+PURPOSE_MAX = 200
+
+router = APIRouter()
+
+
+def history_finished(channel: Channel) -> bool:
+    """The history backfill is over: the worker sets last_polled_at only when it finishes it."""
+    return channel.status == "active" or (
+        channel.status == "paused" and channel.last_polled_at is not None
+    )
+
+
+def progress_percent(channel: Channel) -> int | None:
+    """Backfill progress in % (None when the total is unknown)."""
+    if history_finished(channel):
+        return 100
+    total = channel.backfill_total
+    if not total:
+        return None
+    return max(0, min(100, (channel.backfill_done or 0) * 100 // total))
+
+
+def extraction_percent(session: Session, channel: Channel) -> int:
+    """Share of the channel's posts that are no longer in status 'new', in %.
+
+    Without posts it is 0 while the history is still loading and 100 once it is finished.
+    """
+    total, processed = session.execute(
+        select(func.count(), func.count().filter(Post.status != "new")).where(
+            Post.channel_id == channel.id
+        )
+    ).one()
+    if not total:
+        return 100 if progress_percent(channel) == 100 else 0
+    return processed * 100 // total
+
+
+def progress_context(session: Session, channel: Channel) -> dict:
+    """Two stages for the progress block: history backfill, then extraction.
+
+    The block keeps polling while the channel is being worked on (new/backfill/active) and one
+    of the stages is below 100%. A paused or failed channel does not move, so it is not polled.
+    """
+    history = progress_percent(channel)
+    extraction = extraction_percent(session, channel)
+    complete = history == 100 and extraction == 100
+    return {
+        "ch": channel,
+        "history": history,
+        "extraction": extraction,
+        "polling": channel.status in ("new", "backfill", "active") and not complete,
+    }
+
+
+def _roles(session: Session) -> list[str]:
+    value = session.scalar(select(Setting.value).where(Setting.key == "roles"))
+    return [r for r in value if isinstance(r, str)] if isinstance(value, list) else []
+
+
+def _render_list(
+    request: Request,
+    session: Session,
+    status_code: int = 200,
+    form: dict | None = None,
+    error: str | None = None,
+    message: str | None = None,
+):
+    counts = select(Post.channel_id, func.count().label("n")).group_by(Post.channel_id).subquery()
+    rows = session.execute(
+        select(Channel, func.coalesce(counts.c.n, 0))
+        .outerjoin(counts, counts.c.channel_id == Channel.id)
+        .order_by(Channel.id)
+    ).all()
+    context = {
+        "items": [{"ch": ch, "posts": n, "progress": progress_percent(ch)} for ch, n in rows],
+        "roles": _roles(session),
+        "periods": PERIODS,
+        "form": form or {"username": "", "months": 12, "role": "", "purpose": ""},
+        "error": error,
+        "message": message,
+    }
+    return templates.TemplateResponse(request, "channels.html", context, status_code=status_code)
+
+
+@router.get("/channels", response_class=HTMLResponse)
+def channels_page(request: Request, session: SessionDep):
+    return _render_list(request, session)
+
+
+@router.post("/channels", response_class=HTMLResponse)
+def channels_add(
+    request: Request,
+    session: SessionDep,
+    username: str = Form(""),
+    months: int = Form(12),
+    role: str = Form(""),
+    purpose: str = Form(""),
+    mode: str = Form("add"),
+):
+    """Queue a channel (status 'new'); the worker resolves it in Telegram. No Telegram here.
+
+    `mode=analyze` ("Быстрый анализ"): the worker only analyses the channel (status 'review');
+    the period is chosen later on the channel page, so the one from the form is ignored.
+    """
+    analyze = mode == "analyze"
+    form = {"username": username, "months": months, "role": role, "purpose": purpose}
+
+    def fail(text: str):
+        session.rollback()
+        return _render_list(request, session, 400, form=form, error=text)
+
+    if analyze:
+        months = DEFAULT_ANALYZE_MONTHS
+    elif months not in {m for m, _ in PERIODS}:
+        return fail("Период должен быть 1, 3, 6 или 12 месяцев.")
+    if role and role not in _roles(session):
+        return fail("Такой роли нет в настройках.")
+
+    try:
+        result = queue_channel(
+            session, username, months, role or None, purpose.strip() or None, analyze_only=analyze
+        )
+    except ValueError as e:
+        return fail(str(e))
+    session.commit()
+
+    ch = result.channel
+    if not result.created:
+        label = f"@{ch.username}" if ch.username else f"№{ch.id}"
+        return _render_list(
+            request,
+            session,
+            message=f"Канал {label} уже добавлен (статус: {status_label(ch.status)}), "
+            "ничего не изменено.",
+        )
+    return RedirectResponse(f"/channels/{ch.id}" if analyze else "/channels", status_code=303)
+
+
+def _safe_next(value: str) -> str:
+    return value if value.startswith("/channels") else "/channels"
+
+
+def _get_channel(session: Session, channel_id: int) -> Channel:
+    channel = session.get(Channel, channel_id)
+    if channel is None:
+        raise HTTPException(404, "Канал не найден")
+    return channel
+
+
+@router.post("/channels/{channel_id}/pause")
+def channel_pause(channel_id: int, session: SessionDep, next: str = Form("/channels")):
+    channel = _get_channel(session, channel_id)
+    if channel.status in ("backfill", "active"):
+        channel.status = "paused"
+        session.commit()
+    return RedirectResponse(_safe_next(next), status_code=303)
+
+
+@router.post("/channels/{channel_id}/resume")
+def channel_resume(channel_id: int, session: SessionDep, next: str = Form("/channels")):
+    channel = _get_channel(session, channel_id)
+    if channel.status == "paused":
+        # A channel that never finished its history goes back to the backfill.
+        channel.status = "active" if history_finished(channel) else "backfill"
+        session.commit()
+    return RedirectResponse(_safe_next(next), status_code=303)
+
+
+def _parse_date(value: str) -> date | None:
+    try:
+        return date.fromisoformat(value) if value else None
+    except ValueError:
+        return None
+
+
+def _extraction_filter(forecast: bool, topic: str, reviewed: bool):
+    """One EXISTS over the post's current extraction (no duplicate post rows).
+
+    Returns None when no extraction filter is set. "Has forecast" means a row in `forecasts`
+    that belongs to the current extraction (claims with a failed quote check are not copied there).
+    """
+    conditions = []
+    if forecast:
+        conditions.append(
+            select(Forecast.id).where(Forecast.extraction_id == Extraction.id).exists()
+        )
+    if topic:
+        conditions.append(Extraction.data["topics"].contains([topic]))
+    if reviewed:
+        conditions.append(Extraction.review.is_not(None))
+    if not conditions:
+        return None
+    return (
+        select(Extraction.id)
+        .where(Extraction.post_id == Post.id, Extraction.is_current, *conditions)
+        .exists()
+    )
+
+
+def _feed_context(
+    session: Session,
+    channel_id: int,
+    q: str | None,
+    date_from: str | None,
+    date_to: str | None,
+    page: int,
+    forecast: str | None = None,
+    topic: str | None = None,
+    reviewed: str | None = None,
+) -> dict:
+    q = (q or "").strip()
+    date_from = (date_from or "").strip()
+    date_to = (date_to or "").strip()
+    page = max(page, 1)
+    tz = ZoneInfo(get_settings().app_tz)
+    # Checkboxes are on when the value is "1"; an unknown topic is ignored (the select
+    # only offers known ones, so it can come only from a hand-made URL).
+    forecast_on = forecast == "1"
+    reviewed_on = reviewed == "1"
+    topic = (topic or "").strip()
+    if topic not in TOPICS:
+        topic = ""
+
+    stmt = select(Post).where(Post.channel_id == channel_id)
+    extraction_exists = _extraction_filter(forecast_on, topic, reviewed_on)
+    if extraction_exists is not None:
+        stmt = stmt.where(extraction_exists)
+    if q:
+        stmt = stmt.where(
+            or_(
+                Post.search.op("@@")(func.websearch_to_tsquery("russian", q)),
+                Post.search.op("@@")(func.websearch_to_tsquery("english", q)),
+            )
+        )
+    # Dates are calendar days in the app time zone; date_to is inclusive.
+    errors = []
+    bounds = {}
+    for key, raw, name in (("from", date_from, "С даты"), ("to", date_to, "По дату")):
+        parsed = _parse_date(raw)
+        if raw and parsed is None:
+            errors.append(f"«{name}»: ожидается дата в формате ГГГГ-ММ-ДД.")
+        bounds[key] = parsed
+    if bounds["from"]:
+        d = bounds["from"]
+        stmt = stmt.where(Post.date >= datetime(d.year, d.month, d.day, tzinfo=tz))
+    if bounds["to"]:
+        d = bounds["to"]
+        stmt = stmt.where(
+            Post.date < datetime(d.year, d.month, d.day, tzinfo=tz) + timedelta(days=1)
+        )
+
+    rows = session.scalars(
+        stmt.order_by(Post.date.desc(), Post.id.desc())
+        .offset((page - 1) * PAGE_SIZE)
+        .limit(PAGE_SIZE + 1)
+    ).all()
+
+    def query_string(target_page: int) -> str:
+        params = {
+            "q": q,
+            "date_from": date_from,
+            "date_to": date_to,
+            "forecast": "1" if forecast_on else "",
+            "topic": topic,
+            "reviewed": "1" if reviewed_on else "",
+        }
+        params = {k: v for k, v in params.items() if v}
+        if target_page > 1:
+            params["page"] = str(target_page)
+        return "?" + urlencode(params) if params else ""
+
+    return {
+        "channel_id": channel_id,
+        "posts": rows[:PAGE_SIZE],
+        "page": page,
+        "qs_prev": query_string(page - 1) if page > 1 else None,
+        "qs_next": query_string(page + 1) if len(rows) > PAGE_SIZE else None,
+        "q": q,
+        "date_from": date_from,
+        "date_to": date_to,
+        "forecast": forecast_on,
+        "topic": topic,
+        "reviewed": reviewed_on,
+        "topics": [(t, TOPIC_LABELS.get(t, t)) for t in TOPICS],
+        "filter_errors": errors,
+    }
+
+
+def profile_context(
+    session: Session,
+    channel: Channel,
+    message: str | None = None,
+    error: str | None = None,
+) -> dict:
+    """Context of the profile block: stored profile, role choices and the recalculation price."""
+    profile = channel.profile if isinstance(channel.profile, dict) else None
+    answer = profile.get("answer") if profile else None
+    answer = answer if isinstance(answer, dict) else None
+    suggested = answer.get("suggested_role") if answer else None
+    return {
+        "ch": channel,
+        "profile": profile,
+        "stats": (profile or {}).get("stats") or {},
+        "answer": answer,
+        "verdict_label": VERDICT_LABELS.get(channel.profile_verdict or ""),
+        "suggested_role": suggested if suggested != channel.role_main else None,
+        "roles": _roles(session),
+        "estimate": estimate_cost(session, "profile", 1),
+        "message": message,
+        "error": error,
+    }
+
+
+def rating_context(session: Session, channel: Channel) -> dict:
+    """Context of the rating block: the channel's row of `channel_ratings` (None if absent)."""
+    row = next((r for r in channel_ratings(session) if r.channel_id == channel.id), None)
+    return {"rating": row, "min_rated": MIN_RATED}
+
+
+def _render_profile(
+    request: Request,
+    session: Session,
+    channel: Channel,
+    message: str | None = None,
+    error: str | None = None,
+    status_code: int = 200,
+):
+    context = profile_context(session, channel, message, error)
+    return templates.TemplateResponse(request, "_profile.html", context, status_code=status_code)
+
+
+@router.get("/channels/{channel_id}", response_class=HTMLResponse)
+def channel_page(
+    request: Request,
+    channel_id: int,
+    session: SessionDep,
+    q: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    page: int = 1,
+    forecast: str | None = None,
+    topic: str | None = None,
+    reviewed: str | None = None,
+):
+    channel = _get_channel(session, channel_id)
+    if channel.status == "review":
+        return _render_review(request, session, channel)
+    context = _feed_context(
+        session, channel_id, q, date_from, date_to, page, forecast, topic, reviewed
+    )
+    context.update(progress_context(session, channel))
+    context.update(profile_context(session, channel))
+    context.update(rating_context(session, channel))
+    context["charts"] = channel_charts(session, channel_id)
+    return templates.TemplateResponse(request, "channel.html", context)
+
+
+@router.get("/channels/{channel_id}/progress", response_class=HTMLResponse)
+def channel_progress(request: Request, channel_id: int, session: SessionDep):
+    """The progress block alone: polled every 5 s until history and extraction reach 100%."""
+    channel = _get_channel(session, channel_id)
+    return templates.TemplateResponse(request, "_progress.html", progress_context(session, channel))
+
+
+@router.post("/channels/{channel_id}/profile/rebuild", response_class=HTMLResponse)
+def profile_rebuild(request: Request, channel_id: int, session: SessionDep, llm: LlmDep):
+    """Rebuild the profile now (synchronously); answers with the profile block."""
+    channel = _get_channel(session, channel_id)
+
+    def fail(text: str):
+        session.rollback()
+        return _render_profile(request, session, channel, error=text, status_code=400)
+
+    try:
+        # The LLM call goes first: the gateway commits the session after writing llm_usage.
+        build_profile(session, channel, llm)
+        session.commit()
+    except BudgetExceeded:
+        return fail("Месячный лимит расходов на DeepSeek исчерпан.")
+    except PeakHoursDeferred:
+        return fail("Сейчас часы пик: вызов отложен, попробуйте позже.")
+    except LLMBadResponse as e:
+        return fail(f"Модель ответила неверно дважды подряд: {e}")
+    except LLMError as e:
+        return fail(f"Ошибка обращения к DeepSeek: {e}")
+    except LookupError:
+        return fail("Нет активного промпта профиля.")
+    return _render_profile(request, session, channel, message="Профиль пересчитан.")
+
+
+def _set_role(request: Request, session: Session, channel: Channel, role: str, message: str):
+    """Set `role_main` to a role from the settings list; 400 for any other value."""
+    if not role or role not in _roles(session):
+        session.rollback()
+        return _render_profile(
+            request, session, channel, error="Такой роли нет в настройках.", status_code=400
+        )
+    channel.role_main = role
+    session.commit()
+    return _render_profile(request, session, channel, message=message)
+
+
+@router.post("/channels/{channel_id}/profile/accept-role", response_class=HTMLResponse)
+def profile_accept_role(request: Request, channel_id: int, session: SessionDep):
+    """'Принять роль': role_main becomes the role suggested by the profile."""
+    channel = _get_channel(session, channel_id)
+    profile = channel.profile if isinstance(channel.profile, dict) else {}
+    answer = profile.get("answer") if isinstance(profile.get("answer"), dict) else {}
+    role = answer.get("suggested_role")
+    if not isinstance(role, str) or not role:
+        return _render_profile(
+            request, session, channel, error="В профиле нет предложенной роли.", status_code=400
+        )
+    return _set_role(request, session, channel, role, f"Роль канала: «{role}».")
+
+
+@router.post("/channels/{channel_id}/profile/set-role", response_class=HTMLResponse)
+def profile_set_role(request: Request, channel_id: int, session: SessionDep, role: str = Form("")):
+    """'Сменить роль': role_main becomes the chosen role."""
+    channel = _get_channel(session, channel_id)
+    return _set_role(request, session, channel, role, f"Роль канала: «{role}».")
+
+
+def period_options(session: Session, channel: Channel) -> list[dict]:
+    """Periods for the 'review' form: months, label, message count and price estimate.
+
+    The count comes from the quick analysis (`quick["counts"]`, keys are strings); an unknown
+    count gives no price either (None).
+    """
+    counts = (channel.quick or {}).get("counts") or {}
+    options = []
+    for months, label in PERIODS:
+        count = counts.get(str(months))
+        count = count if isinstance(count, int) and not isinstance(count, bool) else None
+        cost = estimate_cost(session, "extraction", count) if count is not None else None
+        options.append({"months": months, "label": label, "count": count, "cost": cost})
+    return options
+
+
+def _review_context(
+    session: Session,
+    channel: Channel,
+    form: dict | None = None,
+    error: str | None = None,
+) -> dict:
+    suggestion = (channel.quick or {}).get("suggestion")
+    suggestion = suggestion if isinstance(suggestion, dict) else None
+    # {"no_sample": true} is a final answer without recommendations: the form is shown empty.
+    advice = suggestion if suggestion and not suggestion.get("no_sample") else {}
+    roles = _roles(session)
+    if form is None:
+        # What the author typed when adding the channel wins over the model's advice.
+        role = channel.role_main or advice.get("role") or ""
+        topics = advice.get("topics")
+        form = {
+            "role": role if role in roles else "",
+            "purpose": channel.purpose or advice.get("purpose") or "",
+            "months": channel.backfill_months
+            if channel.backfill_months in {m for m, _ in PERIODS}
+            else DEFAULT_ANALYZE_MONTHS,
+        }
+    else:
+        topics = advice.get("topics")
+    topics = [TOPIC_LABELS.get(t, t) for t in topics if isinstance(t, str)] if topics else []
+    return {
+        "ch": channel,
+        "analyzing": suggestion is None,
+        "advice": advice,
+        "topic_labels": topics,
+        "roles": roles,
+        "options": period_options(session, channel),
+        "form": form,
+        "error": error,
+        "purpose_max": PURPOSE_MAX,
+    }
+
+
+def _render_review(
+    request: Request,
+    session: Session,
+    channel: Channel,
+    form: dict | None = None,
+    error: str | None = None,
+    status_code: int = 200,
+):
+    context = _review_context(session, channel, form, error)
+    return templates.TemplateResponse(
+        request, "channel_review.html", context, status_code=status_code
+    )
+
+
+@router.get("/channels/{channel_id}/review", response_class=HTMLResponse)
+def channel_review_fragment(request: Request, channel_id: int, session: SessionDep):
+    """The review block alone: polled every 5 s until the quick analysis has an answer."""
+    channel = _get_channel(session, channel_id)
+    return templates.TemplateResponse(
+        request, "_channel_review.html", _review_context(session, channel)
+    )
+
+
+@router.post("/channels/{channel_id}/approve", response_class=HTMLResponse)
+def channel_approve(
+    request: Request,
+    channel_id: int,
+    session: SessionDep,
+    months: int = Form(0),
+    role: str = Form(""),
+    purpose: str = Form(""),
+):
+    """'Добавить': review -> backfill with the chosen period, role and purpose. No Telegram."""
+    channel = _get_channel(session, channel_id)
+    form = {"role": role, "purpose": purpose, "months": months}
+
+    def fail(text: str):
+        session.rollback()
+        return _render_review(request, session, channel, form, text, 400)
+
+    purpose = purpose.strip()
+    if role and role not in _roles(session):
+        return fail("Такой роли нет в настройках.")
+    if len(purpose) > PURPOSE_MAX:
+        return fail(f"Цель не длиннее {PURPOSE_MAX} символов.")
+    try:
+        approve_review(session, channel, months, role or None, purpose or None, datetime.now(UTC))
+    except ValueError as e:
+        return fail(str(e))
+    session.commit()
+    return RedirectResponse("/channels", status_code=303)
+
+
+@router.post("/channels/{channel_id}/reject", response_class=HTMLResponse)
+def channel_reject(request: Request, channel_id: int, session: SessionDep):
+    """'Отклонить': review -> rejected."""
+    channel = _get_channel(session, channel_id)
+    try:
+        reject_review(session, channel)
+    except ValueError as e:
+        session.rollback()
+        return _render_review(request, session, channel, error=str(e), status_code=400)
+    session.commit()
+    return RedirectResponse("/channels", status_code=303)
+
+
+@router.get("/channels/{channel_id}/posts", response_class=HTMLResponse)
+def channel_posts(
+    request: Request,
+    channel_id: int,
+    session: SessionDep,
+    q: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    page: int = 1,
+    forecast: str | None = None,
+    topic: str | None = None,
+    reviewed: str | None = None,
+):
+    """The feed block alone: the HTMX target of the search form."""
+    _get_channel(session, channel_id)
+    context = _feed_context(
+        session, channel_id, q, date_from, date_to, page, forecast, topic, reviewed
+    )
+    return templates.TemplateResponse(request, "_posts.html", context)

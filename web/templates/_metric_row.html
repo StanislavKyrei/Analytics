@@ -1,0 +1,22 @@
+{# One row of the metrics table; the on/off buttons replace the row by HTMX (outerHTML). #}
+<tr id="metric-{{ m.id }}">
+  <td><a href="/metrics/{{ m.id }}">{{ m.name }}</a></td>
+  <td><code>{{ m.code }}</code></td>
+  <td>{{ type_labels.get(m.type, m.type) }}</td>
+  <td>{{ status_labels.get(m.status, m.status) }}</td>
+  <td class="num">{{ m.version }}</td>
+  <td>{{ where }}</td>
+  <td>
+    <form method="post" action="/metrics/{{ m.id }}/status" class="inline"
+          hx-post="/metrics/{{ m.id }}/status" hx-target="#metric-{{ m.id }}" hx-swap="outerHTML">
+      {% if m.status == "active" %}
+      <input type="hidden" name="status" value="off">
+      <button type="submit">Выключить</button>
+      {% else %}
+      <input type="hidden" name="status" value="active">
+      <button type="submit">Включить</button>
+      {% endif %}
+    </form>
+    <a class="inline" href="/metrics/{{ m.id }}/edit">Изменить</a>
+  </td>
+</tr>

@@ -1,0 +1,504 @@
+import json
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import select
+
+from core import drafts as drafts_module
+from core.bot import BotError
+from core.db.models import Channel, Digest, Draft, Extraction, Post, Prompt, PromptSnapshot
+from core.drafts import (
+    MAX_POSTS,
+    MAX_TEXT,
+    DraftFailed,
+    DraftStateError,
+    PublishError,
+    StoryNotFound,
+    approve,
+    collect_draft_input,
+    create_draft,
+    parse_text,
+    publish,
+    update_text,
+)
+from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMResult
+from core.llm_gateway.stats import estimate_cost
+from core.prompts import DEFAULT_PROMPTS_DIR, active_prompt, sync_prompt_files
+
+NOW = datetime(2026, 11, 2, 8, 0, tzinfo=UTC)
+_counter = {"n": 0}
+
+
+class FakeLLM:
+    """Returns scripted answers (dict, or an exception to raise) one per call."""
+
+    def __init__(self, *script, cost=0.003):
+        self.script = list(script)
+        self.cost = cost
+        self.calls: list[dict] = []
+
+    def __call__(self, session, **kwargs):
+        self.calls.append(kwargs)
+        item = self.script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return LLMResult(text="", data=item, cost_usd=self.cost, model="fake")
+
+
+@pytest.fixture
+def ready(db):
+    if db.scalar(select(Prompt).where(Prompt.kind == "draft", Prompt.is_active)) is None:
+        db.add(Prompt(kind="draft", version=9001, text="ПРОМПТ ЧЕРНОВИКА", is_active=True))
+    if db.get(PromptSnapshot, "draft-test") is None:
+        db.add(PromptSnapshot(hash="draft-test", text="p"))
+    db.flush()
+    return db
+
+
+def _channel(db, **kwargs):
+    _counter["n"] += 1
+    channel = Channel(status="active", username=f"drf{_counter['n']}", **kwargs)
+    db.add(channel)
+    db.flush()
+    return channel
+
+
+def _post(db, channel, claims=None, extracted=True, url="auto"):
+    _counter["n"] += 1
+    n = _counter["n"]
+    post = Post(
+        channel_id=channel.id,
+        tg_msg_id=n,
+        date=NOW - timedelta(hours=n % 20),
+        text="text",
+        url=f"https://t.me/x/{n}" if url == "auto" else url,
+        status="done",
+    )
+    db.add(post)
+    db.flush()
+    if extracted:
+        db.add(
+            Extraction(
+                post_id=post.id,
+                snapshot_hash="draft-test",
+                model="m",
+                data={"summary": f"Итог {n}", "claims": claims or []},
+                is_current=True,
+            )
+        )
+        db.flush()
+    return post
+
+
+def _digest(db, stories):
+    digest = Digest(
+        created_at=NOW,
+        period_from=NOW - timedelta(hours=12),
+        period_to=NOW,
+        content={"stories": stories},
+        cost_usd=0,
+    )
+    db.add(digest)
+    db.flush()
+    return digest
+
+
+def _story(key, positions, **kwargs):
+    return {
+        "key": key,
+        "title": f"Сюжет {key}",
+        "what_happened": "Случилось.",
+        "positions": positions,
+        "disagreement": None,
+        "new_vs_previous": None,
+        **kwargs,
+    }
+
+
+def _setup(db):
+    channel = _channel(db, title="Канал А", role_main="Аналитик")
+    ok = {"id": "c1", "kind": "fact", "text": "Факт", "quote": "дословно", "quote_ok": True}
+    bad = {"id": "c2", "kind": "fact", "text": "Не найден", "quote": "нет", "quote_ok": False}
+    post = _post(db, channel, claims=[ok, bad])
+    digest = _digest(
+        db,
+        [
+            _story(
+                "s-one",
+                [{"channel_id": channel.id, "post_ids": [post.id], "text": "Пишет так"}],
+            )
+        ],
+    )
+    return channel, post, digest
+
+
+def test_create_draft_saves_draft_with_status_draft(ready):
+    _, post, digest = _setup(ready)
+    llm = FakeLLM({"text": "  Текст поста  "})
+
+    draft = create_draft(ready, digest, "s-one", llm=llm)
+
+    assert draft.id is not None
+    assert draft.status == "draft"
+    assert draft.text == "Текст поста"
+    assert draft.digest_id == digest.id and draft.story_key == "s-one"
+    assert draft.published_msg_id is None
+    assert ready.get(Draft, draft.id) is draft
+    call = llm.calls[0]
+    assert call["purpose"] == "draft" and call["priority"] == "daily"
+    assert call["system"] == "ПРОМПТ ЧЕРНОВИКА"
+    assert "thinking" not in call  # the thinking mode stays off (gateway default)
+
+
+def test_unknown_story_key_raises_without_call(ready):
+    _, _, digest = _setup(ready)
+    llm = FakeLLM()
+
+    with pytest.raises(StoryNotFound) as info:
+        create_draft(ready, digest, "nope", llm=llm)
+
+    assert isinstance(info.value, LookupError)
+    assert "nope" in str(info.value) and "сюжета" in str(info.value)
+    assert llm.calls == []
+    assert ready.scalar(select(Draft).where(Draft.digest_id == digest.id)) is None
+
+
+def test_digest_without_stories_raises(ready):
+    digest = _digest(ready, [])
+    digest.content = {}
+    with pytest.raises(StoryNotFound):
+        create_draft(ready, digest, "x", llm=FakeLLM())
+
+
+def test_input_has_story_positions_quotes_and_links(ready):
+    channel, post, digest = _setup(ready)
+    other = _channel(ready, title=None, role_main="Инсайдер", role_extra="Новости")
+    other_post = _post(ready, other, extracted=False, url=None)
+    story = _story(
+        "s-two",
+        [
+            {"channel_id": channel.id, "post_ids": [post.id, post.id], "text": "А"},
+            {"channel_id": other.id, "post_ids": [other_post.id, 999999999], "text": "Б"},
+        ],
+        disagreement="Спорят",
+        new_vs_previous="Новое",
+    )
+
+    data = collect_draft_input(ready, digest, story)
+
+    assert data["story"] == {
+        "key": "s-two",
+        "title": "Сюжет s-two",
+        "what_happened": "Случилось.",
+        "disagreement": "Спорят",
+        "new_vs_previous": "Новое",
+    }
+    assert data["positions"][0] == {
+        "channel": "Канал А",
+        "role": "Аналитик",
+        "text": "А",
+        "post_ids": [post.id],
+    }
+    assert data["positions"][1]["channel"] == other.username  # no title: username
+    assert data["positions"][1]["role"] == "Инсайдер, Новости"
+    assert data["positions"][1]["post_ids"] == [other_post.id]  # the missing id is dropped
+    first, second = data["posts"]
+    assert first["id"] == post.id and first["url"] == post.url
+    assert first["quotes"] == [{"claim": "Факт", "kind": "fact", "quote": "дословно"}]
+    assert first["summary"].startswith("Итог")
+    assert second["url"] is None and second["quotes"] == [] and second["summary"] is None
+
+
+def test_input_is_limited_to_max_posts(ready):
+    channel = _channel(ready, title="К")
+    posts = [_post(ready, channel) for _ in range(MAX_POSTS + 5)]
+    ids = [p.id for p in posts]
+    story = _story("many", [{"channel_id": channel.id, "post_ids": ids, "text": "t"}])
+    digest = _digest(ready, [story])
+
+    data = collect_draft_input(ready, digest, story)
+
+    assert [p["id"] for p in data["posts"]] == ids[:MAX_POSTS]
+    assert data["positions"][0]["post_ids"] == ids[:MAX_POSTS]
+
+
+def test_user_message_is_json_with_the_input(ready):
+    _, post, digest = _setup(ready)
+    llm = FakeLLM({"text": "ok"})
+
+    create_draft(ready, digest, "s-one", llm=llm)
+
+    payload = json.loads(llm.calls[0]["user"])
+    assert set(payload) == {"story", "positions", "posts"}
+    assert payload["posts"][0]["quotes"][0]["quote"] == "дословно"
+    assert "Не найден" not in llm.calls[0]["user"]  # a claim without a found quote is not sent
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [None, [], {}, {"text": 5}, {"text": ""}, {"text": "   "}, {"text": "я" * (MAX_TEXT + 1)}],
+)
+def test_bad_answer_is_retried_once_then_ok(ready, answer):
+    _, _, digest = _setup(ready)
+    llm = FakeLLM(answer, {"text": "Хороший"})
+
+    draft = create_draft(ready, digest, "s-one", llm=llm)
+
+    assert draft.text == "Хороший" and len(llm.calls) == 2
+
+
+def test_two_bad_answers_raise_and_save_nothing(ready):
+    _, _, digest = _setup(ready)
+    llm = FakeLLM({"text": "я" * (MAX_TEXT + 1)}, LLMBadResponse("не JSON"))
+
+    with pytest.raises(DraftFailed) as info:
+        create_draft(ready, digest, "s-one", llm=llm)
+
+    assert "черновик" in str(info.value)
+    assert ready.scalar(select(Draft).where(Draft.digest_id == digest.id)) is None
+
+
+def test_text_of_exactly_max_length_is_accepted(ready):
+    _, _, digest = _setup(ready)
+    draft = create_draft(ready, digest, "s-one", llm=FakeLLM({"text": "я" * MAX_TEXT}))
+    assert len(draft.text) == MAX_TEXT
+
+
+def test_gateway_error_propagates_without_retry(ready):
+    _, _, digest = _setup(ready)
+    llm = FakeLLM(BudgetExceeded("лимит"), {"text": "x"})
+
+    with pytest.raises(BudgetExceeded):
+        create_draft(ready, digest, "s-one", llm=llm)
+
+    assert len(llm.calls) == 1
+    assert ready.scalar(select(Draft).where(Draft.digest_id == digest.id)) is None
+
+
+def test_several_drafts_per_story_are_allowed(ready):
+    _, _, digest = _setup(ready)
+    one = create_draft(ready, digest, "s-one", llm=FakeLLM({"text": "1"}))
+    two = create_draft(ready, digest, "s-one", llm=FakeLLM({"text": "2"}))
+    assert one.id != two.id
+
+
+def test_parse_text():
+    assert parse_text({"text": " a "}) == "a"
+    with pytest.raises(ValueError):
+        parse_text("a")
+
+
+def test_real_draft_prompt_is_loaded_and_has_the_contract(db):
+    inserted = sync_prompt_files(db, DEFAULT_PROMPTS_DIR)
+
+    assert ("draft", 1) in inserted
+    prompt = active_prompt(db, "draft")
+    assert prompt.version == 1
+    text = prompt.text
+    assert "только JSON" in text and '{"text": "' in text
+    assert "4000" in text and "(заполнить в админке)" in text and "Как я пишу" in text
+    for name in ("story", "positions", "posts", "quotes", "url"):
+        assert name in text
+
+
+def test_estimate_cost_for_draft_works(db):
+    assert estimate_cost(db, "draft", 1) > 0
+
+
+# --- statuses and publishing (P2.11.3) ---
+
+
+class FakeSend:
+    """Records calls; returns a message id or raises the given exception."""
+
+    def __init__(self, result=555):
+        self.result = result
+        self.calls: list[tuple] = []
+
+    def __call__(self, chat_id, text):
+        self.calls.append((chat_id, text))
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+def _draft(db, status="draft", text="Текст поста"):
+    digest = _digest(db, [_story("s-one", [])])
+    draft = Draft(digest_id=digest.id, story_key="s-one", text=text, status=status)
+    db.add(draft)
+    db.flush()
+    return draft
+
+
+def test_update_text_strips_and_keeps_draft_status(db):
+    draft = _draft(db)
+
+    update_text(db, draft, "  Новый текст  ")
+
+    assert draft.text == "Новый текст" and draft.status == "draft"
+
+
+def test_update_text_of_approved_returns_to_draft(db):
+    draft = _draft(db, "approved")
+
+    update_text(db, draft, "Правка")
+
+    assert draft.text == "Правка" and draft.status == "draft"
+
+
+def test_update_text_of_published_is_forbidden(db):
+    draft = _draft(db, "published")
+
+    with pytest.raises(DraftStateError, match="Опубликованный"):
+        update_text(db, draft, "Правка")
+
+    assert draft.text == "Текст поста" and draft.status == "published"
+
+
+@pytest.mark.parametrize("bad", ["", "   \n", "я" * (MAX_TEXT + 1)])
+def test_update_text_rejects_empty_and_too_long(db, bad):
+    draft = _draft(db)
+
+    with pytest.raises(ValueError):
+        update_text(db, draft, bad)
+
+    assert draft.text == "Текст поста"
+
+
+def test_update_text_accepts_max_length(db):
+    draft = _draft(db)
+    update_text(db, draft, "я" * MAX_TEXT)
+    assert len(draft.text) == MAX_TEXT
+
+
+def test_approve_moves_draft_to_approved(db):
+    draft = _draft(db)
+
+    approve(db, draft)
+
+    assert draft.status == "approved"
+
+
+@pytest.mark.parametrize("status", ["approved", "published"])
+def test_approve_only_from_draft(db, status):
+    draft = _draft(db, status)
+
+    with pytest.raises(DraftStateError):
+        approve(db, draft)
+
+    assert draft.status == status
+
+
+def test_approve_rejects_empty_text(db):
+    draft = _draft(db, text="   ")
+
+    with pytest.raises(DraftStateError, match="Пустой"):
+        approve(db, draft)
+
+    assert draft.status == "draft"
+
+
+def test_publish_sends_and_marks_published(db):
+    draft = _draft(db, "approved")
+    send = FakeSend(555)
+
+    result = publish(db, draft, send, chat_id="@my_channel")
+
+    assert send.calls == [("@my_channel", "Текст поста")]
+    assert result is draft
+    assert draft.status == "published" and draft.published_msg_id == 555
+    db.expire(draft)
+    assert draft.status == "published" and draft.published_msg_id == 555
+
+
+def test_publish_uses_publish_chat_id_from_settings(db, monkeypatch):
+    monkeypatch.setattr(
+        drafts_module, "get_settings", lambda: SimpleNamespace(publish_chat_id="-100777")
+    )
+    draft = _draft(db, "approved")
+    send = FakeSend()
+
+    publish(db, draft, send)
+
+    assert send.calls == [("-100777", "Текст поста")]
+
+
+def test_publish_forbidden_without_approval(db):
+    draft = _draft(db)
+    send = FakeSend()
+
+    with pytest.raises(DraftStateError, match="не одобрен"):
+        publish(db, draft, send, chat_id="1")
+
+    assert send.calls == []
+    assert draft.status == "draft" and draft.published_msg_id is None
+
+
+def test_publish_twice_is_forbidden(db):
+    draft = _draft(db, "approved")
+    send = FakeSend(10)
+    publish(db, draft, send, chat_id="1")
+
+    with pytest.raises(DraftStateError, match="уже опубликован"):
+        publish(db, draft, send, chat_id="1")
+
+    assert len(send.calls) == 1
+    assert draft.published_msg_id == 10
+
+
+def test_publish_rechecks_status_in_database(db):
+    # The object in memory is stale (still approved) while the row was published elsewhere.
+    draft = _draft(db, "approved")
+    db.execute(
+        Draft.__table__.update()
+        .where(Draft.id == draft.id)
+        .values(status="published", published_msg_id=1)
+    )
+    assert draft.status == "approved"
+    send = FakeSend()
+
+    with pytest.raises(DraftStateError, match="уже опубликован"):
+        publish(db, draft, send, chat_id="1")
+
+    assert send.calls == []
+
+
+def test_publish_without_chat_id_fails_before_sending(db, monkeypatch):
+    monkeypatch.setattr(
+        drafts_module, "get_settings", lambda: SimpleNamespace(publish_chat_id=None)
+    )
+    draft = _draft(db, "approved")
+    send = FakeSend()
+
+    with pytest.raises(PublishError, match="PUBLISH_CHAT_ID"):
+        publish(db, draft, send)
+
+    assert send.calls == []
+    assert draft.status == "approved" and draft.published_msg_id is None
+
+
+def test_publish_bot_error_keeps_status_approved(db):
+    draft = _draft(db, "approved")
+    send = FakeSend(BotError("Bot API: chat not found"))
+
+    with pytest.raises(PublishError, match="chat not found"):
+        publish(db, draft, send, chat_id="1")
+
+    assert draft.status == "approved" and draft.published_msg_id is None
+    # The draft can be published again after the failure.
+    send.result = 99
+    publish(db, draft, send, chat_id="1")
+    assert draft.status == "published" and draft.published_msg_id == 99
+
+
+def test_full_flow_draft_edit_approve_publish(db):
+    draft = _draft(db)
+    approve(db, draft)
+    update_text(db, draft, "Правка после одобрения")
+    assert draft.status == "draft"
+    approve(db, draft)
+
+    publish(db, draft, FakeSend(5), chat_id="1")
+
+    assert draft.status == "published" and draft.text == "Правка после одобрения"

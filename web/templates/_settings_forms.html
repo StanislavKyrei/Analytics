@@ -1,0 +1,81 @@
+{# Edit forms of the settings page. Each section is replaced by HTMX (outerHTML) on save. #}
+{% macro frame(name, title, s, action, hint="") %}
+<section id="sec-{{ name }}">
+  <h3>{{ title }}</h3>
+  {% if s.message %}<p class="status ok">{{ s.message }}</p>{% endif %}
+  {% if s.error %}<p class="status fail">{{ s.error }}</p>{% endif %}
+  <form method="post" action="{{ action }}" class="stack"
+        hx-post="{{ action }}" hx-target="#sec-{{ name }}" hx-swap="outerHTML">
+    {{ caller() }}
+    <button type="submit">Сохранить</button>
+  </form>
+  {% if hint %}<p class="hint">{{ hint }}</p>{% endif %}
+</section>
+{% endmacro %}
+
+{% macro render(name, s) %}
+{% if name == "limits" %}
+{% call frame("limits", "Лимит и резерв", s, "/settings/limits", "Резерв — часть лимита, которую не трогает загрузка истории: она останавливается на «лимит − резерв», ежедневная работа идёт до лимита.") %}
+  <label>Лимит на месяц, $
+    <input type="text" name="limit" value="{{ s.form.limit }}" inputmode="decimal" required>
+  </label>
+  <label>Резерв, $
+    <input type="text" name="reserve" value="{{ s.form.reserve }}" inputmode="decimal" required>
+  </label>
+{% endcall %}
+{% elif name == "prices" %}
+{% call frame("prices", "Цены, $ за 1 млн токенов", s, "/settings/prices", "Сверьте с прайсом DeepSeek. В пиковые часы цена умножается на множитель.") %}
+  <label>Вход
+    <input type="text" name="input" value="{{ s.form.input }}" inputmode="decimal" required>
+  </label>
+  <label>Вход из кеша
+    <input type="text" name="input_cached" value="{{ s.form.input_cached }}" inputmode="decimal" required>
+  </label>
+  <label>Выход
+    <input type="text" name="output" value="{{ s.form.output }}" inputmode="decimal" required>
+  </label>
+  <label>Множитель в пик (не меньше 1)
+    <input type="text" name="peak_multiplier" value="{{ s.form.peak_multiplier }}" inputmode="decimal" required>
+  </label>
+{% endcall %}
+{% elif name == "peak" %}
+{% call frame("peak", "Пиковые часы (UTC)", s, "/settings/peak", "Интервалы через запятую, например «1-4, 6-10»: час начала включается, час конца — нет; часы от 0 до 24. Пусто — пиковых часов нет.") %}
+  <label>Интервалы
+    <input type="text" name="hours" value="{{ s.form.hours }}" placeholder="1-4, 6-10">
+  </label>
+{% endcall %}
+{% elif name == "digest_times" %}
+{% call frame("digest_times", "Расписание сводок (Asia/Tbilisi)", s, "/settings/digest-times", "Время ЧЧ:ММ через запятую, например «08:30, 19:00».") %}
+  <label>Время
+    <input type="text" name="times" value="{{ s.form.times }}" placeholder="08:30, 19:00" required>
+  </label>
+{% endcall %}
+{% elif name == "confidence" %}
+{% call frame("confidence", "Шкала уверенности", s, "/settings/confidence", "Вероятность от 0 до 1; с ростом уровня она не должна убывать. По ней код считает вероятность прогноза; оговорки — подсказка для модели, здесь не редактируются.") %}
+  <table>
+    <thead><tr><th>Уровень</th><th>Оговорки</th><th>Вероятность</th></tr></thead>
+    <tbody>
+    {% for row in s.scale %}
+      <tr>
+        <td>{{ row.level }}</td>
+        <td>{{ row.hedges }}</td>
+        <td><input type="text" name="p{{ row.level }}" value="{{ s.form['p' ~ row.level] }}" inputmode="decimal" size="6" required></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+{% endcall %}
+{% elif name == "roles" %}
+{% call frame("roles", "Роли каналов", s, "/settings/roles", "По одной роли в строке. Каналам, у которых уже стоит убранная роль, она остаётся.") %}
+  <label>Роли
+    <textarea name="text" rows="7">{{ s.form.text }}</textarea>
+  </label>
+{% endcall %}
+{% elif name == "schools" %}
+{% call frame("schools", "Школы", s, "/settings/schools", "По одной школе в строке.") %}
+  <label>Школы
+    <textarea name="text" rows="5">{{ s.form.text }}</textarea>
+  </label>
+{% endcall %}
+{% endif %}
+{% endmacro %}

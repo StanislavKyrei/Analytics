@@ -1,0 +1,41 @@
+body { font-family: system-ui, sans-serif; margin: 0; color: #222; }
+nav { display: flex; flex-wrap: wrap; gap: 1rem; padding: 0.75rem 1.5rem; background: #f0f2f5; }
+nav a { color: #345; text-decoration: none; }
+nav a.active { font-weight: 600; text-decoration: underline; }
+nav .brand { font-weight: 700; margin-right: 1rem; }
+.banner { padding: 0.6rem 1.5rem; }
+.banner.warn { background: #fdecea; color: #8a1c1c; border-bottom: 1px solid #f5c2c0; font-weight: 600; }
+main { padding: 1rem 1.5rem; }
+.status.ok { color: #1a7f37; }
+.status.fail { color: #c62828; }
+table { border-collapse: collapse; margin-bottom: 1.5rem; }
+th, td { text-align: left; padding: 0.35rem 0.75rem; border-bottom: 1px solid #ddd; }
+td.num, th.num { text-align: right; }
+form.inline { display: inline; margin-left: 0.5rem; }
+form.stack label { display: block; margin-bottom: 0.6rem; }
+form.stack input[type=text], form.stack textarea { display: block; width: 24rem; max-width: 100%; }
+form.filters { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; margin-bottom: 1rem; }
+form.filters input[type=search] { width: 18rem; }
+dl.info { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; }
+dl.info dt { color: #666; }
+dl.info dd { margin: 0; }
+.text { white-space: pre-wrap; overflow-wrap: anywhere; }
+pre.prompt-text { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 60rem; padding: 0.75rem; background: #f6f6f6; border: 1px solid #ddd; }
+form.stack textarea.wide { width: 60rem; }
+article.post { padding: 0.75rem 0; border-bottom: 1px solid #e3e3e3; max-width: 60rem; }
+article.post .meta { color: #666; font-size: 0.85rem; margin-bottom: 0.25rem; }
+.hint { color: #666; font-size: 0.85rem; }
+.pager { margin: 1rem 0; }
+details.extraction-box { margin-top: 0.4rem; }
+details.extraction-box summary { cursor: pointer; color: #0b57d0; }
+.extraction { margin: 0.5rem 0 0 1rem; padding-left: 0.75rem; border-left: 3px solid #e3e3e3; }
+.extraction h4 { margin: 0.8rem 0 0.2rem; }
+.extraction .item { margin: 0.3rem 0; }
+.extraction blockquote { margin: 0.2rem 0 0.2rem 1rem; color: #555; }
+.extraction .meta { color: #666; font-size: 0.85rem; }
+.extraction form.review { margin-top: 0.8rem; }
+section.story { max-width: 60rem; margin-bottom: 1.5rem; padding-bottom: 0.5rem; border-bottom: 1px solid #e3e3e3; }
+section.story h4 { margin: 0.8rem 0 0.2rem; }
+tr.active-row td { background: #eef3fb; }
+.htmx-indicator { opacity: 0; }
+.htmx-request .htmx-indicator, .htmx-request.htmx-indicator { opacity: 1; }

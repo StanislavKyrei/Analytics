@@ -1,0 +1,13 @@
+{# Two progress stages. While the channel is worked on and not at 100%, it polls itself every 5 s. #}
+<div id="channel-progress"{% if polling %} hx-get="/channels/{{ ch.id }}/progress" hx-trigger="every 5s" hx-swap="outerHTML"{% endif %}>
+  <p>Сбор истории:
+    {% if history is none %}
+    <span class="meta">ожидает данных</span>
+    {% else %}
+    <progress max="100" value="{{ history }}"></progress> {{ history }}%
+    {% endif %}
+  </p>
+  <p>Извлечение:
+    <progress max="100" value="{{ extraction }}"></progress> {{ extraction }}%
+  </p>
+</div>

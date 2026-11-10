@@ -1,0 +1,160 @@
+"""MCP server (stdio) for Claude: read-only tools over the analytics database.
+
+Nine tools wrap the functions of `mcp_server.queries`. Every call opens its own database
+session and closes it afterwards. stdout belongs to the JSON-RPC protocol, so nothing may be
+printed there; logging goes to stderr only.
+
+User errors (LookupError, ValueError from queries) are raised as is: FastMCP turns an exception
+of a tool into a result with `isError = true` whose text contains the Russian message.
+"""
+
+import logging
+import sys
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from typing import Any
+
+from mcp.server.fastmcp import FastMCP
+from sqlalchemy.orm import Session
+
+from mcp_server import queries
+
+SERVER_NAME = "geo"
+TOOL_NAMES = (
+    "list_channels",
+    "channel_posts",
+    "get_post",
+    "search_posts",
+    "list_metrics",
+    "metric_values",
+    "latest_digests",
+    "get_digest",
+    "forecasts",
+)
+
+SessionFactory = Callable[[], AbstractContextManager[Session]]
+
+INSTRUCTIONS = (
+    "Только чтение: база системы анализа Telegram-каналов (посты, извлечения, метрики, "
+    "сводки, прогнозы). Каналы можно указывать числовым id или @username. "
+    "Даты — в формате ГГГГ-ММ-ДД, время в ответах — по Asia/Tbilisi."
+)
+
+
+def setup_logging() -> None:
+    """Send all logs to stderr (stdout is reserved for the protocol)."""
+    logging.basicConfig(
+        level=logging.INFO,
+        stream=sys.stderr,
+        format="%(asctime)s %(levelname)s %(message)s",
+        force=True,
+    )
+
+
+def default_session_factory() -> SessionFactory:
+    """Session factory of the application (imported lazily: it creates the engine)."""
+    from core.db.session import SessionLocal
+
+    return SessionLocal
+
+
+def build_server(session_factory: SessionFactory | None = None) -> FastMCP:
+    """Create the FastMCP server with nine read-only tools.
+
+    `session_factory` returns a context manager yielding a Session (closed on exit);
+    by default it is `core.db.session.SessionLocal`.
+    """
+    factory = session_factory or default_session_factory()
+    mcp = FastMCP(SERVER_NAME, instructions=INSTRUCTIONS)
+
+    def run(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        with factory() as session:
+            return func(session, *args, **kwargs)
+
+    @mcp.tool()
+    def list_channels() -> list[dict]:
+        """Список всех каналов: id, @username, название, статус, язык, роли, сторона, школа,
+        назначение, число сохранённых постов и дата последнего поста."""
+        return run(queries.list_channels)
+
+    @mcp.tool()
+    def channel_posts(
+        channel: int | str,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        query: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict]:
+        """Последние посты одного канала (id или @username), новые первыми. Необязательно:
+        период date_from / date_to (ГГГГ-ММ-ДД, границы включительно), текстовый запрос query,
+        limit (по умолчанию 20, максимум 100). Длинные тексты обрезаются."""
+        return run(queries.channel_posts, channel, date_from, date_to, query, limit)
+
+    @mcp.tool()
+    def get_post(post_id: int) -> dict:
+        """Один пост по id: текст, ссылка, текущее извлечение (итог, утверждения, прогнозы,
+        цифры, события) и значения всех метрик текущей версии."""
+        return run(queries.get_post, post_id)
+
+    @mcp.tool()
+    def search_posts(
+        query: str,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        channels: list[int | str] | None = None,
+        limit: int | None = None,
+    ) -> list[dict]:
+        """Полнотекстовый поиск по постам всех каналов (русский и английский), новые первыми.
+        Необязательно: период date_from / date_to (ГГГГ-ММ-ДД), список каналов channels
+        (id или @username), limit (по умолчанию 20, максимум 100)."""
+        return run(queries.search_posts, query, date_from, date_to, channels, limit)
+
+    @mcp.tool()
+    def list_metrics() -> list[dict]:
+        """Список всех метрик: код, название, инструкция, тип, параметры, к каким ролям
+        применяется, группа, статус, версия и число значений текущей версии."""
+        return run(queries.list_metrics)
+
+    @mcp.tool()
+    def metric_values(
+        code: str,
+        channels: list[int | str] | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        by_month: bool = False,
+    ) -> dict:
+        """Значения метрики по коду (текущая версия): сводка и строки по постам либо, при
+        by_month = true, агрегат по месяцам. Необязательно: список каналов channels
+        (id или @username) и период date_from / date_to (ГГГГ-ММ-ДД)."""
+        return run(queries.metric_values, code, channels, date_from, date_to, by_month)
+
+    @mcp.tool()
+    def latest_digests(n: int | None = None) -> list[dict]:
+        """Последние n сводок (по умолчанию 5, максимум 100): id, даты, период и заголовки
+        сюжетов. Полный текст сводки — инструмент get_digest."""
+        return run(queries.latest_digests, n)
+
+    @mcp.tool()
+    def get_digest(digest_id: int) -> dict:
+        """Сводка целиком по id: период и сюжеты (заголовок, что произошло, позиции каналов
+        с id постов)."""
+        return run(queries.get_digest, digest_id)
+
+    @mcp.tool()
+    def forecasts(
+        channel: int | str | None = None,
+        status: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict]:
+        """Прогнозы из текущих извлечений. Необязательно: канал channel (id или @username),
+        статус status — open (ждёт срока), due (срок прошёл, не проверен), resolved
+        (проверен), unverifiable (нет срока); limit (по умолчанию 20, максимум 100)."""
+        return run(queries.forecasts, channel, status, limit)
+
+    return mcp
+
+
+def main() -> None:
+    """Run the server over stdio."""
+    setup_logging()
+    build_server().run(transport="stdio")

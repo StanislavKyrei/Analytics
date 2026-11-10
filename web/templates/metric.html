@@ -1,0 +1,106 @@
+{% extends "base.html" %}
+{% block title %}{{ m.name }} — Метрики — geo-analytics{% endblock %}
+{% block content %}
+<p><a href="/metrics">← Метрики</a></p>
+<h1>{{ m.name }}</h1>
+<p>
+  Код: <code>{{ m.code }}</code> · тип: {{ type_labels.get(m.type, m.type) }} ·
+  статус: {{ status_labels.get(m.status, m.status) }} · версия {{ m.version }} ·
+  где считается: {{ where }} · группа: {{ m.group_name or "без группы" }}
+</p>
+<p><a href="/metrics/{{ m.id }}/edit">Изменить</a></p>
+
+<h2>Инструкция</h2>
+<p style="white-space: pre-wrap">{{ m.instruction }}</p>
+<p>Параметры: <code>{{ params_json }}</code></p>
+
+<h2 id="compare">Сравнение каналов</h2>
+{% if compare_text %}
+<p>Свободный текст не сравнивается: для него нет осмысленного среднего.</p>
+{% else %}
+<form method="get" action="/metrics/{{ m.id }}#compare" class="filters">
+  <label>с <input type="date" name="date_from" value="{{ compare_from }}"></label>
+  <label>по <input type="date" name="date_to" value="{{ compare_to }}"></label>
+  <button type="submit">Показать</button>
+  <a href="/metrics/{{ m.id }}#compare">Весь период</a>
+</form>
+<p class="hint">Текущая версия метрики ({{ m.version }}); посты по дате публикации (UTC).</p>
+{% if compare_error %}
+<p class="status fail">{{ compare_error }}</p>
+{% elif compare_rows %}
+<table>
+  <thead>
+    <tr><th>Канал</th><th class="num">Постов</th><th>Значение</th></tr>
+  </thead>
+  <tbody>
+  {% for r in compare_rows %}
+    <tr>
+      <td><a href="/channels/{{ r.channel_id }}">{{ r.name }}</a></td>
+      <td class="num">{{ r.posts }}</td>
+      <td>{{ r.text }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+<div id="compare-chart" style="width: 100%; height: {{ 120 + compare_rows|length * 36 }}px"></div>
+<script src="/static/echarts.min.js"></script>
+<script>
+  (function () {
+    var c = {{ compare_chart|tojson }};
+    var chart = echarts.init(document.getElementById("compare-chart"));
+    var yAxis = { type: "value", name: c.unit };
+    if (c.type === "scale") { yAxis.min = c.params.min; yAxis.max = c.params.max; }
+    if (c.type === "boolean" || c.type === "choice") { yAxis.max = 100; }
+    chart.setOption({
+      tooltip: {
+        trigger: "axis",
+        formatter: function (items) {
+          var n = c.n[items[0].dataIndex];
+          var lines = items.map(function (it) { return it.marker + it.seriesName + ": " + it.value; });
+          return items[0].axisValue + " (постов: " + n + ")<br>" + lines.join("<br>");
+        }
+      },
+      legend: c.series.length > 1 ? { type: "scroll", bottom: 0 } : undefined,
+      grid: { left: 60, right: 20, top: 30, bottom: c.series.length > 1 ? 50 : 30 },
+      xAxis: { type: "category", data: c.channels, axisLabel: { interval: 0, rotate: 30 } },
+      yAxis: yAxis,
+      series: c.series.map(function (s) {
+        var item = { name: s.name, type: "bar", data: s.data };
+        if (c.stacked) { item.stack = "total"; }
+        return item;
+      })
+    });
+    window.addEventListener("resize", function () { chart.resize(); });
+  })();
+</script>
+{% else %}
+<p>Нет значений за период.</p>
+{% endif %}
+{% endif %}
+
+<h2>Версии</h2>
+<table>
+  <thead>
+    <tr><th class="num">Версия</th><th>Изменена</th><th>Тип</th><th>Параметры</th><th>Инструкция</th></tr>
+  </thead>
+  <tbody>
+  {% for v in versions %}
+    <tr>
+      <td class="num">{{ v.version }}{% if v.current %} (текущая){% endif %}</td>
+      <td>{{ v.changed_at|local_dt }}</td>
+      <td>{{ type_labels.get(v.type, v.type) }}</td>
+      <td><code>{{ v.params|tojson }}</code></td>
+      <td style="white-space: pre-wrap">{{ v.instruction }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+{% if m.status == "active" %}
+<h2 id="runs">Посчитать для истории</h2>
+{% include "_metric_runs.html" %}
+{% endif %}
+
+<h2>Пробный прогон</h2>
+{% include "_metric_trial.html" %}
+{% endblock %}

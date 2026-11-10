@@ -1,0 +1,33 @@
+{% for err in filter_errors %}<p class="status fail">{{ err }}</p>{% endfor %}
+{% for p in posts %}
+<article class="post">
+  <div class="meta">
+    {{ p.date|local_dt }}
+    · просмотры: {{ p.views if p.views is not none else "—" }}
+    {% if p.url %}· <a href="{{ p.url }}" target="_blank" rel="noopener">пост в Telegram</a>{% endif %}
+  </div>
+  <div class="text">{{ (p.text or "(без текста)")|clip }}</div>
+  {% if p.status in ("done", "skipped") %}
+  <details class="extraction-box">
+    <summary hx-get="/posts/{{ p.id }}/extraction" hx-trigger="click once"
+             hx-target="#extraction-{{ p.id }}" hx-swap="innerHTML">Извлечено</summary>
+    <div id="extraction-{{ p.id }}">Загрузка…</div>
+  </details>
+  {% endif %}
+</article>
+{% else %}
+<p>Постов не найдено.</p>
+{% endfor %}
+{% if qs_prev is not none or qs_next is not none %}
+<p class="pager">
+  {% if qs_prev is not none %}
+  <a href="/channels/{{ channel_id }}{{ qs_prev }}" hx-get="/channels/{{ channel_id }}/posts{{ qs_prev }}"
+     hx-target="#posts">← Новее</a>
+  {% endif %}
+  страница {{ page }}
+  {% if qs_next is not none %}
+  <a href="/channels/{{ channel_id }}{{ qs_next }}" hx-get="/channels/{{ channel_id }}/posts{{ qs_next }}"
+     hx-target="#posts">Старее →</a>
+  {% endif %}
+</p>
+{% endif %}

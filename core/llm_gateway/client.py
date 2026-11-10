@@ -1,0 +1,236 @@
+"""The single entry point for LLM calls: budget check, retries, cost, usage record."""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+
+import openai
+from sqlalchemy.orm import Session
+
+from core.config import get_settings
+from core.db.models import LlmUsage
+from core.db.settings import get_setting
+from core.llm_gateway.errors import LLMBadResponse, LLMError
+from core.llm_gateway.pricing import call_cost, check_budget, is_peak
+from core.llm_gateway.stats import month_spent
+
+log = logging.getLogger(__name__)
+
+DEFAULT_MODEL = "deepseek-flash"
+BASE_URL = "https://api.deepseek.com"
+# Pauses (seconds) before the 1st and the 2nd retry.
+RETRY_PAUSES = (2, 5)
+RETRYABLE = (
+    openai.APIConnectionError,  # includes APITimeoutError
+    openai.RateLimitError,
+    openai.InternalServerError,
+)
+
+_DEFAULT_PRICES = {"input": 0.15, "input_cached": 0.003, "output": 0.60, "peak_multiplier": 2}
+
+
+@dataclass
+class LLMResult:
+    text: str
+    data: dict[str, Any] | None
+    cost_usd: float
+    usage: dict[str, Any] = field(default_factory=dict)
+    model: str = DEFAULT_MODEL
+
+
+_client: openai.OpenAI | None = None
+
+
+def get_client() -> openai.OpenAI:
+    """Lazily created DeepSeek client (OpenAI-compatible SDK); no SDK-level retries."""
+    global _client
+    if _client is None:
+        key = get_settings().deepseek_api_key
+        if key is None or not key.get_secret_value():
+            raise LLMError("DEEPSEEK_API_KEY не задан")
+        _client = openai.OpenAI(
+            api_key=key.get_secret_value(), base_url=BASE_URL, max_retries=0, timeout=120
+        )
+    return _client
+
+
+def _int(value: Any) -> int:
+    return int(value) if isinstance(value, int | float) else 0
+
+
+def parse_usage(usage: Any) -> dict[str, int]:
+    """Token counts from the response `usage`.
+
+    `input_tokens` is the input WITHOUT cache hits. The cache hits are read from
+    `prompt_tokens_details.prompt_cache_hit_tokens`, falling back to the top-level
+    `prompt_cache_hit_tokens`. Reasoning tokens are informational only.
+    """
+    if usage is None:
+        return {"input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0}
+    prompt = _int(getattr(usage, "prompt_tokens", 0))
+    details = getattr(usage, "prompt_tokens_details", None)
+    cached = _int(getattr(details, "prompt_cache_hit_tokens", None))
+    if not cached:
+        cached = _int(getattr(usage, "prompt_cache_hit_tokens", None))
+    cached = min(cached, prompt)
+    completion_details = getattr(usage, "completion_tokens_details", None)
+    return {
+        "input_tokens": prompt - cached,
+        "cached_tokens": cached,
+        "output_tokens": _int(getattr(usage, "completion_tokens", 0)),
+        "reasoning_tokens": _int(getattr(completion_details, "reasoning_tokens", None)),
+    }
+
+
+def _record(
+    session: Session,
+    *,
+    now: datetime,
+    purpose: str,
+    priority: str,
+    tokens: dict[str, int],
+    cost: float,
+    peak: bool,
+    ok: bool,
+    error: str | None,
+    items: int | None,
+) -> None:
+    session.add(
+        LlmUsage(
+            ts=now,
+            purpose=purpose,
+            priority=priority,
+            model=DEFAULT_MODEL,
+            input_tokens=tokens["input_tokens"],
+            cached_tokens=tokens["cached_tokens"],
+            output_tokens=tokens["output_tokens"],
+            cost_usd=cost,
+            is_peak=peak,
+            ok=ok,
+            error=error[:1000] if error else None,
+            items=items,
+        )
+    )
+    session.commit()
+
+
+def call_llm(
+    session: Session,
+    *,
+    purpose: str,
+    priority: str,
+    system: str,
+    user: str,
+    json_mode: bool = True,
+    thinking: bool = False,
+    items: int | None = None,
+    client: Any = None,
+    now: datetime | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> LLMResult:
+    """Call DeepSeek. Commits the session after writing `llm_usage`.
+
+    Raises BudgetExceeded / PeakHoursDeferred (nothing is called or recorded),
+    LLMBadResponse (answer is unusable; usage is recorded), LLMError (no key,
+    retries exhausted or non-retryable API error; a failed row is recorded).
+    The thinking mode of the model is ON by default, so it is always set explicitly.
+    """
+    now = now or datetime.now(UTC)
+    peak = is_peak(now, get_setting(session, "peak_hours_utc", [[1, 4], [6, 10]]))
+    check_budget(
+        month_spent(session, now),
+        float(get_setting(session, "monthly_limit_usd", 20)),
+        float(get_setting(session, "reserve_usd", 8)),
+        priority,
+        peak,
+    )
+    if client is None:
+        client = get_client()
+    prices = get_setting(session, "llm_prices", _DEFAULT_PRICES)
+
+    kwargs: dict[str, Any] = {
+        "model": DEFAULT_MODEL,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "extra_body": {"thinking": {"type": "enabled" if thinking else "disabled"}},
+    }
+    if json_mode:
+        kwargs["response_format"] = {"type": "json_object"}
+
+    empty = {"input_tokens": 0, "cached_tokens": 0, "output_tokens": 0}
+    record = {
+        "now": now,
+        "purpose": purpose,
+        "priority": priority,
+        "peak": peak,
+        "items": items,
+    }
+
+    def _record_failure(exc: Exception) -> None:
+        _record(
+            session,
+            tokens=empty,
+            cost=0.0,
+            ok=False,
+            error=f"{type(exc).__name__}: {exc}",
+            **record,
+        )
+
+    response = None
+    pauses = list(RETRY_PAUSES)
+    while True:
+        try:
+            response = client.chat.completions.create(**kwargs)
+            break
+        except RETRYABLE as exc:
+            if not pauses:
+                log.error("LLM call failed after retries (%s): %s", purpose, exc)
+                _record_failure(exc)
+                raise LLMError(f"LLM недоступен после повторов: {exc}") from exc
+            pause = pauses.pop(0)
+            log.warning("LLM call failed (%s), retry in %s s: %s", purpose, pause, exc)
+            sleep(pause)
+        except openai.OpenAIError as exc:
+            log.error("LLM call failed (%s): %s", purpose, exc)
+            _record_failure(exc)
+            raise LLMError(f"Ошибка LLM: {exc}") from exc
+
+    tokens = parse_usage(getattr(response, "usage", None))
+    cost = call_cost(
+        tokens["input_tokens"], tokens["cached_tokens"], tokens["output_tokens"], prices, peak
+    )
+    if tokens["reasoning_tokens"]:
+        log.warning("LLM spent %s reasoning tokens (%s)", tokens["reasoning_tokens"], purpose)
+    usage = {**tokens, "is_peak": peak}
+
+    choices = getattr(response, "choices", None) or []
+    text = (choices[0].message.content or "") if choices else ""
+
+    data: dict[str, Any] | None = None
+    error: str | None = None
+    if not text.strip():
+        error = "empty response"
+    elif json_mode:
+        try:
+            parsed = json.loads(text)
+        except ValueError as exc:
+            error = f"invalid JSON: {exc}"
+        else:
+            if isinstance(parsed, dict):
+                data = parsed
+            else:
+                error = "JSON is not an object"
+
+    # The call is paid in any case, so usage is recorded before a bad answer is raised.
+    _record(session, tokens=tokens, cost=cost, ok=error is None, error=error, **record)
+    if error:
+        raise LLMBadResponse(f"Некорректный ответ модели: {error}")
+    return LLMResult(text=text, data=data, cost_usd=cost, usage=usage, model=DEFAULT_MODEL)

@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}Черновик — geo-analytics{% endblock %}
+{% block content %}
+<p><a href="/drafts">← Редакция</a></p>
+<h1>Черновик: {{ title }}</h1>
+<p class="meta">статус: <b>{{ status_label }}</b>
+  · создан: {{ draft.created_at|local_dt }} · изменён: {{ draft.updated_at|local_dt }}
+  · <a href="/digests/{{ draft.digest_id }}">сводка</a></p>
+{% if notice %}<p class="status ok">{{ notice }}</p>{% endif %}
+
+{% if draft.status == "published" %}
+<p>Опубликовано в канал, номер сообщения: <b>{{ draft.published_msg_id }}</b>. Текст нельзя изменить.</p>
+<div class="text">{{ draft.text }}</div>
+{% else %}
+<form class="stack" hx-post="/drafts/{{ draft.id }}/save" hx-target="#action-result" hx-swap="innerHTML"
+      hx-disabled-elt="find button">
+  <label>Текст поста (не длиннее {{ max_text }} символов)
+    <textarea class="wide" name="text" rows="16"
+              hx-post="/drafts/{{ draft.id }}/preview" hx-trigger="input changed delay:400ms"
+              hx-target="#preview" hx-swap="innerHTML">{{ draft.text }}</textarea>
+  </label>
+  <button type="submit">Сохранить</button>
+</form>
+{% if draft.status == "approved" %}
+<p class="hint">Если изменить одобренный текст, одобрение снимется: черновик нужно одобрить заново.</p>
+{% endif %}
+
+<div style="margin-top: 1rem">
+  <form class="inline" hx-post="/drafts/{{ draft.id }}/approve" hx-target="#action-result"
+        hx-swap="innerHTML" hx-disabled-elt="find button" style="margin-left: 0">
+    <button type="submit"{% if draft.status != "draft" %} disabled{% endif %}>Одобрить</button>
+  </form>
+  <form class="inline" hx-post="/drafts/{{ draft.id }}/publish" hx-target="#action-result"
+        hx-swap="innerHTML" hx-disabled-elt="find button" hx-confirm="Опубликовать в канал?">
+    <button type="submit"
+      {%- if draft.status != "approved" %} disabled title="Сначала одобрите черновик"
+      {%- elif not can_publish %} disabled title="Задайте PUBLISH_CHAT_ID в .env"{% endif %}>Опубликовать</button>
+  </form>
+  {% if draft.status == "approved" and not can_publish %}
+  <span class="hint">Задайте PUBLISH_CHAT_ID в .env</span>
+  {% endif %}
+</div>
+<p class="hint">Одобряется последний сохранённый текст.</p>
+<div id="action-result"></div>
+
+<h2>Предпросмотр</h2>
+<div id="preview">
+  <div class="text">{{ draft.text }}</div>
+  <p class="hint">Символов: {{ length }} из {{ max_text }}</p>
+</div>
+{% endif %}
+{% endblock %}

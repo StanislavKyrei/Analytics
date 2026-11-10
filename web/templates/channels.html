@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% block title %}Каналы — geo-analytics{% endblock %}
+{% block content %}
+<h1>Каналы</h1>
+
+{% if message %}<p class="status ok">{{ message }}</p>{% endif %}
+{% if error %}<p class="status fail">{{ error }}</p>{% endif %}
+
+<table>
+  <thead>
+    <tr>
+      <th>Название</th><th>@username</th><th>Роль</th><th>Статус</th>
+      <th class="num">Постов</th><th class="num">Разбор</th><th>Последний опрос</th><th></th>
+    </tr>
+  </thead>
+  <tbody>
+  {% for item in items %}
+    {% set ch = item.ch %}
+    <tr>
+      <td><a href="/channels/{{ ch.id }}">{{ ch.title or ("@" ~ ch.username if ch.username else "(без названия)") }}</a></td>
+      <td>{% if ch.username %}@{{ ch.username }}{% else %}—{% endif %}</td>
+      <td>{{ ch.role_main or "—" }}</td>
+      <td>{% if ch.status == "review" %}<a href="/channels/{{ ch.id }}">{{ status_label(ch.status) }}</a>{% elif ch.status == "new" and ch.analyze_only %}{{ status_label(ch.status) }} (быстрый анализ){% else %}{{ status_label(ch.status) }}{% endif %}{% if ch.status == "rejected" and ch.error %}<br><span class="hint">{{ ch.error }}</span>{% endif %}</td>
+      <td class="num">{{ item.posts }}</td>
+      <td class="num">{% if item.progress is none %}—{% else %}{{ item.progress }}%{% endif %}</td>
+      <td>{{ ch.last_polled_at|local_dt }}</td>
+      <td>
+        {% if ch.status in ("backfill", "active") %}
+        <form method="post" action="/channels/{{ ch.id }}/pause" class="inline">
+          <button type="submit">Пауза</button>
+        </form>
+        {% elif ch.status == "paused" %}
+        <form method="post" action="/channels/{{ ch.id }}/resume" class="inline">
+          <button type="submit">Возобновить</button>
+        </form>
+        {% endif %}
+      </td>
+    </tr>
+  {% else %}
+    <tr><td colspan="8">Каналов пока нет. Добавьте первый ниже.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+<h2>Добавить канал</h2>
+<form method="post" action="/channels" class="stack">
+  <label>@username или ссылка
+    <input type="text" name="username" value="{{ form.username }}" placeholder="@channel" required>
+  </label>
+  <label>За какой период загрузить историю
+    <select name="months">
+      {% for value, label in periods %}
+      <option value="{{ value }}"{% if form.months|int == value %} selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>Роль
+    <select name="role">
+      <option value="">— не задана —</option>
+      {% for r in roles %}
+      <option value="{{ r }}"{% if form.role == r %} selected{% endif %}>{{ r }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>Цель (зачем канал в системе)
+    <textarea name="purpose" rows="2">{{ form.purpose }}</textarea>
+  </label>
+  <div>
+    <button type="submit" name="mode" value="add">Добавить</button>
+    <button type="submit" name="mode" value="analyze" title="Период не нужен: его выберут после анализа">Быстрый анализ</button>
+  </div>
+</form>
+<p class="hint">«Добавить» — воркер сразу загрузит историю, прогресс виден в таблице.
+  «Быстрый анализ» — воркер сначала посмотрит последние посты, модель предложит роль и цель,
+  а период и цену разбора вы выберете на странице канала.</p>
+{% endblock %}

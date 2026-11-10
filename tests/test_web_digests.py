@@ -1,0 +1,346 @@
+from collections.abc import Iterator
+from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from core.config import Settings
+from core.db.models import Channel, Digest, Extraction, Post, Prompt, PromptSnapshot
+from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMError, LLMResult, PeakHoursDeferred
+from web.app import app
+from web.deps import get_app_settings, get_llm, get_session
+from web.routes.digests import PAGE_SIZE, story_views
+
+SETTINGS = Settings(
+    database_url="postgresql://x/x", tg_api_id=1, tg_api_hash="h", tg_session_path="/nonexistent/s"
+)
+
+
+@pytest.fixture
+def client(db: Session, monkeypatch) -> Iterator[TestClient]:
+    monkeypatch.setattr("web.templating.session_factory", lambda: nullcontext(db))
+    app.dependency_overrides[get_session] = lambda: db
+    app.dependency_overrides[get_app_settings] = lambda: SETTINGS
+    yield TestClient(app, follow_redirects=False)
+    app.dependency_overrides.clear()
+
+
+class FakeLLM:
+    """Returns one scripted answer (dict, or an exception to raise) per call."""
+
+    def __init__(self, *script, cost=0.01):
+        self.script = list(script)
+        self.cost = cost
+        self.calls: list[dict] = []
+
+    def __call__(self, session, **kwargs):
+        self.calls.append(kwargs)
+        item = self.script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return LLMResult(text="", data=item, cost_usd=self.cost, model="fake")
+
+
+def use_llm(llm) -> None:
+    app.dependency_overrides[get_llm] = lambda: llm
+
+
+def make_channel(db: Session, n=1, **kw) -> Channel:
+    values = dict(tg_id=9000 + n, username=f"dig{n}", title=f"Канал {n}", status="active") | kw
+    channel = Channel(**values)
+    db.add(channel)
+    db.flush()
+    return channel
+
+
+def make_post(db: Session, channel: Channel, n: int, url="auto", **kw) -> Post:
+    post = Post(
+        channel_id=channel.id,
+        tg_msg_id=n,
+        date=kw.pop("date", datetime(2026, 1, 1, tzinfo=UTC)),
+        text="text",
+        url=f"https://t.me/{channel.username}/{n}" if url == "auto" else url,
+        **kw,
+    )
+    db.add(post)
+    db.flush()
+    return post
+
+
+def make_digest(db: Session, stories=None, created_at=None, **kw) -> Digest:
+    created = created_at or datetime(2026, 11, 1, 5, 0, tzinfo=UTC)
+    digest = Digest(
+        created_at=created,
+        period_from=kw.pop("period_from", created - timedelta(hours=12)),
+        period_to=kw.pop("period_to", created),
+        content={"stories": stories or [], "model": "fake", "input_posts": 3},
+        cost_usd=kw.pop("cost_usd", 0.0123),
+        **kw,
+    )
+    db.add(digest)
+    db.flush()
+    return digest
+
+
+def story(key="s1", positions=None, **kw) -> dict:
+    return {"key": key, "title": f"Сюжет {key}", "positions": positions or [], **kw}
+
+
+# --- pages ---
+
+
+@pytest.mark.parametrize("path", ["/", "/digests"])
+def test_no_digests_shows_hint(client, path):
+    response = client.get(path)
+    assert response.status_code == 200
+    assert "Сводок пока нет" in response.text
+    assert "08:30, 19:00" in response.text  # digest_times
+    assert "Построить сейчас" in response.text
+
+
+def test_digest_renders_stories_with_links(client, db):
+    c1 = make_channel(db, 1, role_main="эксперт", role_extra="аналитик")
+    c2 = make_channel(db, 2, title=None)
+    with_url = make_post(db, c1, 11)
+    no_url = make_post(db, c2, 22, url=None)
+    digest = make_digest(
+        db,
+        [
+            story(
+                "oil",
+                [
+                    {"channel_id": c1.id, "post_ids": [with_url.id], "text": "Нефть дорожает"},
+                    {"channel_id": c2.id, "post_ids": [no_url.id, 99999], "text": "Нет, дешевеет"},
+                ],
+                what_happened="Цены на нефть изменились",
+                disagreement="Каналы спорят о причинах",
+                new_vs_previous="Добавилась позиция второго канала",
+                continues="Сюжет про ОПЕК+",
+            )
+        ],
+        period_from=datetime(2026, 11, 1, 17, 0, tzinfo=UTC),  # 21:00 Tbilisi
+        period_to=datetime(2026, 11, 2, 4, 30, tzinfo=UTC),  # 08:30 Tbilisi
+    )
+
+    page = client.get(f"/digests/{digest.id}")
+
+    assert page.status_code == 200
+    text = page.text
+    assert "Сводка за период 01.11.2026 21:00–02.11.2026 08:30 (Тбилиси)" in text
+    assert "Сюжет oil" in text
+    assert "Цены на нефть изменились" in text
+    assert "Каналы спорят о причинах" in text and "Расхождения" in text
+    assert "Добавилась позиция второго канала" in text and "Что нового" in text
+    assert "Сюжет про ОПЕК+" in text
+    assert "Канал 1" in text and "эксперт, аналитик" in text
+    assert "@dig2" in text  # no title: username
+    assert 'href="https://t.me/dig1/11"' in text and ">пост 11</a>" in text
+    assert f'href="/channels/{c2.id}"' in text  # post without url: the channel page
+    assert "пост 99999" in text and 'href="https://t.me/dig99999' not in text
+    assert "$0.0123" in text
+    assert "отправлено в Telegram: нет" in text
+
+
+def test_sent_digest_is_marked(client, db):
+    digest = make_digest(db, sent_at=datetime(2026, 11, 1, 5, 1, tzinfo=UTC))
+    assert "отправлено в Telegram: да" in client.get(f"/digests/{digest.id}").text
+
+
+def test_empty_stories_message(client, db):
+    digest = make_digest(db, [])
+    assert "В этом периоде сюжетов нет" in client.get(f"/digests/{digest.id}").text
+
+
+def test_unknown_digest_is_404(client):
+    assert client.get("/digests/987654").status_code == 404
+
+
+def test_index_shows_latest_and_list(client, db):
+    old = make_digest(
+        db, [story("old")], created_at=datetime(2026, 11, 1, 5, 0, tzinfo=UTC), cost_usd=0.5
+    )
+    new = make_digest(
+        db, [story("new"), story("new2")], created_at=datetime(2026, 11, 2, 5, 0, tzinfo=UTC)
+    )
+
+    for path in ("/", "/digests"):
+        text = client.get(path).text
+        assert "Сюжет new" in text and "Сюжет old" not in text
+        assert "Прошлые сводки" in text
+        assert f'href="/digests/{old.id}"' in text and f'href="/digests/{new.id}"' in text
+        assert text.count('class="active-row"') == 1
+        assert "$0.5000" in text  # the cost of the old one is in the list
+
+    opened = client.get(f"/digests/{old.id}").text
+    assert "Сюжет old" in opened and "Сюжет new" not in opened
+    assert opened.count('class="active-row"') == 1
+
+
+def test_list_is_paged_by_50(client, db):
+    base = datetime(2026, 10, 1, tzinfo=UTC)
+    for i in range(PAGE_SIZE + 1):
+        make_digest(db, created_at=base + timedelta(hours=i))
+
+    first = client.get("/digests").text
+    assert first.count('href="/digests/') == PAGE_SIZE
+    assert "старее" in first and "новее" not in first
+    second = client.get("/digests?page=2").text
+    assert second.count('href="/digests/') == 1
+    assert "новее" in second and "старее" not in second
+
+
+def test_menu_item_is_active_on_digest_pages(client, db):
+    digest = make_digest(db)
+    for path in ("/", "/digests", f"/digests/{digest.id}"):
+        text = client.get(path).text
+        assert '<a href="/" class="active">Сводка</a>' in text
+    assert '<a href="/" class="active">' not in client.get("/channels").text
+
+
+# --- story_views ---
+
+
+def test_story_views_missing_data_is_tolerated(db):
+    channel = make_channel(db, 3, title=None, username=None)
+    views = story_views(
+        db,
+        {
+            "stories": [
+                {"key": "k", "positions": [{"channel_id": channel.id, "post_ids": [123456]}]},
+                {"key": "x", "title": "T", "positions": [{"channel_id": 424242, "text": "t"}]},
+            ]
+        },
+    )
+    assert views[0]["title"] == "k"
+    assert views[0]["positions"][0]["channel_name"] == f"канал {channel.id}"
+    assert views[0]["positions"][0]["links"] == [
+        {"label": "пост 123456", "url": None, "external": False}
+    ]
+    assert views[1]["positions"][0]["channel_name"] == "канал 424242"
+    assert story_views(db, {}) == []
+
+
+# --- build now ---
+
+
+def add_prompt(db: Session) -> None:
+    if db.scalar(select(Prompt).where(Prompt.kind == "digest", Prompt.is_active)) is None:
+        db.add(Prompt(kind="digest", version=9002, text="ПРОМПТ СВОДКИ", is_active=True))
+        db.flush()
+
+
+def add_input_post(db: Session, channel: Channel, n: int) -> Post:
+    """A done post with a current extraction, an hour old (inside the default period)."""
+    post = make_post(
+        db, channel, n, date=datetime.now(UTC) - timedelta(hours=1, minutes=n), status="done"
+    )
+    if db.get(PromptSnapshot, "web-digest-test") is None:
+        db.add(PromptSnapshot(hash="web-digest-test", text="p"))
+        db.flush()
+    db.add(
+        Extraction(
+            post_id=post.id,
+            snapshot_hash="web-digest-test",
+            model="m",
+            data={"summary": "Итог", "claims": []},
+            is_current=True,
+        )
+    )
+    db.flush()
+    return post
+
+
+def answer(channel: Channel, post: Post) -> dict:
+    position = {"channel_id": channel.id, "post_ids": [post.id], "text": "позиция"}
+    return {"stories": [story("a", [position])]}
+
+
+def test_button_shows_estimate(client, db):
+    channel = make_channel(db)
+    for n in (1, 2):
+        add_input_post(db, channel, n)
+    text = client.get("/").text
+    assert "Построить сейчас (≈ $0.0010, 2 поста)" in text  # fallback 0.0005 $ per post
+    assert 'hx-post="/digests/build"' in text and "hx-confirm" in text
+
+
+def test_build_now_creates_digest_and_redirects(client, db):
+    add_prompt(db)
+    channel = make_channel(db)
+    post = add_input_post(db, channel, 1)
+    llm = FakeLLM(answer(channel, post))
+    use_llm(llm)
+
+    response = client.post("/digests/build")
+
+    digest = db.scalar(select(Digest))
+    assert response.status_code == 303
+    assert response.headers["location"] == f"/digests/{digest.id}"
+    assert len(llm.calls) == 1 and llm.calls[0]["purpose"] == "digest"
+    assert [s["key"] for s in digest.content["stories"]] == ["a"]
+    assert digest.sent_at is None  # the bot is for the schedule only
+    page = client.get(response.headers["location"])
+    assert "Сюжет a" in page.text and "позиция" in page.text
+
+
+def test_build_now_htmx_redirect_header(client, db):
+    add_prompt(db)
+    channel = make_channel(db)
+    post = add_input_post(db, channel, 1)
+    use_llm(FakeLLM(answer(channel, post)))
+
+    response = client.post("/digests/build", headers={"HX-Request": "true"})
+
+    assert response.status_code == 200
+    assert response.headers["HX-Redirect"] == f"/digests/{db.scalar(select(Digest.id))}"
+
+
+def test_build_now_without_posts_answers_400(client, db):
+    add_prompt(db)
+    llm = FakeLLM()
+    use_llm(llm)
+    response = client.post("/digests/build")
+    assert response.status_code == 400
+    assert "Нет новых постов за период — строить нечего" in response.text
+    assert llm.calls == []
+    assert db.scalar(select(func.count()).select_from(Digest)) == 0
+
+
+@pytest.mark.parametrize(
+    ("script", "text"),
+    [
+        ([BudgetExceeded("limit")], "лимит"),
+        ([PeakHoursDeferred("peak")], "часы пик"),
+        ([LLMError("boom")], "Ошибка обращения"),
+        ([LLMBadResponse("bad"), LLMBadResponse("bad")], "Не удалось получить сводку"),
+    ],
+)
+def test_build_now_llm_errors_answer_400(client, db, script, text):
+    add_prompt(db)
+    channel = make_channel(db)
+    add_input_post(db, channel, 1)
+    use_llm(FakeLLM(*script))
+
+    response = client.post("/digests/build")
+
+    assert response.status_code == 400
+    assert text in response.text
+    assert db.scalar(select(func.count()).select_from(Digest)) == 0
+
+
+def test_build_now_without_active_prompt(client, db):
+    channel = make_channel(db)
+    add_input_post(db, channel, 1)
+    use_llm(FakeLLM())
+    # Remove any active digest prompt the migrated database may hold (rolled back after the test).
+    for prompt in db.scalars(select(Prompt).where(Prompt.kind == "digest")):
+        prompt.is_active = False
+    db.flush()
+
+    response = client.post("/digests/build")
+
+    assert response.status_code == 400
+    assert "Нет активного промпта сводки" in response.text

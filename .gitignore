@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+*.session
+__pycache__/
+.venv/
+.pytest_cache/
+.ruff_cache/
+secrets/

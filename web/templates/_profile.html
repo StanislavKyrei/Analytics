@@ -1,0 +1,99 @@
+{# Channel profile block: statistics, model's conclusion, verdict, examples, role and rebuild buttons. #}
+{% macro pct(value) %}{{ "%.0f"|format((value or 0) * 100) }}%{% endmacro %}
+{% if message %}<p class="status ok">{{ message }}</p>{% endif %}
+{% if error %}<p class="status fail">{{ error }}</p>{% endif %}
+
+{% if not profile %}
+<p class="hint">Профиль ещё не построен. Воркер строит его, когда у канала загружена история и все посты разобраны; можно построить сразу.</p>
+{% else %}
+<p class="meta">
+  Обновлён: {{ ch.profile_updated_at|local_dt }}
+  {% if profile.get("model") %}· модель {{ profile.model }}{% endif %}
+  {% if profile.get("cost_usd") %}· {{ profile.cost_usd|usd }}{% endif %}
+</p>
+{% if profile.get("error") %}
+<p class="status fail">Вывод модели не получен: {{ profile.error }}. Нажмите «Пересчитать профиль».</p>
+{% endif %}
+
+{% if stats %}
+<h3>Статистика</h3>
+<ul>
+  <li>Постов: <b>{{ stats.posts }}</b>{% if stats.get("first_post") %}, с {{ stats.first_post[:10] }} по {{ stats.last_post[:10] }}{% endif %}; в среднем {{ stats.posts_per_day }} в день</li>
+  <li>Репостов: {{ stats.reposts }} ({{ pct(stats.repost_share) }}); рекламы: {{ stats.ad_posts }} ({{ pct(stats.ad_share) }}); пропущено: {{ stats.skipped_posts }} ({{ pct(stats.skipped_share) }})</li>
+  <li>Разобрано постов: {{ stats.extracted_posts }}; прогнозов: {{ stats.forecasts }}{% if stats.get("quote_ok_share") is not none %}; цитаты найдены в {{ pct(stats.quote_ok_share) }}{% endif %}</li>
+  {% if stats.get("topics") %}
+  <li>Темы: {% for t in stats.topics %}{{ t.name }} ({{ t.posts }}){% if not loop.last %}, {% endif %}{% endfor %}</li>
+  {% endif %}
+  {% if stats.get("countries") %}
+  <li>Страны: {% for c in stats.countries %}{{ c.name }} ({{ c.posts }}){% if not loop.last %}, {% endif %}{% endfor %}</li>
+  {% endif %}
+  {% for m in stats.get("metrics", []) %}
+  <li>{{ m.name }}:
+    {% if "avg" in m %}среднее {{ m.avg|metric_value("number") }}
+    {% elif "share" in m %}доля «да» {{ pct(m.share) }}
+    {% elif "shares" in m %}{% for k, v in m.shares.items() %}{{ k }} {{ pct(v) }}{% if not loop.last %}, {% endif %}{% endfor %}
+    {% elif "counts" in m %}{% for k, v in m.counts.items() %}{{ k }} ({{ v }}){% if not loop.last %}, {% endif %}{% endfor %}
+    {% endif %}
+    <span class="meta">· постов с значением: {{ m.n }}</span>
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}
+
+{% if answer %}
+<h3>Вывод модели</h3>
+<p>
+  Заявленная роль: <b>{{ ch.role_main or "не задана" }}</b>
+  {% if verdict_label %}· <b>{{ verdict_label }}</b>{% endif %}
+</p>
+{% if answer.get("actual_role") %}<p>Фактическая роль: {{ answer.actual_role }}</p>{% endif %}
+{% if answer.get("text") %}<p class="text">{{ answer.text }}</p>{% endif %}
+{% if answer.get("strengths") %}
+<p>Сильные стороны:</p>
+<ul>{% for s in answer.strengths %}<li>{{ s }}</li>{% endfor %}</ul>
+{% endif %}
+{% if answer.get("weaknesses") %}
+<p>Слабые стороны:</p>
+<ul>{% for s in answer.weaknesses %}<li>{{ s }}</li>{% endfor %}</ul>
+{% endif %}
+{% if answer.get("examples") %}
+<p>Примеры:</p>
+<ul>
+  {% for e in answer.examples %}
+  <li>
+    {% if e.get("url") %}<a href="{{ e.url }}" target="_blank" rel="noopener">пост {{ e.post_id }}</a>{% else %}пост {{ e.post_id }}{% endif %}
+    {% if e.get("note") %}— {{ e.note }}{% endif %}
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% elif not profile.get("error") %}
+<p class="hint">Нет разобранных постов — вывода модели пока нет, только статистика.</p>
+{% endif %}
+{% endif %}
+
+<div class="profile-actions">
+  <form hx-post="/channels/{{ ch.id }}/profile/rebuild" hx-target="#channel-profile" hx-swap="innerHTML"
+        hx-indicator="#profile-wait" hx-disabled-elt="find button"
+        hx-confirm="Пересчитать профиль? Это платный вызов DeepSeek." class="inline">
+    <button type="submit">Пересчитать профиль (≈ {{ estimate|usd }})</button>
+    <span id="profile-wait" class="htmx-indicator">идёт расчёт…</span>
+  </form>
+  {% if suggested_role %}
+  <form hx-post="/channels/{{ ch.id }}/profile/accept-role" hx-target="#channel-profile" hx-swap="innerHTML"
+        class="inline">
+    <button type="submit">Принять роль «{{ suggested_role }}»</button>
+  </form>
+  {% endif %}
+  {% if roles %}
+  <form hx-post="/channels/{{ ch.id }}/profile/set-role" hx-target="#channel-profile" hx-swap="innerHTML"
+        class="inline">
+    <select name="role" aria-label="Роль">
+      {% for r in roles %}
+      <option value="{{ r }}"{% if r == ch.role_main %} selected{% endif %}>{{ r }}</option>
+      {% endfor %}
+    </select>
+    <button type="submit">Сменить роль</button>
+  </form>
+  {% endif %}
+</div>

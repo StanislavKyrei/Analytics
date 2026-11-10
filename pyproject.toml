@@ -1,0 +1,51 @@
+[project]
+name = "geo-analytics"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi",
+    "uvicorn[standard]",
+    "jinja2",
+    "python-multipart",
+    "sqlalchemy>=2",
+    "alembic",
+    "psycopg[binary]",
+    "pydantic>=2",
+    "pydantic-settings",
+    "httpx",
+    # Pinned: only used in core/collector.
+    "telethon>=1.42,<1.43",
+    # DeepSeek is OpenAI-compatible: only used in core/llm_gateway.
+    "openai",
+    # Fuzzy quote check in core/extraction.
+    "rapidfuzz",
+    # MCP server for Claude (read-only): only used in mcp_server. 2.x has a different API.
+    "mcp>=1.27,<2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "ruff",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+# The code runs from /app (cwd); pip installs only the dependencies.
+[tool.setuptools]
+packages = []
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+# Alembic-generated files are not hand-formatted.
+extend-exclude = ["core/db/migrations/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]

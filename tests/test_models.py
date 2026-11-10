@@ -1,0 +1,934 @@
+from datetime import UTC, date, datetime
+
+import pytest
+from alembic import command
+from sqlalchemy import create_engine, func, inspect, select, text
+from sqlalchemy.exc import IntegrityError
+
+from core.db.models import (
+    Channel,
+    Digest,
+    Draft,
+    Extraction,
+    Forecast,
+    LlmUsage,
+    Metric,
+    MetricRun,
+    MetricValue,
+    Post,
+    Prompt,
+    PromptSnapshot,
+    Setting,
+)
+from tests.dbutil import alembic_config, temp_database
+
+
+def _channel(db, tg_id=100, **kwargs) -> Channel:
+    channel = Channel(tg_id=tg_id, username=f"chan{tg_id}", **kwargs)
+    db.add(channel)
+    db.flush()
+    return channel
+
+
+def _post(channel, msg_id, body, **kwargs) -> Post:
+    return Post(
+        channel_id=channel.id,
+        tg_msg_id=msg_id,
+        date=datetime(2026, 1, 1, tzinfo=UTC),
+        text=body,
+        **kwargs,
+    )
+
+
+def test_initial_settings(db):
+    values = {s.key: s.value for s in db.scalars(select(Setting))}
+
+    assert values["roles"][0] == "Аналитик"
+    assert len(values["roles"]) == 6
+    assert values["schools"] == []
+    assert values["poll_interval_hours"] == 3
+    assert values["request_pause_seconds"] == 1
+
+
+def test_channel_defaults(db):
+    channel = _channel(db)
+    db.refresh(channel)
+
+    assert channel.status == "new"
+    assert channel.backfill_offset_id == 0
+    assert channel.backfill_done == 0
+    assert channel.created_at.tzinfo is not None
+
+
+def test_channel_tg_id_unique(db):
+    _channel(db, tg_id=1)
+    with pytest.raises(IntegrityError):
+        _channel(db, tg_id=1)
+
+
+def test_channels_without_tg_id_allowed(db):
+    db.add_all([Channel(username="first"), Channel(username="second")])
+    db.flush()  # NULL tg_id does not collide
+
+    assert db.scalar(select(func.count()).select_from(Channel).where(Channel.tg_id.is_(None))) == 2
+
+
+def test_channel_error_column(db):
+    channel = _channel(db)
+    assert channel.error is None
+
+    channel.error = "not found"
+    db.flush()
+    db.refresh(channel)
+    assert channel.error == "not found"
+
+
+def test_channel_username_unique_case_insensitive(db):
+    db.add(Channel(username="Durov"))
+    db.flush()
+
+    db.add(Channel(username="dUROV"))
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_channel_username_reusable_after_reject(db):
+    db.add(Channel(username="durov", status="rejected"))
+    db.flush()
+
+    db.add_all([Channel(username="Durov"), Channel(username="DUROV", status="rejected")])
+    db.flush()  # one live channel next to rejected ones is fine
+
+    db.add(Channel(username="durov", status="paused"))
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_channel_status_check(db):
+    with pytest.raises(IntegrityError):
+        _channel(db, status="weird")
+
+
+def test_post_defaults_and_status_check(db):
+    channel = _channel(db)
+    post = _post(channel, 1, "hello")
+    db.add(post)
+    db.flush()
+    db.refresh(post)
+
+    assert post.status == "new"
+    assert post.is_backfill is False
+
+    db.add(_post(channel, 2, "x", status="weird"))
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_post_unique_per_channel(db):
+    first, second = _channel(db, tg_id=1), _channel(db, tg_id=2)
+    db.add_all([_post(first, 5, "a"), _post(second, 5, "b")])  # same msg id, other channel
+    db.flush()
+
+    db.add(_post(first, 5, "dup"))
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_search_column_russian_and_english(db):
+    channel = _channel(db)
+    db.add_all(
+        [
+            _post(channel, 1, "Центральный банк повысил ставки"),
+            _post(channel, 2, "The central bank raised rates"),
+            _post(channel, 3, None),
+        ]
+    )
+    db.flush()
+
+    def find(config: str, query: str) -> list[int]:
+        stmt = (
+            select(Post.tg_msg_id)
+            .where(Post.search.op("@@")(text(f"plainto_tsquery('{config}', '{query}')")))
+            .order_by(Post.tg_msg_id)
+        )
+        return list(db.scalars(stmt))
+
+    # Stemming: a different word form still matches.
+    assert find("russian", "ставка") == [1]
+    assert find("english", "raise") == [2]
+
+
+def test_search_updates_with_text(db):
+    channel = _channel(db)
+    post = _post(channel, 1, "старый текст")
+    db.add(post)
+    db.flush()
+
+    post.text = "новая нефть"
+    db.flush()
+    hits = db.scalars(
+        select(Post.id).where(Post.search.op("@@")(text("plainto_tsquery('russian', 'нефть')")))
+    ).all()
+
+    assert hits == [post.id]
+
+
+def test_post_search_has_gin_index(migrated_db_url):
+    engine = create_engine(migrated_db_url)
+    indexes = {i["name"]: i for i in inspect(engine).get_indexes("posts")}
+    with engine.connect() as conn:
+        method = conn.execute(
+            text(
+                "SELECT am.amname FROM pg_class c JOIN pg_am am ON am.oid = c.relam "
+                "WHERE c.relname = 'ix_posts_search'"
+            )
+        ).scalar_one()
+    engine.dispose()
+
+    assert "ix_posts_search" in indexes
+    assert method == "gin"
+
+
+def test_migration_downgrade_and_upgrade():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "head")
+        command.downgrade(config, "0001")
+
+        engine = create_engine(url)
+        assert set(inspect(engine).get_table_names()) == {"alembic_version"}
+        engine.dispose()
+
+        command.upgrade(config, "head")
+        engine = create_engine(url)
+        assert {"settings", "channels", "posts"} <= set(inspect(engine).get_table_names())
+        engine.dispose()
+
+
+def test_llm_usage_defaults(db):
+    row = LlmUsage(purpose="ping", priority="daily", model="deepseek-flash")
+    db.add(row)
+    db.flush()
+    db.refresh(row)
+
+    assert row.ts.tzinfo is not None
+    assert (row.input_tokens, row.cached_tokens, row.output_tokens) == (0, 0, 0)
+    assert row.cost_usd == 0
+    assert row.is_peak is False
+    assert row.ok is True
+    assert row.error is None
+    assert row.items is None
+
+
+def test_llm_usage_priority_check(db):
+    db.add(LlmUsage(purpose="ping", priority="urgent", model="deepseek-flash"))
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_llm_usage_ts_index(migrated_db_url):
+    engine = create_engine(migrated_db_url)
+    indexes = {i["name"]: i["column_names"] for i in inspect(engine).get_indexes("llm_usage")}
+    engine.dispose()
+
+    assert indexes["ix_llm_usage_ts"] == ["ts"]
+
+
+def test_llm_settings_after_migration(db):
+    values = {s.key: s.value for s in db.scalars(select(Setting))}
+
+    assert values["llm_prices"] == {
+        "input": 0.15,
+        "input_cached": 0.003,
+        "output": 0.60,
+        "peak_multiplier": 2,
+    }
+    assert values["peak_hours_utc"] == [[1, 4], [6, 10]]
+    assert values["monthly_limit_usd"] == 20
+    assert values["reserve_usd"] == 8
+    assert values["digest_times"] == ["08:30", "19:00"]
+    scale = values["confidence_scale"]
+    assert [row["level"] for row in scale] == [6, 5, 4, 3, 2, 1, 0]
+    assert [row["probability"] for row in scale] == [0.95, 0.85, 0.70, 0.50, 0.30, 0.15, 0.05]
+    assert all(row["hedges"] for row in scale)
+
+
+def test_migration_0004_keeps_existing_settings_and_downgrades():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0003")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            conn.execute(text("""INSERT INTO settings VALUES ('monthly_limit_usd', '99')"""))
+
+        command.upgrade(config, "0004")
+        with engine.connect() as conn:
+            kept = conn.execute(
+                text("SELECT value FROM settings WHERE key = 'monthly_limit_usd'")
+            ).scalar_one()
+            reserve = conn.execute(
+                text("SELECT value FROM settings WHERE key = 'reserve_usd'")
+            ).scalar_one()
+        assert kept == 99  # ON CONFLICT DO NOTHING: user values are not overwritten
+        assert reserve == 8
+
+        command.downgrade(config, "0003")
+        with engine.connect() as conn:
+            keys = set(conn.execute(text("SELECT key FROM settings")).scalars())
+        assert "llm_usage" not in inspect(engine).get_table_names()
+        assert keys == {"roles", "schools", "poll_interval_hours", "request_pause_seconds"}
+        engine.dispose()
+
+
+def _prompt(db, kind="extraction", version=1, **kwargs) -> Prompt:
+    prompt = Prompt(kind=kind, version=version, text="text", **kwargs)
+    db.add(prompt)
+    db.flush()
+    return prompt
+
+
+def _snapshot(db, digest="a" * 64, prompt=None) -> PromptSnapshot:
+    snapshot = PromptSnapshot(hash=digest, text="prefix", prompt_id=prompt.id if prompt else None)
+    db.add(snapshot)
+    db.flush()
+    return snapshot
+
+
+def _extraction(db, post, snapshot, **kwargs) -> Extraction:
+    row = Extraction(post_id=post.id, snapshot_hash=snapshot.hash, model="m", data={}, **kwargs)
+    db.add(row)
+    db.flush()
+    return row
+
+
+def _post_in_db(db, msg_id=1) -> Post:
+    post = _post(_channel(db, tg_id=msg_id), msg_id, "text")
+    db.add(post)
+    db.flush()
+    return post
+
+
+def test_prompt_defaults(db):
+    prompt = _prompt(db)
+    db.refresh(prompt)
+
+    assert prompt.is_active is False
+    assert prompt.note is None
+    assert prompt.created_at.tzinfo is not None
+
+
+def test_prompt_kind_check(db):
+    with pytest.raises(IntegrityError):
+        _prompt(db, kind="weird")
+
+
+def test_prompt_kind_version_unique(db):
+    _prompt(db, version=1)
+    _prompt(db, kind="digest", version=1)  # same version, other kind
+    with pytest.raises(IntegrityError):
+        _prompt(db, version=1)
+
+
+def test_prompt_single_active_version_per_kind(db):
+    _prompt(db, version=1, is_active=True)
+    _prompt(db, version=2)  # inactive ones are unlimited
+    _prompt(db, version=3)
+    _prompt(db, kind="digest", version=1, is_active=True)  # other kind is independent
+
+    with pytest.raises(IntegrityError):
+        _prompt(db, version=4, is_active=True)
+
+
+def test_prompt_active_can_be_switched(db):
+    first = _prompt(db, version=1, is_active=True)
+    second = _prompt(db, version=2)
+
+    first.is_active = False
+    db.flush()
+    second.is_active = True
+    db.flush()  # no conflict once the old one is off
+
+
+def test_snapshot_prompt_id_optional_and_fk(db):
+    prompt = _prompt(db)
+    assert _snapshot(db, "1" * 64, prompt).prompt_id == prompt.id
+    assert _snapshot(db, "2" * 64).prompt_id is None
+
+    db.add(PromptSnapshot(hash="3" * 64, text="x", prompt_id=999999))
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_extraction_defaults(db):
+    row = _extraction(db, _post_in_db(db), _snapshot(db))
+    db.refresh(row)
+
+    assert row.is_current is True
+    assert row.cost_usd == 0
+    assert row.review is None
+    assert row.quote_ok_share is None
+    assert row.created_at.tzinfo is not None
+
+
+def test_extraction_requires_post(db):
+    snapshot = _snapshot(db)
+
+    db.add(Extraction(post_id=999999, snapshot_hash=snapshot.hash, model="m", data={}))
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_extraction_requires_snapshot(db):
+    post = _post_in_db(db)
+
+    db.add(Extraction(post_id=post.id, snapshot_hash="missing", model="m", data={}))
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_extraction_review_check(db):
+    post, snapshot = _post_in_db(db), _snapshot(db)
+    _extraction(db, post, snapshot, is_current=False, review="ok")
+    _extraction(db, post, snapshot, is_current=False, review="wrong", review_note="bad")
+
+    with pytest.raises(IntegrityError):
+        _extraction(db, post, snapshot, is_current=False, review="maybe")
+
+
+def test_extraction_single_current_per_post(db):
+    post, snapshot = _post_in_db(db), _snapshot(db)
+    old = _extraction(db, post, snapshot, is_current=False)
+    _extraction(db, post, snapshot, is_current=False)  # many old ones are fine
+    current = _extraction(db, post, snapshot)
+    other = _extraction(db, _post_in_db(db, msg_id=2), snapshot)  # other post is independent
+    assert current.is_current and other.is_current and not old.is_current
+
+    with pytest.raises(IntegrityError):
+        _extraction(db, post, snapshot)  # second current for the same post
+
+
+def test_extraction_current_can_be_replaced(db):
+    post, snapshot = _post_in_db(db), _snapshot(db)
+    first = _extraction(db, post, snapshot)
+
+    first.is_current = False
+    db.flush()
+    second = _extraction(db, post, snapshot)
+
+    assert second.is_current
+
+
+def _forecast(db, extraction, claim="c1", **kwargs) -> Forecast:
+    row = Forecast(
+        post_id=extraction.post_id,
+        extraction_id=extraction.id,
+        claim_local_id=claim,
+        text="prediction",
+        **kwargs,
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def test_forecast_defaults_and_deadline(db):
+    extraction = _extraction(db, _post_in_db(db), _snapshot(db))
+    row = _forecast(db, extraction, deadline=date(2027, 5, 31), deadline_text="by spring")
+    db.refresh(row)
+
+    assert row.outcome is None
+    assert row.resolved_at is None
+    assert row.deadline == date(2027, 5, 31)
+    assert row.created_at.tzinfo is not None
+
+
+def test_forecast_outcome_check(db):
+    extraction = _extraction(db, _post_in_db(db), _snapshot(db))
+    for index, outcome in enumerate(("yes", "no", "void", None)):
+        _forecast(db, extraction, claim=f"c{index}", outcome=outcome)
+
+    with pytest.raises(IntegrityError):
+        _forecast(db, extraction, claim="c9", outcome="maybe")
+
+
+def test_forecast_unique_per_extraction_claim(db):
+    post, snapshot = _post_in_db(db), _snapshot(db)
+    first = _extraction(db, post, snapshot, is_current=False)
+    second = _extraction(db, post, snapshot)
+    _forecast(db, first)
+    _forecast(db, second)  # same claim id in a re-extraction is fine
+
+    with pytest.raises(IntegrityError):
+        _forecast(db, first)
+
+
+def test_forecast_requires_extraction(db):
+    post = _post_in_db(db)
+    db.add(Forecast(post_id=post.id, extraction_id=999999, claim_local_id="c1", text="x"))
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_extraction_tables_indexes(migrated_db_url):
+    engine = create_engine(migrated_db_url)
+    inspector = inspect(engine)
+    extraction_idx = {i["name"]: i for i in inspector.get_indexes("extractions")}
+    prompt_idx = {i["name"]: i for i in inspector.get_indexes("prompts")}
+    forecast_idx = {i["name"]: i for i in inspector.get_indexes("forecasts")}
+    engine.dispose()
+
+    assert extraction_idx["uq_extractions_current"]["unique"]
+    assert prompt_idx["uq_prompts_active_kind"]["unique"]
+    assert forecast_idx["ix_forecasts_deadline"]["column_names"] == ["deadline"]
+
+
+def test_migration_0005_downgrades_to_0004():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0005")
+        engine = create_engine(url)
+        tables = set(inspect(engine).get_table_names())
+        assert {"prompts", "prompt_snapshots", "extractions", "forecasts"} <= tables
+
+        command.downgrade(config, "0004")
+        tables = set(inspect(engine).get_table_names())
+        assert tables.isdisjoint({"prompts", "prompt_snapshots", "extractions", "forecasts"})
+        assert "llm_usage" in tables
+
+        command.upgrade(config, "head")
+        assert "forecasts" in set(inspect(engine).get_table_names())
+        engine.dispose()
+
+
+def _metric(db, code="m1", **kwargs) -> Metric:
+    kwargs.setdefault("type", "boolean")
+    row = Metric(code=code, name="Metric", instruction="do it", **kwargs)
+    db.add(row)
+    db.flush()
+    return row
+
+
+def _value(db, post, metric, version=1, value=True, **kwargs) -> MetricValue:
+    row = MetricValue(
+        post_id=post.id, metric_id=metric.id, metric_version=version, value=value, **kwargs
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def test_starting_metrics_are_drafts(db):
+    rows = {m.code: m for m in db.scalars(select(Metric))}
+
+    assert set(rows) == {
+        "tone",
+        "argument_type",
+        "has_primary_source",
+        "country_needs",
+        "sanctions_vs_russia_effective",
+    }
+    assert all(m.status == "draft" and m.version == 1 and m.history == [] for m in rows.values())
+    assert all(m.applies_to == {"all": True} and m.instruction for m in rows.values())
+    assert (rows["tone"].type, rows["tone"].params) == ("scale", {"min": -2, "max": 2})
+    assert rows["argument_type"].type == "choice"
+    assert rows["argument_type"].params["options"] == [
+        "факты",
+        "мнение",
+        "ссылка на авторитет",
+        "эмоции",
+    ]
+    assert rows["has_primary_source"].type == "boolean"
+    assert rows["country_needs"].type == "list"
+    sanctions = rows["sanctions_vs_russia_effective"]
+    assert (sanctions.type, sanctions.params) == ("scale", {"min": -2, "max": 2})
+    assert sanctions.group_name == "Позиции"
+    assert rows["tone"].group_name is None
+
+
+def test_metric_defaults(db):
+    row = _metric(db)
+    db.refresh(row)
+
+    assert row.status == "draft"
+    assert row.version == 1
+    assert row.params == {}
+    assert row.applies_to == {"all": True}
+    assert row.history == []
+    assert row.group_name is None
+    assert row.updated_at.tzinfo is not None
+
+
+def test_metric_code_unique(db):
+    _metric(db, "dup")
+    with pytest.raises(IntegrityError):
+        _metric(db, "dup")
+
+
+def test_metric_type_and_status_checks(db):
+    for kind in ("number", "scale", "boolean", "choice", "text", "list"):
+        _metric(db, f"t_{kind}", type=kind)
+    for status in ("draft", "active", "off"):
+        _metric(db, f"s_{status}", status=status)
+
+    with pytest.raises(IntegrityError):
+        _metric(db, "bad_type", type="weird")
+
+
+def test_metric_status_check(db):
+    with pytest.raises(IntegrityError):
+        _metric(db, "bad_status", status="weird")
+
+
+def test_metric_value_unique_per_post_metric_version(db):
+    post, metric = _post_in_db(db), _metric(db)
+    _value(db, post, metric, version=1)
+    _value(db, post, metric, version=2)  # other version is fine
+    _value(db, _post_in_db(db, msg_id=2), metric, version=1)  # other post is fine
+    _value(db, post, _metric(db, "m2"), version=1)  # other metric is fine
+
+    with pytest.raises(IntegrityError):
+        _value(db, post, metric, version=1)
+
+
+def test_metric_value_extraction_optional_and_fk(db):
+    post, metric = _post_in_db(db), _metric(db)
+    extraction = _extraction(db, post, _snapshot(db))
+
+    assert _value(db, post, metric, version=1, extraction_id=extraction.id).value is True
+    assert _value(db, post, metric, version=2, value={"a": [1]}).extraction_id is None
+
+    with pytest.raises(IntegrityError):
+        _value(db, post, metric, version=3, extraction_id=999999)
+
+
+def test_metric_value_requires_post_and_metric(db):
+    post, metric = _post_in_db(db), _metric(db)
+    db.add(MetricValue(post_id=999999, metric_id=metric.id, metric_version=1, value=1))
+    with pytest.raises(IntegrityError):
+        db.flush()
+    db.rollback()
+
+    post, metric = _post_in_db(db), _metric(db)
+    db.add(MetricValue(post_id=post.id, metric_id=999999, metric_version=1, value=1))
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_migration_0006_downgrades_to_0005():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0006")
+        engine = create_engine(url)
+        assert {"metrics", "metric_values"} <= set(inspect(engine).get_table_names())
+
+        command.downgrade(config, "0005")
+        tables = set(inspect(engine).get_table_names())
+        assert tables.isdisjoint({"metrics", "metric_values"})
+        assert "extractions" in tables
+
+        command.upgrade(config, "head")
+        with engine.connect() as conn:
+            count = conn.execute(text("SELECT count(*) FROM metrics")).scalar_one()
+        assert count == 5
+        engine.dispose()
+
+
+def _run(db, metric, **kwargs) -> MetricRun:
+    row = MetricRun(metric_id=metric.id, metric_version=1, **kwargs)
+    db.add(row)
+    db.flush()
+    return row
+
+
+def test_metric_run_defaults(db):
+    row = _run(db, _metric(db))
+    db.refresh(row)
+
+    assert row.status == "pending"
+    assert (row.done, row.total, row.cost_usd) == (0, 0, 0)
+    assert row.channel_ids == []
+    assert row.since is None
+    assert row.created_at.tzinfo is not None
+
+
+def test_metric_run_stores_channels_and_since(db):
+    row = _run(db, _metric(db), channel_ids=[1, 2], since=date(2026, 1, 1), total=40)
+    db.refresh(row)
+
+    assert row.channel_ids == [1, 2]
+    assert row.since == date(2026, 1, 1)
+    assert row.total == 40
+
+
+def test_metric_run_status_check(db):
+    metric = _metric(db)
+    for status in ("pending", "running", "done", "stopped"):
+        _run(db, metric, status=status)
+
+    with pytest.raises(IntegrityError):
+        _run(db, metric, status="weird")
+
+
+def test_metric_run_requires_metric(db):
+    db.add(MetricRun(metric_id=999999, metric_version=1))
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_migration_0007_downgrades_to_0006():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0007")
+        engine = create_engine(url)
+        assert "metric_runs" in set(inspect(engine).get_table_names())
+
+        command.downgrade(config, "0006")
+        tables = set(inspect(engine).get_table_names())
+        assert "metric_runs" not in tables
+        assert "metrics" in tables
+
+        command.upgrade(config, "head")
+        assert "metric_runs" in set(inspect(engine).get_table_names())
+        engine.dispose()
+
+
+def test_digest_defaults_and_content(db):
+    row = Digest(
+        period_from=datetime(2026, 1, 1, tzinfo=UTC),
+        period_to=datetime(2026, 1, 2, tzinfo=UTC),
+        content={"stories": [{"key": "a", "title": "Сюжет"}]},
+    )
+    db.add(row)
+    db.flush()
+    db.refresh(row)
+
+    assert row.content["stories"][0]["title"] == "Сюжет"
+    assert row.sent_at is None
+    assert row.cost_usd == 0
+    assert row.created_at.tzinfo is not None
+
+
+def test_digest_requires_period_and_content(db):
+    db.add(Digest(content={"stories": []}))
+    with pytest.raises(IntegrityError):
+        db.flush()
+    db.rollback()
+
+    db.add(
+        Digest(
+            period_from=datetime(2026, 1, 1, tzinfo=UTC), period_to=datetime(2026, 1, 2, tzinfo=UTC)
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_digest_created_at_index_exists(db):
+    indexes = {i["name"] for i in inspect(db.get_bind()).get_indexes("digests")}
+
+    assert "ix_digests_created_at" in indexes
+
+
+def test_migration_0008_downgrades_to_0007():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0008")
+        engine = create_engine(url)
+        assert "digests" in set(inspect(engine).get_table_names())
+
+        command.downgrade(config, "0007")
+        tables = set(inspect(engine).get_table_names())
+        assert "digests" not in tables
+        assert "metric_runs" in tables
+
+        command.upgrade(config, "head")
+        assert "digests" in set(inspect(engine).get_table_names())
+        engine.dispose()
+
+
+def test_channel_review_columns_defaults(db):
+    channel = _channel(db)
+    db.refresh(channel)
+
+    assert channel.analyze_only is False
+    assert channel.quick is None
+    assert channel.profile is None
+    assert channel.profile_text is None
+    assert channel.profile_updated_at is None
+    assert channel.profile_verdict is None
+
+
+def test_channel_review_status_and_quick_result(db):
+    channel = _channel(db, status="review", analyze_only=True)
+    channel.quick = {"role": "Аналитик", "counts": {"1": 120, "3": 400}}
+    db.flush()
+    db.refresh(channel)
+
+    assert channel.status == "review"
+    assert channel.analyze_only is True
+    assert channel.quick["counts"]["3"] == 400
+
+
+def test_channel_profile_columns(db):
+    channel = _channel(db)
+    channel.profile = {"posts_per_day": 2.5}
+    channel.profile_text = "Профиль"
+    channel.profile_updated_at = datetime(2026, 1, 1, tzinfo=UTC)
+    channel.profile_verdict = "partial"
+    db.flush()
+    db.refresh(channel)
+
+    assert channel.profile["posts_per_day"] == 2.5
+    assert channel.profile_text == "Профиль"
+    assert channel.profile_updated_at.tzinfo is not None
+    assert channel.profile_verdict == "partial"
+
+
+@pytest.mark.parametrize("verdict", ["confirmed", "partial", "not_confirmed", None])
+def test_channel_profile_verdict_allowed(db, verdict):
+    channel = _channel(db, profile_verdict=verdict)
+    db.refresh(channel)
+
+    assert channel.profile_verdict == verdict
+
+
+def test_channel_profile_verdict_check(db):
+    with pytest.raises(IntegrityError):
+        _channel(db, profile_verdict="maybe")
+
+
+def test_migration_0009_downgrades_to_0008():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0009")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO channels (username, status) VALUES ('a', 'review')"))
+            conn.execute(text("INSERT INTO channels (username, status) VALUES ('b', 'active')"))
+        columns = {c["name"] for c in inspect(engine).get_columns("channels")}
+        assert {"analyze_only", "quick", "profile", "profile_verdict"} <= columns
+
+        command.downgrade(config, "0008")
+        columns = {c["name"] for c in inspect(engine).get_columns("channels")}
+        assert not {"analyze_only", "quick", "profile", "profile_text"} & columns
+        with engine.connect() as conn:
+            statuses = dict(conn.execute(text("SELECT username, status FROM channels")).all())
+        assert statuses == {"a": "rejected", "b": "active"}
+        with engine.begin() as conn, pytest.raises(IntegrityError):
+            conn.execute(text("INSERT INTO channels (username, status) VALUES ('c', 'review')"))
+
+        command.upgrade(config, "head")
+        columns = {c["name"] for c in inspect(engine).get_columns("channels")}
+        assert "profile_updated_at" in columns
+        engine.dispose()
+
+
+def _digest(db) -> Digest:
+    row = Digest(
+        period_from=datetime(2026, 1, 1, tzinfo=UTC),
+        period_to=datetime(2026, 1, 2, tzinfo=UTC),
+        content={"stories": [{"key": "a"}]},
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def test_draft_defaults(db):
+    digest = _digest(db)
+    row = Draft(digest_id=digest.id, story_key="a", text="Черновик")
+    db.add(row)
+    db.flush()
+    db.refresh(row)
+
+    assert row.status == "draft"
+    assert row.published_msg_id is None
+    assert row.created_at.tzinfo is not None
+    assert row.updated_at.tzinfo is not None
+
+
+def test_draft_several_per_story_allowed(db):
+    digest = _digest(db)
+    db.add_all([Draft(digest_id=digest.id, story_key="a", text=t) for t in ("one", "two")])
+    db.flush()
+
+    assert db.scalar(select(func.count()).select_from(Draft)) == 2
+
+
+@pytest.mark.parametrize("status", ["draft", "approved", "published"])
+def test_draft_status_allowed(db, status):
+    digest = _digest(db)
+    row = Draft(digest_id=digest.id, story_key="a", text="x", status=status, published_msg_id=7)
+    db.add(row)
+    db.flush()
+    db.refresh(row)
+
+    assert row.status == status
+    assert row.published_msg_id == 7
+
+
+def test_draft_status_check(db):
+    digest = _digest(db)
+    db.add(Draft(digest_id=digest.id, story_key="a", text="x", status="sent"))
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_draft_requires_digest(db):
+    db.add(Draft(digest_id=999999, story_key="a", text="x"))
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_draft_requires_story_key_and_text(db):
+    digest = _digest(db)
+    db.add(Draft(digest_id=digest.id, text="x"))
+    with pytest.raises(IntegrityError):
+        db.flush()
+    db.rollback()
+
+    digest = _digest(db)
+    db.add(Draft(digest_id=digest.id, story_key="a"))
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_draft_updated_at_changes_on_edit(db):
+    digest = _digest(db)
+    row = Draft(digest_id=digest.id, story_key="a", text="x")
+    db.add(row)
+    db.flush()
+    db.execute(
+        text("UPDATE drafts SET updated_at = '2026-01-01+00' WHERE id = :id"), {"id": row.id}
+    )
+    db.refresh(row)
+    assert row.updated_at == datetime(2026, 1, 1, tzinfo=UTC)
+
+    row.text = "edited"
+    db.flush()
+    db.refresh(row)
+
+    assert row.updated_at > datetime(2026, 6, 1, tzinfo=UTC)
+
+
+def test_draft_indexes_exist(db):
+    indexes = {i["name"] for i in inspect(db.get_bind()).get_indexes("drafts")}
+
+    assert {"ix_drafts_digest", "ix_drafts_status"} <= indexes
+
+
+def test_migration_0010_downgrades_to_0009():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0010")
+        engine = create_engine(url)
+        assert "drafts" in set(inspect(engine).get_table_names())
+
+        command.downgrade(config, "0009")
+        tables = set(inspect(engine).get_table_names())
+        assert "drafts" not in tables
+        assert "digests" in tables
+
+        command.upgrade(config, "head")
+        assert "drafts" in set(inspect(engine).get_table_names())
+        engine.dispose()

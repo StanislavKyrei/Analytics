@@ -1,0 +1,45 @@
+"""Prompt assembly for extraction (P2.md, section "Сборка промпта и снимки").
+
+The prefix (prompt text + schema description + metrics block) is sent as `system` and must be
+byte-for-byte identical for identical arguments: DeepSeek caches by prefix.
+Posts go last, as `user`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Iterable
+from datetime import UTC, datetime
+from typing import Any
+
+from core.extraction.schema import schema_description
+
+USER_INSTRUCTION = 'Разбери посты ниже и верни JSON {"posts": [...]}.'
+
+
+def build_prefix(prompt_text: str, metrics_block: str) -> str:
+    """Prompt text, schema description and (if not empty) the channel metrics block."""
+    parts = [prompt_text.strip(), schema_description()]
+    block = (metrics_block or "").strip()
+    if block:
+        parts.append(block)
+    return "\n\n".join(parts)
+
+
+def prefix_hash(prefix: str) -> str:
+    """sha256 hex of the prefix (snapshot hash)."""
+    return hashlib.sha256(prefix.encode("utf-8")).hexdigest()
+
+
+def _utc_date(value: datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).strftime("%Y-%m-%d")
+
+
+def build_user(posts: Iterable[Any]) -> str:
+    """Posts of the batch: id, UTC date and text (objects with id, date, text attributes)."""
+    chunks = [USER_INSTRUCTION]
+    for post in posts:
+        chunks.append(f"=== Пост {post.id} | {_utc_date(post.date)} ===\n{post.text or ''}")
+    return "\n\n".join(chunks) + "\n"

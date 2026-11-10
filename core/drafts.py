@@ -1,0 +1,288 @@
+"""Channel post drafts made from one digest story (P2.md, "Черновики").
+
+`create_draft` collects the story, the positions, the confirmed quotes of the story posts and
+their links, asks the model for the text of a Telegram post and stores a `Draft` with status
+`draft`. Then the text can be edited (`update_text`), approved (`approve`) and published to the
+author's channel (`publish`); statuses go draft -> approved -> published. Nothing is published
+automatically: only an explicit `publish` call sends the message. The caller commits.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Callable
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from core.bot import BotError, send_message
+from core.config import get_settings
+from core.db.models import Channel, Digest, Draft, Extraction, Post
+from core.llm_gateway import LLMBadResponse, LLMResult, call_llm
+from core.prompts import active_prompt
+
+logger = logging.getLogger(__name__)
+
+# The Bot API limit is 4096 characters; the prompt asks for 4000 to keep a margin.
+MAX_TEXT = 4000
+# At most this many posts of the story go into the input (in the order of the positions).
+MAX_POSTS = 20
+QUOTE_CLIP = 500
+# One call and one retry after an unusable answer.
+MAX_ATTEMPTS = 2
+
+
+class StoryNotFound(LookupError):
+    """The digest has no story with the key (message in Russian)."""
+
+
+class DraftFailed(Exception):
+    """The model gave no usable text after the retry (message in Russian)."""
+
+
+class DraftStateError(ValueError):
+    """The action is not allowed in the current status of the draft (message in Russian)."""
+
+
+class PublishError(Exception):
+    """The draft could not be sent: no PUBLISH_CHAT_ID or the Bot API failed (Russian message).
+
+    The status of the draft stays `approved`. The message never contains the bot token.
+    """
+
+
+def find_story(digest: Digest, story_key: str) -> dict[str, Any]:
+    """The story of the digest by key; `StoryNotFound` when there is none."""
+    for story in (digest.content or {}).get("stories") or []:
+        if isinstance(story, dict) and story.get("key") == story_key:
+            return story
+    raise StoryNotFound(f"В сводке {digest.id} нет сюжета с ключом «{story_key}»")
+
+
+def _role(channel: Channel | None) -> str | None:
+    roles = [r for r in (channel.role_main, channel.role_extra) if r] if channel else []
+    return ", ".join(roles) if roles else None
+
+
+def _title(channel: Channel | None) -> str | None:
+    return (channel.title or channel.username) if channel else None
+
+
+def _quotes(data: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Claims whose quote was found in the post text (the others are never used)."""
+    result = []
+    for claim in (data or {}).get("claims") or []:
+        if not isinstance(claim, dict) or claim.get("quote_ok") is not True:
+            continue
+        quote = (claim.get("quote") or "").strip()
+        if quote:
+            result.append(
+                {"claim": claim.get("text"), "kind": claim.get("kind"), "quote": quote[:QUOTE_CLIP]}
+            )
+    return result
+
+
+def collect_draft_input(session: Session, digest: Digest, story: dict[str, Any]) -> dict[str, Any]:
+    """Input of the draft prompt: story, positions, posts with confirmed quotes and links.
+
+    Post ids are taken from the positions (deduplicated, in order) up to `MAX_POSTS`; ids that
+    no longer exist are skipped. Positions keep only the posts that went into `posts`.
+    """
+    positions = [p for p in story.get("positions") or [] if isinstance(p, dict)]
+    post_ids: list[int] = []
+    for position in positions:
+        for post_id in position.get("post_ids") or []:
+            if isinstance(post_id, int) and post_id not in post_ids:
+                post_ids.append(post_id)
+    post_ids = post_ids[:MAX_POSTS]
+
+    rows = session.execute(
+        select(Post, Extraction.data)
+        .outerjoin(Extraction, (Extraction.post_id == Post.id) & Extraction.is_current)
+        .where(Post.id.in_(post_ids))
+    ).all()
+    by_id = {post.id: (post, data) for post, data in rows}
+    channel_ids = {p.get("channel_id") for p in positions} | {post.channel_id for post, _ in rows}
+    channels = {
+        c.id: c
+        for c in session.scalars(select(Channel).where(Channel.id.in_(channel_ids - {None})))
+    }
+
+    posts = []
+    for post_id in post_ids:
+        if post_id not in by_id:
+            continue
+        post, data = by_id[post_id]
+        posts.append(
+            {
+                "id": post.id,
+                "channel": _title(channels.get(post.channel_id)),
+                "date": post.date.isoformat(),
+                "url": post.url,
+                "summary": (data or {}).get("summary"),
+                "quotes": _quotes(data),
+            }
+        )
+    used = {p["id"] for p in posts}
+
+    return {
+        "story": {
+            "key": story.get("key"),
+            "title": story.get("title"),
+            "what_happened": story.get("what_happened"),
+            "disagreement": story.get("disagreement"),
+            "new_vs_previous": story.get("new_vs_previous"),
+        },
+        "positions": [
+            {
+                "channel": _title(channels.get(p.get("channel_id"))),
+                "role": _role(channels.get(p.get("channel_id"))),
+                "text": p.get("text"),
+                "post_ids": [i for i in dict.fromkeys(p.get("post_ids") or []) if i in used],
+            }
+            for p in positions
+        ],
+        "posts": posts,
+    }
+
+
+def parse_text(data: Any) -> str:
+    """Text of the answer `{"text": "..."}`; `ValueError` (Russian message) when unusable."""
+    if not isinstance(data, dict) or not isinstance(data.get("text"), str):
+        raise ValueError('Ответ модели не соответствует формату {"text": "..."}')
+    text = data["text"].strip()
+    if not text:
+        raise ValueError("Модель вернула пустой текст")
+    if len(text) > MAX_TEXT:
+        raise ValueError(f"Текст длиннее {MAX_TEXT} символов ({len(text)})")
+    return text
+
+
+def create_draft(
+    session: Session,
+    digest: Digest,
+    story_key: str,
+    llm: Callable[..., LLMResult] = call_llm,
+) -> Draft:
+    """Make and add (flush) a draft for the story; the caller commits.
+
+    An unknown `story_key` raises `StoryNotFound` before any call. An unusable answer (bad
+    JSON, no text, empty text or longer than `MAX_TEXT`; a long text is rejected, not cut, so
+    that links are not lost) is retried once, then `DraftFailed`. Gateway errors
+    (`BudgetExceeded`, `PeakHoursDeferred`, other `LLMError`) propagate without retry. The LLM
+    call is made before any change in the database (the gateway commits `llm_usage` itself).
+    """
+    story = find_story(digest, story_key)
+    prompt = active_prompt(session, "draft")
+    user = json.dumps(collect_draft_input(session, digest, story), ensure_ascii=False)
+
+    text: str | None = None
+    last_error: Exception | None = None
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            result = llm(
+                session,
+                purpose="draft",
+                priority="daily",
+                system=prompt.text,
+                user=user,
+                items=1,
+            )
+        except LLMBadResponse as exc:
+            last_error = exc
+            logger.warning("draft: unusable answer (attempt %d): %s", attempt, exc)
+            continue
+        try:
+            text = parse_text(result.data)
+            break
+        except ValueError as exc:
+            last_error = exc
+            logger.warning("draft: bad answer (attempt %d): %s", attempt, exc)
+    if text is None:
+        raise DraftFailed(f"Не удалось получить черновик от модели: {last_error}") from last_error
+
+    draft = Draft(digest_id=digest.id, story_key=story_key, text=text, status="draft")
+    session.add(draft)
+    session.flush()
+    return draft
+
+
+def _clean_text(text: str) -> str:
+    """Stripped text; `ValueError` (Russian message) when empty or longer than `MAX_TEXT`."""
+    text = (text or "").strip()
+    if not text:
+        raise ValueError("Текст черновика не может быть пустым")
+    if len(text) > MAX_TEXT:
+        raise ValueError(f"Текст длиннее {MAX_TEXT} символов ({len(text)})")
+    return text
+
+
+def update_text(session: Session, draft: Draft, text: str) -> Draft:
+    """Replace the text of a `draft` or `approved` draft; the caller commits.
+
+    Editing an approved draft returns it to `draft` (it has to be approved again). A published
+    draft cannot be edited (`DraftStateError`); an empty or too long text raises `ValueError`.
+    """
+    if draft.status not in ("draft", "approved"):
+        raise DraftStateError("Опубликованный черновик нельзя изменить")
+    draft.text = _clean_text(text)
+    draft.status = "draft"
+    session.flush()
+    return draft
+
+
+def approve(session: Session, draft: Draft) -> Draft:
+    """Approve a `draft` (draft -> approved); the caller commits."""
+    if draft.status == "approved":
+        raise DraftStateError("Черновик уже одобрен")
+    if draft.status != "draft":
+        raise DraftStateError("Одобрить можно только черновик в статусе «черновик»")
+    if not (draft.text or "").strip():
+        raise DraftStateError("Пустой черновик нельзя одобрить")
+    draft.status = "approved"
+    session.flush()
+    return draft
+
+
+def publish(
+    session: Session,
+    draft: Draft,
+    send: Callable[..., int] = send_message,
+    *,
+    chat_id: str | int | None = None,
+) -> Draft:
+    """Send an approved draft to `PUBLISH_CHAT_ID` (or `chat_id`) and mark it `published`.
+
+    Allowed only for status `approved`: a draft that is not approved raises `DraftStateError`,
+    and so does an already published one (no second send). The row is locked and refreshed
+    before the check, so a double click cannot send the draft twice. A missing chat id raises
+    `PublishError` before sending; a `BotError` from `send` is re-raised as `PublishError` with
+    the same text. On any error the status stays `approved`. On success `published_msg_id` and
+    the status are saved (flush); the caller commits.
+    """
+    locked = session.execute(
+        select(Draft)
+        .where(Draft.id == draft.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one()
+    if locked.status == "published":
+        raise DraftStateError("Черновик уже опубликован")
+    if locked.status != "approved":
+        raise DraftStateError("Черновик не одобрен: сначала одобрите его")
+
+    target = chat_id if chat_id is not None else get_settings().publish_chat_id
+    if target is None or not str(target).strip():
+        raise PublishError("Не задан PUBLISH_CHAT_ID: некуда публиковать")
+
+    try:
+        message_id = send(target, locked.text)
+    except BotError as exc:
+        raise PublishError(f"Не удалось опубликовать: {exc}") from exc
+
+    locked.published_msg_id = message_id
+    locked.status = "published"
+    session.flush()
+    return locked

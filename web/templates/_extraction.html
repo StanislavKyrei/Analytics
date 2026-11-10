@@ -8,6 +8,7 @@
 <div class="extraction">
 {% if message %}<p class="status ok">{{ message }}</p>{% endif %}
 {% if error %}<p class="status fail">{{ error }}</p>{% endif %}
+{% if post.status == "error" and post.error and post.error != error %}<p class="status fail">Причина ошибки: {{ post.error }}</p>{% endif %}
 
 {% if ex is none %}
 <p><b>Извлечения нет.</b> {{ status_hint }}</p>
@@ -69,6 +70,13 @@
   {{ quote_line(e) }}
 </div>
 {% else %}<p>—</p>{% endfor %}
+
+{% if data.get("warnings") %}
+<p class="meta">Отброшено при проверке:</p>
+<ul class="warnings">
+{% for w in data.warnings %}  <li>{{ w }}</li>
+{% endfor %}</ul>
+{% endif %}
 
 <form hx-post="/posts/{{ post.id }}/review" hx-target="{{ target }}" hx-swap="innerHTML" class="review">
   <button type="submit" name="review" value="ok">Верно</button>

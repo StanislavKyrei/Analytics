@@ -11,8 +11,10 @@ from core.db.models import LlmUsage
 from core.db.settings import set_setting
 from core.llm_gateway import (
     BudgetExceeded,
+    LLMAuthError,
     LLMBadResponse,
     LLMError,
+    LLMRejected,
     PeakHoursDeferred,
     call_llm,
 )
@@ -286,3 +288,58 @@ def test_no_api_key_and_no_client(db, monkeypatch):
     with pytest.raises(LLMError, match="DEEPSEEK_API_KEY не задан"):
         call_llm(db, purpose="ping", priority="daily", system="s", user="u", now=OFF_PEAK)
     assert usage_rows(db) == []
+
+
+def status_error(code: int, text: str) -> openai.APIStatusError:
+    request = httpx.Request("POST", "https://api.deepseek.com/chat/completions")
+    response = httpx.Response(code, request=request)
+    return openai.APIStatusError(text, response=response, body=None)
+
+
+@pytest.mark.parametrize("code", [400, 404, 409, 422])
+def test_rejected_without_retries_and_with_api_text(db, code):
+    client = FakeClient(status_error(code, "context too long"), make_response())
+    pauses: list[float] = []
+    with pytest.raises(LLMRejected) as info:
+        run(db, client, sleep=pauses.append)
+    assert len(client.calls) == 1
+    assert pauses == []
+    assert f"Запрос отклонён DeepSeek (HTTP {code}): context too long" in str(info.value)
+    (row,) = usage_rows(db)
+    assert row.ok is False and row.cost_usd == 0
+
+
+def test_rejected_text_is_cut_to_500_chars(db):
+    client = FakeClient(status_error(400, "x" * 2000))
+    with pytest.raises(LLMRejected) as info:
+        run(db, client)
+    assert str(info.value).count("x") == 500
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_auth_error_without_retries_and_without_api_text(db, code):
+    client = FakeClient(status_error(code, "bad key sk-secret123"), make_response())
+    pauses: list[float] = []
+    with pytest.raises(LLMAuthError) as info:
+        run(db, client, sleep=pauses.append)
+    assert len(client.calls) == 1
+    assert pauses == []
+    assert str(info.value) == f"Ключ DeepSeek не принят (HTTP {code})"
+    assert not isinstance(info.value, LLMRejected)
+    (row,) = usage_rows(db)
+    assert row.ok is False
+    assert "sk-secret123" not in row.error
+
+
+def test_429_and_500_are_still_retried(db):
+    client = FakeClient(rate_limit(), server_error(), make_response())
+    pauses: list[float] = []
+    run(db, client, sleep=pauses.append)
+    assert len(client.calls) == 3
+    assert pauses == [2, 5]
+
+
+def test_new_errors_hierarchy():
+    assert issubclass(LLMRejected, LLMError)
+    assert issubclass(LLMAuthError, LLMError)
+    assert not issubclass(LLMAuthError, LLMRejected)

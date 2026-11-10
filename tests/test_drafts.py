@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from core import drafts as drafts_module
 from core.bot import BotError
@@ -18,6 +18,7 @@ from core.drafts import (
     approve,
     collect_draft_input,
     create_draft,
+    generate_draft_text,
     parse_text,
     publish,
     update_text,
@@ -149,6 +150,40 @@ def test_create_draft_saves_draft_with_status_draft(ready):
     assert call["purpose"] == "draft" and call["priority"] == "daily"
     assert call["system"] == "ПРОМПТ ЧЕРНОВИКА"
     assert "thinking" not in call  # the thinking mode stays off (gateway default)
+
+
+def test_generate_draft_text_trial_returns_text_without_saving(ready):
+    _, _, digest = _setup(ready)
+    trial_prompt = Prompt(kind="draft", version=9002, text="ПРОБНЫЙ ПРОМПТ", is_active=False)
+    llm = FakeLLM({"text": "  Пробный текст  "})
+    before = ready.scalar(select(func.count()).select_from(Draft))
+
+    text = generate_draft_text(
+        ready, digest, "s-one", prompt=trial_prompt, purpose="draft_trial", llm=llm
+    )
+
+    assert text == "Пробный текст"
+    assert ready.scalar(select(func.count()).select_from(Draft)) == before
+    (call,) = llm.calls
+    assert call["purpose"] == "draft_trial" and call["priority"] == "daily"
+    assert call["system"] == "ПРОБНЫЙ ПРОМПТ"
+
+
+def test_generate_draft_text_defaults_to_active_prompt(ready):
+    _, _, digest = _setup(ready)
+    llm = FakeLLM({"text": "Текст"})
+
+    generate_draft_text(ready, digest, "s-one", llm=llm)
+
+    assert llm.calls[0]["purpose"] == "draft" and llm.calls[0]["system"] == "ПРОМПТ ЧЕРНОВИКА"
+
+
+def test_generate_draft_text_unknown_story_and_bad_answers(ready):
+    _, _, digest = _setup(ready)
+    with pytest.raises(StoryNotFound):
+        generate_draft_text(ready, digest, "nope", llm=FakeLLM())
+    with pytest.raises(DraftFailed):
+        generate_draft_text(ready, digest, "s-one", llm=FakeLLM({"text": ""}, {"x": 1}))
 
 
 def test_unknown_story_key_raises_without_call(ready):

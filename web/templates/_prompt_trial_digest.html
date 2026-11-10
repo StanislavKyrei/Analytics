@@ -1,0 +1,54 @@
+{# Trial run of a digest version. view: "form" (whole block) or "result". #}
+{% macro stories_column(stories) %}
+{% for story in stories %}
+<section class="story">
+  <h4>{{ story.title }}</h4>
+  {% if story.what_happened %}<p><b>Что произошло:</b> {{ story.what_happened }}</p>{% endif %}
+  {% if story.positions %}
+  <ul>
+  {% for p in story.positions %}
+    <li><b>{{ p.channel_name }}</b>{% if p.role %} <span class="meta">({{ p.role }})</span>{% endif %}: {{ p.text }}</li>
+  {% endfor %}
+  </ul>
+  {% endif %}
+</section>
+{% else %}
+<p class="meta">Сюжетов нет.</p>
+{% endfor %}
+{% endmacro %}
+
+{% if view == "form" %}
+<div id="digest-trial">
+  <p class="meta">Версия прогоняется по входу последней сводки без сохранения: в базу ничего не
+    пишется (кроме учёта расхода), это платный вызов DeepSeek.</p>
+  {% if last_digest is none %}
+  <p class="meta">Сводок ещё нет.</p>
+  {% else %}
+  <form hx-post="/prompts/{{ prompt.id }}/trial/digest" hx-target="#digest-trial-result" hx-swap="innerHTML"
+        hx-indicator="#digest-trial-wait" hx-disabled-elt="find button">
+    <button type="submit">Запустить (≈ {{ estimate|usd }}, {{ n_posts_text }})</button>
+    <span id="digest-trial-wait" class="htmx-indicator">идёт прогон…</span>
+  </form>
+  {% endif %}
+  <div id="digest-trial-result"></div>
+</div>
+{% else %}
+{% if error %}
+<p class="status fail">{{ error }}</p>
+{% else %}
+<p class="meta">Цена прогона: <b>{{ cost|usd }}</b> · постов на входе: {{ input_posts }}
+  · в базу ничего не записано</p>
+<table>
+  <thead><tr>
+    <th>Сюжеты сводки от {{ last_digest.created_at|local_dt }}</th>
+    <th>Новая версия</th>
+  </tr></thead>
+  <tbody>
+    <tr>
+      <td>{{ stories_column(old) }}</td>
+      <td>{{ stories_column(new) }}</td>
+    </tr>
+  </tbody>
+</table>
+{% endif %}
+{% endif %}

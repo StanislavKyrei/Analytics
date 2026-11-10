@@ -14,7 +14,8 @@ from sqlalchemy.orm import Session
 
 from core.db.models import EXTRACTION_REVIEWS, Extraction, Forecast, Metric, MetricValue, Post
 from core.extraction.run import ExtractionFailed, extract_posts, save_results
-from core.llm_gateway import BudgetExceeded, LLMError, PeakHoursDeferred
+from core.extraction.step import _mark_error
+from core.llm_gateway import BudgetExceeded, LLMError, LLMRejected, PeakHoursDeferred
 from core.llm_gateway.stats import estimate_cost
 from web.deps import LlmDep, SessionDep
 from web.templating import templates
@@ -35,7 +36,7 @@ KIND_LABELS = {
 }
 STATUS_HINTS = {
     "new": "Пост ещё не обработан: он ждёт воркера.",
-    "error": "Извлечение не удалось: модель дважды ответила неверно. Можно извлечь заново.",
+    "error": "Извлечение не удалось. Можно извлечь заново.",
     "skipped": "Пост пропущен без разбора (предфильтр: реклама или слишком короткий текст).",
     "done": "Извлечение не найдено.",
 }
@@ -148,7 +149,7 @@ def post_reextract(request: Request, post_id: int, session: SessionDep, llm: Llm
     try:
         # The LLM call goes first: the gateway commits the session after writing llm_usage.
         batch = extract_posts(session, [post], "daily", "extraction", llm=llm)
-        save_results(session, batch)
+        save_results(session, batch)  # a post in `batch.failed` becomes `error` with the reason
         session.commit()
     except BudgetExceeded:
         return fail("Месячный лимит расходов на DeepSeek исчерпан.")
@@ -156,9 +157,18 @@ def post_reextract(request: Request, post_id: int, session: SessionDep, llm: Llm
         return fail("Сейчас часы пик: вызов отложен, попробуйте позже.")
     except ExtractionFailed as e:
         return fail(f"Модель ответила неверно дважды подряд: {e}")
+    except LLMRejected as e:
+        # the API refused this very post: remember the reason, the post stays in `error`
+        session.rollback()
+        _mark_error(session, [post], str(e))
+        session.commit()
+        session.refresh(post)
+        return _render_block(request, session, post, status_code=400, error=str(e))
     except LLMError as e:
         return fail(f"Ошибка обращения к DeepSeek: {e}")
     except LookupError:
         return fail("Нет активного промпта извлечения.")
     session.refresh(post)
+    if post.id in batch.failed:
+        return _render_block(request, session, post, status_code=400, error=batch.failed[post.id])
     return _render_block(request, session, post, message="Пост извлечён заново.")

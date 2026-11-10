@@ -30,5 +30,14 @@
 {% if prompt.kind == "extraction" %}
 <h2>Пробный прогон</h2>
 {% include "_prompt_trial.html" %}
+{% elif prompt.kind == "digest" %}
+<h2>Пробный прогон</h2>
+{% include "_prompt_trial_digest.html" %}
+{% elif prompt.kind == "profile" %}
+<h2>Пробный прогон</h2>
+{% include "_prompt_trial_profile.html" %}
+{% elif prompt.kind == "draft" %}
+<h2>Пробный прогон</h2>
+{% include "_prompt_trial_draft.html" %}
 {% endif %}
 {% endblock %}

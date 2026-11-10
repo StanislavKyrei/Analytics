@@ -1,22 +1,26 @@
 """Forecasts: confidence level -> probability, statuses, outcomes, lists and channel rating.
 
-Lists and the rating use only forecasts of current extractions (`extractions.is_current`);
-forecasts of replaced extractions stay in the table but are ignored (P2.md, item 10).
+Lists and the rating use visible forecasts: a forecast of the current extraction
+(`extractions.is_current`) or a forecast that has an outcome. A forecast without an outcome of
+a replaced extraction stays in the table but is ignored; one with an outcome stays visible and
+is marked `from_previous` (outcomes are normally moved to the new extraction by `carry_outcomes`).
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Select, func, select
+from rapidfuzz import fuzz
+from sqlalchemy import Select, func, or_, select
 from sqlalchemy.orm import Session
 
 from core.config import get_settings
 from core.db.models import FORECAST_OUTCOMES, Channel, Extraction, Forecast, Post
+from core.extraction.quotes import QUOTE_THRESHOLD, normalize
 
 FORECAST_STATUSES = ("open", "due", "resolved", "unverifiable")
 # A channel's Brier score is shown from this number of rated forecasts.
@@ -94,6 +98,66 @@ def set_outcome(session: Session, forecast_id: int, outcome: str | None) -> Fore
     return forecast
 
 
+def _similarity(a: str | None, b: str | None) -> float:
+    """Similarity (0..100) of two whole forecast texts after normalization."""
+    return fuzz.ratio(normalize(a), normalize(b))
+
+
+def same_forecast(a: str | None, b: str | None) -> bool:
+    """True if two forecast texts are the same forecast (`ratio` >= QUOTE_THRESHOLD).
+
+    `ratio`, not `partial_ratio`: two whole texts are compared.
+    """
+    return _similarity(a, b) >= QUOTE_THRESHOLD
+
+
+def carry_outcomes(session: Session, post_id: int, new_forecasts: Sequence[Forecast]) -> int:
+    """Move outcomes of the post's forecasts from past extractions to `new_forecasts`.
+
+    Old forecasts of the post with an outcome (from extractions other than the new ones) are
+    matched with the new ones one to one, best match above the threshold first. The outcome and
+    `resolved_at` are moved: set on the new forecast and cleared on the old one (no duplicates).
+    Flushes; the caller commits. Returns the number of moved outcomes.
+    """
+    candidates = [f for f in new_forecasts if f.outcome is None]
+    if not candidates:
+        return 0
+    new_extraction_ids = {f.extraction_id for f in new_forecasts}
+    session.flush()
+    old = session.scalars(
+        select(Forecast)
+        .where(
+            Forecast.post_id == post_id,
+            Forecast.outcome.is_not(None),
+            Forecast.extraction_id.not_in(new_extraction_ids),
+        )
+        .order_by(Forecast.id)
+    ).all()
+    pairs = []
+    for old_index, old_forecast in enumerate(old):
+        for new_index, new_forecast in enumerate(candidates):
+            score = _similarity(old_forecast.text, new_forecast.text)
+            if score >= QUOTE_THRESHOLD:
+                pairs.append((-score, old_index, new_index))
+    pairs.sort()
+    used_old: set[int] = set()
+    used_new: set[int] = set()
+    moved = 0
+    for _, old_index, new_index in pairs:
+        if old_index in used_old or new_index in used_new:
+            continue
+        used_old.add(old_index)
+        used_new.add(new_index)
+        old_forecast, new_forecast = old[old_index], candidates[new_index]
+        new_forecast.outcome = old_forecast.outcome
+        new_forecast.resolved_at = old_forecast.resolved_at
+        old_forecast.outcome = None
+        old_forecast.resolved_at = None
+        moved += 1
+    session.flush()
+    return moved
+
+
 # --- lists ---
 
 
@@ -106,14 +170,18 @@ class ForecastRow:
     channel_id: int
     channel_username: str | None
     status: str
+    # True when the forecast belongs to a replaced extraction (visible only thanks to its outcome).
+    from_previous: bool = False
 
 
-def _current_forecasts() -> Select:
+def _visible_forecasts() -> Select:
+    """Forecasts of current extractions or with an outcome, with post, channel and `is_current`."""
     return (
-        select(Forecast, Post, Channel.id, Channel.username)
-        .join(Extraction, (Extraction.id == Forecast.extraction_id) & Extraction.is_current)
+        select(Forecast, Post, Channel.id, Channel.username, Extraction.is_current)
+        .join(Extraction, Extraction.id == Forecast.extraction_id)
         .join(Post, Post.id == Forecast.post_id)
         .join(Channel, Channel.id == Post.channel_id)
+        .where(or_(Extraction.is_current, Forecast.outcome.is_not(None)))
     )
 
 
@@ -140,21 +208,25 @@ def all_forecasts(
     offset: int = 0,
     now: datetime | None = None,
 ) -> list[ForecastRow]:
-    """Forecasts of current extractions, optionally of one channel and one status.
+    """Visible forecasts, optionally of one channel and one status.
 
-    Resolved ones come newest first, others by deadline (no deadline last).
+    Visible = of the current extraction or with an outcome (`from_previous` for the latter when
+    the extraction was replaced). Resolved ones come newest first, others by deadline (no
+    deadline last).
     """
     status = check_status(status)
     today = local_today(now)
-    stmt = _filtered(_current_forecasts(), channel_id, status, today)
+    stmt = _filtered(_visible_forecasts(), channel_id, status, today)
     if status == "resolved":
         stmt = stmt.order_by(Forecast.resolved_at.desc().nulls_last(), Forecast.id.desc())
     else:
         stmt = stmt.order_by(Forecast.deadline.asc().nulls_last(), Forecast.id)
     rows = session.execute(stmt.limit(limit).offset(offset)).all()
     return [
-        ForecastRow(f, post, ch_id, username, forecast_status(f.outcome, f.deadline, today))
-        for f, post, ch_id, username in rows
+        ForecastRow(
+            f, post, ch_id, username, forecast_status(f.outcome, f.deadline, today), not current
+        )
+        for f, post, ch_id, username, current in rows
     ]
 
 
@@ -166,7 +238,7 @@ def count_forecasts(
 ) -> int:
     """Number of forecasts matching `all_forecasts` filters (for pagination)."""
     status = check_status(status)
-    stmt = _filtered(_current_forecasts(), channel_id, status, local_today(now))
+    stmt = _filtered(_visible_forecasts(), channel_id, status, local_today(now))
     return session.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
 
 
@@ -224,13 +296,13 @@ class ChannelRating:
 
 
 def channel_ratings(session: Session) -> list[ChannelRating]:
-    """Accuracy rating of channels by forecasts of current extractions.
+    """Accuracy rating of channels by visible forecasts (current extraction or with an outcome).
 
     Channels with at least one yes/no outcome. B_mean is the plain mean of Brier over all
     channels with n >= 1. Shown channels first (best smoothed first), then the rest by n.
     """
     stmt = (
-        _current_forecasts()
+        _visible_forecasts()
         .with_only_columns(Channel.id, Channel.username, Forecast.outcome, Forecast.probability)
         .where(Forecast.outcome.in_(("yes", "no")))
     )

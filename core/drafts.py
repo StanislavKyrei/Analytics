@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from core.bot import BotError, send_message
 from core.config import get_settings
-from core.db.models import Channel, Digest, Draft, Extraction, Post
+from core.db.models import Channel, Digest, Draft, Extraction, Post, Prompt
 from core.llm_gateway import LLMBadResponse, LLMResult, call_llm
 from core.prompts import active_prompt
 
@@ -160,22 +160,26 @@ def parse_text(data: Any) -> str:
     return text
 
 
-def create_draft(
+def generate_draft_text(
     session: Session,
     digest: Digest,
     story_key: str,
+    prompt: Prompt | None = None,
+    purpose: str = "draft",
     llm: Callable[..., LLMResult] = call_llm,
-) -> Draft:
-    """Make and add (flush) a draft for the story; the caller commits.
+) -> str:
+    """Ask the model for the text of a draft for the story; nothing is saved.
 
-    An unknown `story_key` raises `StoryNotFound` before any call. An unusable answer (bad
-    JSON, no text, empty text or longer than `MAX_TEXT`; a long text is rejected, not cut, so
-    that links are not lost) is retried once, then `DraftFailed`. Gateway errors
-    (`BudgetExceeded`, `PeakHoursDeferred`, other `LLMError`) propagate without retry. The LLM
-    call is made before any change in the database (the gateway commits `llm_usage` itself).
+    `prompt` is a version of the draft prompt (the active one when None); `purpose` goes to the
+    gateway (`draft_trial` for trial runs). An unknown `story_key` raises `StoryNotFound`
+    before any call. An unusable answer (bad JSON, no text, empty text or longer than
+    `MAX_TEXT`; a long text is rejected, not cut, so that links are not lost) is retried once,
+    then `DraftFailed`. Gateway errors (`BudgetExceeded`, `PeakHoursDeferred`, other
+    `LLMError`) propagate without retry.
     """
     story = find_story(digest, story_key)
-    prompt = active_prompt(session, "draft")
+    if prompt is None:
+        prompt = active_prompt(session, "draft")
     user = json.dumps(collect_draft_input(session, digest, story), ensure_ascii=False)
 
     text: str | None = None
@@ -184,7 +188,7 @@ def create_draft(
         try:
             result = llm(
                 session,
-                purpose="draft",
+                purpose=purpose,
                 priority="daily",
                 system=prompt.text,
                 user=user,
@@ -202,7 +206,21 @@ def create_draft(
             logger.warning("draft: bad answer (attempt %d): %s", attempt, exc)
     if text is None:
         raise DraftFailed(f"Не удалось получить черновик от модели: {last_error}") from last_error
+    return text
 
+
+def create_draft(
+    session: Session,
+    digest: Digest,
+    story_key: str,
+    llm: Callable[..., LLMResult] = call_llm,
+) -> Draft:
+    """Make and add (flush) a draft for the story; the caller commits.
+
+    The text comes from `generate_draft_text` (errors: see there). The LLM call is made before
+    any change in the database (the gateway commits `llm_usage` itself).
+    """
+    text = generate_draft_text(session, digest, story_key, llm=llm)
     draft = Draft(digest_id=digest.id, story_key=story_key, text=text, status="draft")
     session.add(draft)
     session.flush()

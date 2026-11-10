@@ -145,6 +145,53 @@ def reject_review(session: Session, channel: Channel) -> Channel:
     return channel
 
 
+CARD_TEXT_MAX = 200
+
+
+def _setting_list(session: Session, key: str) -> list[str]:
+    value = get_setting(session, key)
+    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+
+def update_card(
+    session: Session,
+    channel: Channel,
+    *,
+    role_main: str | None,
+    role_extra: str | None,
+    purpose: str | None,
+    side: str | None,
+    school: str | None,
+) -> Channel:
+    """Set the channel card: roles (from `settings.roles`), school (from `settings.schools`),
+    purpose and side (free text, cut to 200 characters). Empty values become NULL.
+
+    Raises ValueError (Russian text) before changing anything. The caller commits.
+    """
+    roles = _setting_list(session, "roles")
+    schools = _setting_list(session, "schools")
+    role_main = (role_main or "").strip() or None
+    role_extra = (role_extra or "").strip() or None
+    school = (school or "").strip() or None
+    purpose = (purpose or "").strip() or None
+    side = (side or "").strip() or None
+
+    if role_main is not None and role_main not in roles:
+        raise ValueError("Основной роли нет в настройках.")
+    if role_extra is not None and role_extra not in roles:
+        raise ValueError("Дополнительной роли нет в настройках.")
+    if school is not None and school not in schools:
+        raise ValueError("Такой школы нет в настройках.")
+
+    channel.role_main = role_main
+    channel.role_extra = role_extra
+    channel.school = school
+    channel.purpose = purpose[:CARD_TEXT_MAX].rstrip() if purpose else None
+    channel.side = side[:CARD_TEXT_MAX].rstrip() if side else None
+    session.flush()
+    return channel
+
+
 def request_pause(session: Session) -> float:
     """Pause between Telegram requests (seconds) from the settings table."""
     value: Any = get_setting(session, "request_pause_seconds")

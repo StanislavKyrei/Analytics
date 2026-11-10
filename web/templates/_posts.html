@@ -7,6 +7,9 @@
     {% if p.url %}· <a href="{{ p.url }}" target="_blank" rel="noopener">пост в Telegram</a>{% endif %}
   </div>
   <div class="text">{{ (p.text or "(без текста)")|clip }}</div>
+  {% if p.status == "error" %}
+  <p><span class="status fail">ошибка</span>{% if p.error %} <span class="hint">{{ p.error }}</span>{% endif %}</p>
+  {% endif %}
   {% if p.status in ("done", "skipped") %}
   <details class="extraction-box">
     <summary hx-get="/posts/{{ p.id }}/extraction" hx-trigger="click once"

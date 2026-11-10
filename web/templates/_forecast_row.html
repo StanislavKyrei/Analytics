@@ -1,7 +1,7 @@
 {# One forecast row; the outcome buttons replace the row by HTMX (outerHTML). Needs r, tab. #}
 {% set f = r.forecast %}
 <tr id="forecast-{{ f.id }}">
-  <td class="text">{{ f.text }}{% if f.criterion %}<br><span class="hint">Критерий: {{ f.criterion }}</span>{% endif %}</td>
+  <td class="text">{{ f.text }}{% if r.from_previous %}<br><span class="hint">из прошлого извлечения</span>{% endif %}{% if f.criterion %}<br><span class="hint">Критерий: {{ f.criterion }}</span>{% endif %}</td>
   <td class="num">{% if f.probability is none %}—{% else %}{{ (f.probability * 100)|round|int }}%{% endif %}</td>
   <td>{% if f.deadline %}{{ f.deadline.strftime("%d.%m.%Y") }}{% elif f.deadline_text %}{{ f.deadline_text }}{% else %}—{% endif %}</td>
   <td><a href="/channels/{{ r.channel_id }}">{% if r.channel_username %}@{{ r.channel_username }}{% else %}канал {{ r.channel_id }}{% endif %}</a></td>

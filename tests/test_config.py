@@ -20,6 +20,8 @@ def _clear_env(monkeypatch):
         "NOTIFY_CHAT_ID",
         "ADMIN_URL",
         "PUBLISH_CHAT_ID",
+        "POSTGRES_PASSWORD",
+        "MCP_DB_PASSWORD",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -67,3 +69,19 @@ def test_admin_and_publish_settings(monkeypatch):
     settings = Settings()
     assert settings.admin_url == "http://127.0.0.1:9000"
     assert settings.publish_chat_id == "@my_channel"
+
+
+def test_postgres_and_mcp_passwords_are_secret_and_optional(monkeypatch):
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("DATABASE_URL", SECRET_VALUES["DATABASE_URL"])
+
+    settings = Settings()
+    assert settings.postgres_password is None
+    assert settings.mcp_db_password is None
+
+    monkeypatch.setenv("POSTGRES_PASSWORD", "pg-owner-secret")
+    monkeypatch.setenv("MCP_DB_PASSWORD", "")
+    settings = Settings()
+    assert settings.postgres_password.get_secret_value() == "pg-owner-secret"
+    assert settings.mcp_db_password is None
+    assert "pg-owner-secret" not in repr(settings) + str(settings)

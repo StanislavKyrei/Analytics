@@ -1,18 +1,45 @@
 """Read-only PostgreSQL role for the MCP server.
 
-Run once (and after any password change): `python -m mcp_server.db_role`.
-The password comes from MCP_DB_PASSWORD and is never printed.
+The role is created (or its password updated) automatically when the web container starts,
+right after the migrations: `python -m mcp_server.db_role`. It is idempotent and can be run
+by hand too. The password is MCP_DB_PASSWORD if set, otherwise it is derived from
+POSTGRES_PASSWORD (see `reader_password`). It is never printed.
 """
 
+import hashlib
+import hmac
 import sys
 
 import psycopg
 from psycopg import sql
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import URL, make_url
 
-from core.config import get_settings
+from core.config import Settings, get_settings
 
 READER_ROLE = "mcp_reader"
+_DERIVE_LABEL = b"geo-analytics/mcp_reader"
+
+
+def reader_password(settings: Settings) -> str:
+    """Password of the read-only role: MCP_DB_PASSWORD, else derived from POSTGRES_PASSWORD."""
+    if settings.mcp_db_password is not None:
+        explicit = settings.mcp_db_password.get_secret_value()
+        if explicit:
+            return explicit
+    if settings.postgres_password is not None:
+        base = settings.postgres_password.get_secret_value()
+        if base:
+            return hmac.new(base.encode(), _DERIVE_LABEL, hashlib.sha256).hexdigest()
+    raise ValueError(
+        "Не задан пароль для роли mcp_reader: укажите POSTGRES_PASSWORD "
+        "(или MCP_DB_PASSWORD) в .env."
+    )
+
+
+def reader_url(settings: Settings) -> URL:
+    """DATABASE_URL with the credentials replaced by the read-only role's; keeps host/port/db."""
+    url = make_url(settings.database_url.get_secret_value())
+    return url.set(username=READER_ROLE, password=reader_password(settings))
 
 
 def ensure_reader_role(conn: psycopg.Connection, role: str, password: str) -> None:
@@ -43,10 +70,11 @@ def ensure_reader_role(conn: psycopg.Connection, role: str, password: str) -> No
 
 def main() -> int:
     settings = get_settings()
-    if settings.mcp_db_password is None:
-        print("Ошибка: переменная MCP_DB_PASSWORD не задана. Впишите пароль в .env.")
+    try:
+        password = reader_password(settings)
+    except ValueError as exc:
+        print(f"Ошибка: {exc}")
         return 1
-    password = settings.mcp_db_password.get_secret_value()
     url = make_url(settings.database_url.get_secret_value()).set(drivername="postgresql")
     try:
         with psycopg.connect(url.render_as_string(hide_password=False)) as conn:

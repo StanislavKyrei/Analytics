@@ -12,7 +12,7 @@ from core.db.models import Channel, Extraction, Forecast, LlmUsage, Post, Prompt
 from core.db.settings import set_setting
 from core.extraction.build import prefix_hash
 from core.extraction.run import ExtractionBatch, ExtractionItem, save_results
-from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMError, LLMResult
+from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMError, LLMRejected, LLMResult
 from core.prompts import sync_prompt_files
 from web.app import app
 from web.deps import get_app_settings, get_llm, get_session
@@ -363,6 +363,64 @@ def test_reextract_llm_errors_show_message_and_keep_data(client, db, error, text
     db.refresh(old)
     assert old.is_current is True
     assert db.scalar(select(func.count()).select_from(Extraction)) == 1
+
+
+def test_reextract_rejected_by_api_marks_post_error(client, db):
+    post = make_post(db)
+    old = save_extraction(db, post)
+    use_llm(FakeLLM(LLMRejected("Запрос отклонён DeepSeek (HTTP 400): bad content")))
+    with_prompt(db)
+
+    r = client.post(f"/posts/{post.id}/reextract")
+
+    assert r.status_code == 400
+    assert "Запрос отклонён DeepSeek (HTTP 400): bad content" in r.text
+    db.refresh(post)
+    db.refresh(old)
+    assert post.status == "error"
+    assert post.error == "Запрос отклонён DeepSeek (HTTP 400): bad content"
+    assert old.is_current is True  # the saved extraction is kept
+    assert db.scalar(select(func.count()).select_from(Extraction)) == 1
+    # the block shows the reason on the next view as well
+    assert "bad content" in client.get(f"/posts/{post.id}/extraction").text
+
+
+def test_reextract_post_not_returned_marks_post_error(client, db):
+    post = make_post(db)
+    forgot = {"posts": []}
+    llm = FakeLLM(forgot, forgot)  # the answer and the re-ask both miss the post
+    use_llm(llm)
+    with_prompt(db)
+
+    r = client.post(f"/posts/{post.id}/reextract")
+
+    assert r.status_code == 400
+    assert "Модель не вернула результат по посту" in r.text
+    assert len(llm.calls) == 2
+    db.refresh(post)
+    assert post.status == "error" and post.error == "Модель не вернула результат по посту"
+    assert db.scalar(select(func.count()).select_from(Extraction)) == 0
+
+
+def test_block_shows_warnings_of_the_check(client, db):
+    post = make_post(db)
+    data = claim_data(post.id) | {
+        "warnings": ['тема "x" не из списка — отброшена', "у прогноза c2 не было уверенности"]
+    }
+    save_extraction(db, post, data)
+
+    html = client.get(f"/posts/{post.id}/extraction").text
+
+    assert "Отброшено при проверке" in html
+    assert "тема &#34;x&#34; не из списка — отброшена" in html
+    assert "у прогноза c2 не было уверенности" in html
+
+
+def test_block_without_warnings_has_no_warnings_list(client, db):
+    post = make_post(db)
+    save_extraction(db, post)
+
+    assert "Отброшено при проверке" not in client.get(f"/posts/{post.id}/extraction").text
 
 
 def test_reextract_without_active_prompt(client, db):

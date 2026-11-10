@@ -9,6 +9,8 @@ import signal
 import threading
 from collections.abc import Callable
 from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
@@ -17,11 +19,12 @@ from core.collector.worker_tasks import run_tick
 from core.config import Settings, get_settings
 from core.digest.schedule import digest_step
 from core.extraction.step import extraction_step
-from core.llm_gateway import BudgetExceeded, PeakHoursDeferred
+from core.llm_gateway import BudgetExceeded, LLMAuthError, PeakHoursDeferred
 from core.metrics.runs import metric_runs_step
 from core.profile.profile import profile_step
 from core.profile.quick import quick_analysis_step
 from core.prompts import sync_prompts_at_startup
+from core.worker_status import build_status, write_status
 
 TICK_SECONDS = 60
 EXTRACTION_BATCHES_PER_TICK = 10
@@ -71,47 +74,103 @@ def _has_llm_key(settings: Settings) -> bool:
     return key is not None and bool(key.get_secret_value().strip())
 
 
+@dataclass
+class LLMStepsResult:
+    """Outcome of one pass over the LLM steps.
+
+    `results` — {step name: processed count} for the steps that finished; `auth_failed` — the
+    DeepSeek key was not accepted (the remaining steps were skipped); `last_error` — (step name,
+    text) of the last step that failed with an exception other than budget/peak deferral.
+    """
+
+    results: dict[str, int] = field(default_factory=dict)
+    auth_failed: bool = False
+    last_error: tuple[str, str] | None = None
+
+
 def run_llm_steps(
     settings: Settings,
     session_factory: Callable[[], AbstractContextManager[Session]],
     steps: list[tuple[str, Callable[[Session], int]]] | None = None,
-) -> dict[str, int]:
+) -> LLMStepsResult:
     """Run the LLM steps one by one, each in its own session and try/except.
 
     Without `DEEPSEEK_API_KEY` all steps are skipped (warning once per process). `BudgetExceeded`
     ends the step until the next tick; a failed step does not stop the following ones.
-    Returns {step name: processed count} for the steps that finished.
+    `LLMAuthError` (key not accepted) logs one warning and skips the remaining steps of the tick;
+    the next tick tries again.
     """
     global _warned_no_key
+    outcome = LLMStepsResult()
     if not _has_llm_key(settings):
         if not _warned_no_key:
             log.warning("DEEPSEEK_API_KEY is not set: LLM steps are skipped")
             _warned_no_key = True
-        return {}
-    results: dict[str, int] = {}
+        return outcome
     for name, step in LLM_STEPS if steps is None else steps:
         try:
             with session_factory() as session:
-                results[name] = step(session)
+                outcome.results[name] = step(session)
+        except LLMAuthError as exc:
+            log.warning("step %s: %s; the remaining LLM steps of this tick are skipped", name, exc)
+            outcome.auth_failed = True
+            outcome.last_error = (name, str(exc))
+            break
         except BudgetExceeded as exc:
             log.warning("step %s stopped until the next tick: %s", name, exc)
         except PeakHoursDeferred as exc:
             log.info("step %s deferred (peak hours): %s", name, exc)
-        except Exception:
+        except Exception as exc:
             log.exception("step %s failed", name)
-    if any(results.values()):
-        log.info("llm steps: %s", results)
-    return results
+            outcome.last_error = (name, str(exc))
+    if any(outcome.results.values()):
+        log.info("llm steps: %s", outcome.results)
+    return outcome
+
+
+def record_status(
+    settings: Settings,
+    session_factory: Callable[[], AbstractContextManager[Session]],
+    *,
+    telegram: str,
+    llm: LLMStepsResult | None,
+    collector_error: str | None,
+    now: datetime | None = None,
+) -> None:
+    """Write `worker_status` at the end of a tick; a failure is logged and never raised.
+
+    A step error of the LLM steps wins over the collector error (it happened later in the tick).
+    """
+    try:
+        last_error = llm.last_error if llm is not None else None
+        if last_error is None and collector_error is not None:
+            last_error = ("collector", collector_error)
+        with session_factory() as session:
+            status = build_status(
+                settings,
+                session,
+                telegram=telegram,
+                auth_failed=llm.auth_failed if llm is not None else False,
+                last_error=last_error,
+                now=now or datetime.now(UTC),
+            )
+            write_status(session, status)
+            session.commit()
+    except Exception:
+        log.exception("writing worker status failed")
 
 
 def tick(force_poll: bool = False) -> None:
     """One pass; never raises (an error is logged and the next tick starts as usual)."""
     from core.db.session import SessionLocal
 
+    settings = get_settings()
+    telegram = "ok"
+    collector_error: str | None = None
+    llm: LLMStepsResult | None = None
     try:
-        result = asyncio.run(
-            run_tick(SessionLocal, _collector, get_settings(), force_poll=force_poll)
-        )
+        result = asyncio.run(run_tick(SessionLocal, _collector, settings, force_poll=force_poll))
+        telegram = result.telegram
         log.info(
             "tick: resolved=%s backfill=%s polled=%s errors=%s",
             result.resolved,
@@ -119,13 +178,18 @@ def tick(force_poll: bool = False) -> None:
             result.polled,
             result.errors,
         )
-    except Exception:
+    except Exception as exc:
         log.exception("tick failed")
+        collector_error = str(exc) or type(exc).__name__
 
     try:
-        run_llm_steps(get_settings(), SessionLocal)
+        llm = run_llm_steps(settings, SessionLocal)
     except Exception:
         log.exception("llm steps failed")
+
+    record_status(
+        settings, SessionLocal, telegram=telegram, llm=llm, collector_error=collector_error
+    )
 
 
 def main(argv: list[str] | None = None) -> None:

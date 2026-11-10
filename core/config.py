@@ -22,8 +22,11 @@ class Settings(BaseSettings):
     admin_url: str = "http://127.0.0.1:8000"
     # Chat or channel where approved drafts are published.
     publish_chat_id: str | None = None
-    # Password of the read-only DB role mcp_reader (see mcp_server/db_role.py).
+    # Optional explicit password of the read-only DB role mcp_reader. Without it the password is
+    # derived from postgres_password (see mcp_server/db_role.py).
     mcp_db_password: SecretStr | None = None
+    # Owner password of the db container; already in .env for docker compose.
+    postgres_password: SecretStr | None = None
 
 
 @lru_cache

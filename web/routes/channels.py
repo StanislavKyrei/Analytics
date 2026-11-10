@@ -9,12 +9,21 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from core.collector.channels import approve_review, queue_channel, reject_review
+from core.collector.channels import (
+    CARD_TEXT_MAX,
+    approve_review,
+    queue_channel,
+    reject_review,
+    update_card,
+)
 from core.config import get_settings
 from core.db.models import Channel, Extraction, Forecast, Post, Setting
+from core.db.settings import get_setting
 from core.extraction.schema import TOPICS
+from core.extraction.step import retry_errors
 from core.forecasts import MIN_RATED, channel_ratings
 from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMError, PeakHoursDeferred
+from core.llm_gateway.pricing import month_start
 from core.llm_gateway.stats import estimate_cost
 from core.metrics.aggregate import channel_charts
 from core.profile.profile import build_profile
@@ -96,6 +105,22 @@ def _roles(session: Session) -> list[str]:
     return [r for r in value if isinstance(r, str)] if isinstance(value, list) else []
 
 
+def channel_costs(session: Session, now: datetime) -> dict[int, tuple[float, float]]:
+    """Extraction cost per channel: channel_id -> (since the month start, all time), USD.
+
+    One query for all channels; a channel without extractions is absent from the result.
+    """
+    month = func.coalesce(
+        func.sum(Extraction.cost_usd).filter(Extraction.created_at >= month_start(now)), 0.0
+    )
+    rows = session.execute(
+        select(Post.channel_id, month, func.sum(Extraction.cost_usd))
+        .join(Post, Post.id == Extraction.post_id)
+        .group_by(Post.channel_id)
+    ).all()
+    return {channel_id: (float(m), float(total or 0.0)) for channel_id, m, total in rows}
+
+
 def _render_list(
     request: Request,
     session: Session,
@@ -110,8 +135,18 @@ def _render_list(
         .outerjoin(counts, counts.c.channel_id == Channel.id)
         .order_by(Channel.id)
     ).all()
+    costs = channel_costs(session, datetime.now(UTC))
     context = {
-        "items": [{"ch": ch, "posts": n, "progress": progress_percent(ch)} for ch, n in rows],
+        "items": [
+            {
+                "ch": ch,
+                "posts": n,
+                "progress": progress_percent(ch),
+                "cost_month": costs.get(ch.id, (0.0, 0.0))[0],
+                "cost_total": costs.get(ch.id, (0.0, 0.0))[1],
+            }
+            for ch, n in rows
+        ],
         "roles": _roles(session),
         "periods": PERIODS,
         "form": form or {"username": "", "months": 12, "role": "", "purpose": ""},
@@ -356,6 +391,54 @@ def rating_context(session: Session, channel: Channel) -> dict:
     return {"rating": row, "min_rated": MIN_RATED}
 
 
+def retry_context(session: Session, channel: Channel, message: str | None = None) -> dict:
+    """Context of the 'retry posts with error' block: how many posts of the channel failed."""
+    count = session.scalar(
+        select(func.count()).where(Post.channel_id == channel.id, Post.status == "error")
+    )
+    return {"ch": channel, "error_count": count or 0, "message": message}
+
+
+def _card_options(values: list[str], current: str | None) -> list[tuple[str, str]]:
+    """Select options: the settings list; a stale current value stays visible, marked."""
+    options = [(v, v) for v in values]
+    if current and current not in values:
+        options.append((current, f"{current} (нет в настройках)"))
+    return options
+
+
+def card_context(
+    session: Session,
+    channel: Channel,
+    form: dict | None = None,
+    message: str | None = None,
+    error: str | None = None,
+) -> dict:
+    """Context of the channel card block. `form` (submitted values) wins over the stored ones."""
+    form = form or {
+        "role_main": channel.role_main or "",
+        "role_extra": channel.role_extra or "",
+        "purpose": channel.purpose or "",
+        "side": channel.side or "",
+        "school": channel.school or "",
+    }
+    schools = get_setting(session, "schools")
+    schools = [s for s in schools if isinstance(s, str)] if isinstance(schools, list) else []
+    roles = _roles(session)
+    return {
+        "ch": channel,
+        "form": form,
+        "options": {
+            "role_main": _card_options(roles, form["role_main"]),
+            "role_extra": _card_options(roles, form["role_extra"]),
+            "school": _card_options(schools, form["school"]),
+        },
+        "text_max": CARD_TEXT_MAX,
+        "message": message,
+        "error": error,
+    }
+
+
 def _render_profile(
     request: Request,
     session: Session,
@@ -390,8 +473,42 @@ def channel_page(
     context.update(progress_context(session, channel))
     context.update(profile_context(session, channel))
     context.update(rating_context(session, channel))
+    context.update(retry_context(session, channel))
+    context["card"] = card_context(session, channel)
     context["charts"] = channel_charts(session, channel_id)
     return templates.TemplateResponse(request, "channel.html", context)
+
+
+@router.post("/channels/{channel_id}/card", response_class=HTMLResponse)
+def channel_card_save(
+    request: Request,
+    channel_id: int,
+    session: SessionDep,
+    role_main: str = Form(""),
+    role_extra: str = Form(""),
+    purpose: str = Form(""),
+    side: str = Form(""),
+    school: str = Form(""),
+):
+    """Save the channel card (roles, purpose, side, school); answers with the card block."""
+    channel = _get_channel(session, channel_id)
+    form = {
+        "role_main": role_main,
+        "role_extra": role_extra,
+        "purpose": purpose,
+        "side": side,
+        "school": school,
+    }
+    try:
+        update_card(session, channel, **form)
+    except ValueError as e:
+        session.rollback()
+        context = card_context(session, channel, form, error=str(e))
+        return templates.TemplateResponse(request, "_channel_card.html", context, status_code=400)
+    session.commit()
+    return templates.TemplateResponse(
+        request, "_channel_card.html", card_context(session, channel, message="Сохранено")
+    )
 
 
 @router.get("/channels/{channel_id}/progress", response_class=HTMLResponse)
@@ -399,6 +516,27 @@ def channel_progress(request: Request, channel_id: int, session: SessionDep):
     """The progress block alone: polled every 5 s until history and extraction reach 100%."""
     channel = _get_channel(session, channel_id)
     return templates.TemplateResponse(request, "_progress.html", progress_context(session, channel))
+
+
+@router.post("/channels/{channel_id}/retry-errors", response_class=HTMLResponse)
+def channel_retry_errors(request: Request, channel_id: int, session: SessionDep):
+    """Put the channel's posts with status 'error' back to 'new'; the worker picks them up."""
+    channel = _get_channel(session, channel_id)
+    count = retry_errors(session, channel_id)
+    session.commit()
+    message = f"{count} {_posts_queued(count)}" if count else "Постов с ошибкой нет."
+    return templates.TemplateResponse(
+        request, "_retry_errors.html", retry_context(session, channel, message)
+    )
+
+
+def _posts_queued(count: int) -> str:
+    """Russian plural: 'пост поставлен', 'поста поставлены', 'постов поставлены' в очередь."""
+    if count % 10 == 1 and count % 100 != 11:
+        return "пост поставлен в очередь"
+    if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+        return "поста поставлены в очередь"
+    return "постов поставлены в очередь"
 
 
 @router.post("/channels/{channel_id}/profile/rebuild", response_class=HTMLResponse)
@@ -484,8 +622,16 @@ def _review_context(
 ) -> dict:
     suggestion = (channel.quick or {}).get("suggestion")
     suggestion = suggestion if isinstance(suggestion, dict) else None
+    # {"error": ..., "failed_at": ...}: the analysis failed; no advice, a retry button instead.
+    failure = suggestion if suggestion and isinstance(suggestion.get("error"), str) else None
+    failed_at = None
+    if failure and isinstance(failure.get("failed_at"), str):
+        try:
+            failed_at = datetime.fromisoformat(failure["failed_at"])
+        except ValueError:
+            failed_at = None
     # {"no_sample": true} is a final answer without recommendations: the form is shown empty.
-    advice = suggestion if suggestion and not suggestion.get("no_sample") else {}
+    advice = suggestion if suggestion and not suggestion.get("no_sample") and not failure else {}
     roles = _roles(session)
     if form is None:
         # What the author typed when adding the channel wins over the model's advice.
@@ -505,6 +651,8 @@ def _review_context(
         "ch": channel,
         "analyzing": suggestion is None,
         "advice": advice,
+        "quick_error": failure["error"] if failure else None,
+        "quick_failed_at": failed_at,
         "topic_labels": topics,
         "roles": roles,
         "options": period_options(session, channel),
@@ -532,6 +680,23 @@ def _render_review(
 def channel_review_fragment(request: Request, channel_id: int, session: SessionDep):
     """The review block alone: polled every 5 s until the quick analysis has an answer."""
     channel = _get_channel(session, channel_id)
+    return templates.TemplateResponse(
+        request, "_channel_review.html", _review_context(session, channel)
+    )
+
+
+@router.post("/channels/{channel_id}/quick/retry", response_class=HTMLResponse)
+def channel_quick_retry(request: Request, channel_id: int, session: SessionDep):
+    """'Повторить анализ': clear the failure mark; the worker analyzes the channel again."""
+    channel = _get_channel(session, channel_id)
+    if channel.status != "review":
+        error = "Канал не ожидает решения после быстрого анализа."
+        context = _review_context(session, channel, error=error)
+        return templates.TemplateResponse(request, "_channel_review.html", context, status_code=400)
+    quick = dict(channel.quick or {})
+    quick["suggestion"] = None
+    channel.quick = quick
+    session.commit()
     return templates.TemplateResponse(
         request, "_channel_review.html", _review_context(session, channel)
     )

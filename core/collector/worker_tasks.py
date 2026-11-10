@@ -42,6 +42,34 @@ class TickResult(NamedTuple):
     backfilled: int  # channels that got a history batch
     polled: int  # channels polled for new posts
     errors: int  # channels that failed (logged, the others went on)
+    # Telegram status for the worker status block: 'ok' | 'no_credentials' | 'no_session' |
+    # 'not_authorized'. 'ok' also covers a tick with no Telegram work (nothing was connected).
+    telegram: str = "ok"
+
+
+# Telegram status codes that were already logged in this process (one warning per code).
+_warned_telegram: set[str] = set()
+
+_TELEGRAM_WARNINGS = {
+    "no_credentials": "TG_API_ID / TG_API_HASH are not set: Telegram is skipped",
+    "no_session": "Telegram session file not found: skipping channel work (run the login)",
+    "not_authorized": "Telegram session is not authorized: skipping channel work",
+}
+
+
+def _warn_once(code: str) -> None:
+    if code not in _warned_telegram:
+        _warned_telegram.add(code)
+        log.warning(_TELEGRAM_WARNINGS[code])
+
+
+def has_credentials(settings: Settings) -> bool:
+    """TG_API_ID and TG_API_HASH are both set (the values are never logged)."""
+    return bool(
+        settings.tg_api_id
+        and settings.tg_api_hash is not None
+        and settings.tg_api_hash.get_secret_value()
+    )
 
 
 def session_file_exists(settings: Settings) -> bool:
@@ -246,12 +274,18 @@ async def run_tick(
     channel (including just resolved ones), then a poll of every 'active' channel that is due
     (`force_poll` ignores the interval).
 
-    Without a session file Telegram is skipped with a warning. The collector is connected
-    only when there is work. An error in one channel is logged and rolled back; the rest go on.
+    Without TG_API_ID/TG_API_HASH (checked first, the collector factory is not called) or
+    without a session file Telegram is skipped; the result carries the status code
+    (`TickResult.telegram`) and each warning is logged once per process. The collector is
+    connected only when there is work; an unauthorized session -> 'not_authorized'. An error
+    in one channel is logged and rolled back; the rest go on.
     """
+    if not has_credentials(settings):
+        _warn_once("no_credentials")
+        return TickResult(0, 0, 0, 0, "no_credentials")
     if not session_file_exists(settings):
-        log.warning("Telegram session file not found: skipping channel work (run the login)")
-        return TickResult(0, 0, 0, 0)
+        _warn_once("no_session")
+        return TickResult(0, 0, 0, 0, "no_session")
     now = now or datetime.now(UTC)
 
     with session_factory() as session:
@@ -271,6 +305,7 @@ async def run_tick(
             return TickResult(0, 0, 0, 0)
 
         resolved = backfilled = polled = errors = 0
+        telegram = "ok"
         try:
             async with collector_factory(settings, lambda: request_pause(session)) as collector:
                 for channel_id in new_ids:
@@ -326,5 +361,6 @@ async def run_tick(
                         errors += 1
                         log.exception("poll failed for %s", label)
         except TelegramNotAuthorized:
-            log.warning("Telegram session is not authorized: skipping channel work")
-    return TickResult(resolved, backfilled, polled, errors)
+            telegram = "not_authorized"
+            _warn_once("not_authorized")
+    return TickResult(resolved, backfilled, polled, errors, telegram)

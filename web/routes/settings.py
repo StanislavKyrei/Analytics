@@ -10,6 +10,7 @@ from fastapi.responses import HTMLResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from core import worker_status
 from core.db.models import LlmUsage
 from core.db.settings import get_setting, set_setting
 from core.llm_gateway.stats import (
@@ -65,10 +66,81 @@ def recent_calls(session: Session, n: int = CALLS_LIMIT) -> list[LlmUsage]:
     )
 
 
+CHECKLIST = "docs/CHECKLIST.md"
+
+# Hints for what is not set / not working; the checklist is named by path (the admin does not
+# serve repository files). Values of keys, tokens and chat ids are never shown.
+TELEGRAM_HINTS = {
+    "no_credentials": f"Заполните TG_API_ID и TG_API_HASH в .env — см. {CHECKLIST}",
+    "no_session": f"Создайте файл сессии Telegram (вход коллектора) — см. {CHECKLIST}",
+    "not_authorized": f"Сессия не авторизована: войдите заново — см. {CHECKLIST}",
+}
+DEEPSEEK_HINTS = {
+    "no_key": f"Заполните DEEPSEEK_API_KEY в .env — см. {CHECKLIST}",
+    "rejected": f"Проверьте DEEPSEEK_API_KEY в .env: ключ не принят — см. {CHECKLIST}",
+}
+FLAG_ROWS = (
+    ("bot", "Бот", "Заполните BOT_TOKEN в .env"),
+    ("notify_chat", "Канал уведомлений", "Заполните NOTIFY_CHAT_ID в .env"),
+    ("publish_chat", "Канал публикации", "Заполните PUBLISH_CHAT_ID в .env"),
+)
+
+
+def system_state(session: Session) -> dict:
+    """The 'system state' block: rows (label, value, ok, hint) from `settings.worker_status`."""
+    status = get_setting(session, worker_status.SETTING_KEY)
+    ts = worker_status.parse_ts(status)
+    if ts is None:
+        return {"ts": None, "rows": [], "last_error": None}
+    telegram = str(status.get("telegram"))
+    deepseek = str(status.get("deepseek"))
+    rows = [
+        {
+            "label": "Telegram",
+            "value": worker_status.TELEGRAM_LABELS.get(telegram, telegram),
+            "ok": telegram == "ok",
+            "hint": TELEGRAM_HINTS.get(telegram),
+        },
+        {
+            "label": "DeepSeek",
+            "value": worker_status.DEEPSEEK_LABELS.get(deepseek, deepseek),
+            "ok": deepseek == "ok",
+            "hint": DEEPSEEK_HINTS.get(deepseek),
+        },
+    ]
+    for key, label, hint in FLAG_ROWS:
+        is_set = status.get(key) is True
+        rows.append(
+            {
+                "label": label,
+                "value": "задан" if is_set else "не задан",
+                "ok": is_set,
+                "hint": None if is_set else f"{hint} — см. {CHECKLIST}",
+            }
+        )
+    last_error = status.get("last_error")
+    if isinstance(last_error, dict):
+        last_error = {
+            "step": str(last_error.get("step", "")),
+            "text": str(last_error.get("text", "")),
+            "at": worker_status.parse_ts({"ts": last_error.get("at")}),
+        }
+    else:
+        last_error = None
+    return {
+        "ts": ts,
+        "rows": rows,
+        "posts_new": status.get("posts_new"),
+        "posts_error": status.get("posts_error"),
+        "last_error": last_error,
+    }
+
+
 def build_context(session: Session, now: datetime | None = None) -> dict:
     now = now or datetime.now(UTC)
     by_day = spent_by_day(session, now)
     return {
+        "system": system_state(session),
         "budget": budget_overview(session, now),
         "by_purpose": spent_by_purpose(session, now),
         "avg_post_cost": avg_cost_per_item(session, "extraction"),

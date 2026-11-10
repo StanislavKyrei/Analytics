@@ -1,15 +1,26 @@
 from collections.abc import Iterator
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from core.config import Settings
+from core.config import Settings, get_settings
 from core.db.models import Channel, Digest, Extraction, Post, Prompt, PromptSnapshot
-from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMError, LLMResult, PeakHoursDeferred
+from core.db.settings import get_setting, set_setting
+from core.digest.build import estimate_input_posts
+from core.digest.schedule import due_slot
+from core.llm_gateway import (
+    BudgetExceeded,
+    LLMBadResponse,
+    LLMError,
+    LLMRejected,
+    LLMResult,
+    PeakHoursDeferred,
+)
 from web.app import app
 from web.deps import get_app_settings, get_llm, get_session
 from web.routes.digests import PAGE_SIZE, story_views
@@ -304,9 +315,45 @@ def test_build_now_without_posts_answers_400(client, db):
     use_llm(llm)
     response = client.post("/digests/build")
     assert response.status_code == 400
-    assert "Нет новых постов за период — строить нечего" in response.text
+    assert "Нет новых постов для сводки" in response.text
     assert llm.calls == []
     assert db.scalar(select(func.count()).select_from(Digest)) == 0
+
+
+def test_home_count_matches_waiting_posts_including_old_publication_date(client, db):
+    channel = make_channel(db)
+    add_input_post(db, channel, 1)
+    old = add_input_post(db, channel, 2)
+    old.date = datetime.now(UTC) - timedelta(days=30)  # published long ago, collected just now
+    db.flush()
+
+    assert estimate_input_posts(db, datetime.now(UTC)) == 2
+    assert "Построить сейчас (≈ $0.0010, 2 поста)" in client.get("/").text
+
+
+def test_build_now_marks_posts_and_repeat_does_not_call_llm(client, db):
+    add_prompt(db)
+    channel = make_channel(db)
+    post = add_input_post(db, channel, 1)
+    old = add_input_post(db, channel, 2)
+    old.date = datetime.now(UTC) - timedelta(days=30)
+    db.flush()
+    llm = FakeLLM(answer(channel, post))
+    use_llm(llm)
+
+    first = client.post("/digests/build")
+
+    assert first.status_code == 303
+    assert len(llm.calls) == 1
+    assert estimate_input_posts(db, datetime.now(UTC)) == 0
+    assert "Построить сейчас (≈ $0.0000, 0 постов)" in client.get("/").text
+
+    again = client.post("/digests/build")
+
+    assert again.status_code == 400
+    assert "Нет новых постов для сводки" in again.text
+    assert len(llm.calls) == 1  # no second model call
+    assert db.scalar(select(func.count()).select_from(Digest)) == 1
 
 
 @pytest.mark.parametrize(
@@ -344,3 +391,69 @@ def test_build_now_without_active_prompt(client, db):
 
     assert response.status_code == 400
     assert "Нет активного промпта сводки" in response.text
+
+
+def test_build_now_rejected_request_shows_error_and_creates_nothing(client, db):
+    add_prompt(db)
+    channel = make_channel(db)
+    add_input_post(db, channel, 1)
+    use_llm(FakeLLM(LLMRejected("Запрос отклонён DeepSeek (HTTP 400): bad input")))
+
+    response = client.post("/digests/build")
+
+    assert response.status_code == 400
+    assert "Ошибка обращения к DeepSeek" in response.text
+    assert "HTTP 400" in response.text
+    assert db.scalar(select(func.count()).select_from(Digest)) == 0
+
+
+# --- error of the automatic digest on the home page ---
+
+
+def open_slot(db: Session) -> datetime:
+    """Make a digest slot due right now (an hour ago, Tbilisi time) and return it (UTC)."""
+    tz = ZoneInfo(get_settings().app_tz)
+    now = datetime.now(UTC)
+    set_setting(db, "digest_times", [(now - timedelta(hours=1)).astimezone(tz).strftime("%H:%M")])
+    slot = due_slot(now, get_setting(db, "digest_times"), tz, None)
+    assert slot is not None
+    return slot
+
+
+def test_home_shows_error_of_current_slot(client, db):
+    slot = open_slot(db)
+    set_setting(
+        db,
+        "digest_attempts",
+        {
+            "slot": slot.isoformat(),
+            "count": 1,
+            "last_at": datetime.now(UTC).isoformat(),
+            "error": "Запрос отклонён DeepSeek (HTTP 400): <b>bad</b>",
+        },
+    )
+
+    text = client.get("/").text
+
+    assert "Последняя попытка автоматической сводки не удалась: Запрос отклонён DeepSeek" in text
+    assert "&lt;b&gt;bad&lt;/b&gt;" in text  # escaped
+
+
+def test_home_without_attempts_has_no_error(client, db):
+    open_slot(db)
+    assert "Последняя попытка автоматической сводки" not in client.get("/").text
+
+
+def test_home_hides_error_of_another_slot(client, db):
+    slot = open_slot(db)
+    set_setting(
+        db,
+        "digest_attempts",
+        {
+            "slot": (slot - timedelta(hours=12)).isoformat(),
+            "count": 3,
+            "last_at": datetime.now(UTC).isoformat(),
+            "error": "старая ошибка",
+        },
+    )
+    assert "старая ошибка" not in client.get("/").text

@@ -7,7 +7,14 @@ from sqlalchemy import select
 import worker.main as worker_main
 from core.db.models import Channel, Extraction, Post, Prompt, PromptSnapshot
 from core.db.settings import set_setting
-from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMResult, PeakHoursDeferred
+from core.llm_gateway import (
+    BudgetExceeded,
+    LLMAuthError,
+    LLMBadResponse,
+    LLMRejected,
+    LLMResult,
+    PeakHoursDeferred,
+)
 from core.profile.profile import (
     SAMPLE_SIZE,
     build_profile,
@@ -263,6 +270,39 @@ def test_build_rerun_overwrites_without_duplicates(ready):
     assert len(ready.scalars(select(Channel).where(Channel.id == channel.id)).all()) == 1
 
 
+def test_build_trial_returns_profile_and_does_not_touch_channel(ready):
+    channel = _channel(ready)
+    _posts(ready, channel, 4)
+    trial_prompt = Prompt(kind="profile", version=9002, text="ПРОБНЫЙ ПРОМПТ", is_active=False)
+    llm = FakeLLM(_answer())
+
+    profile = build_profile(
+        ready, channel, llm, prompt=trial_prompt, purpose="profile_trial", store=False
+    )
+
+    assert profile["answer"]["text"] == "Вывод о канале." and profile["model"] == "fake"
+    ready.refresh(channel)
+    assert channel.profile is None and channel.profile_text is None
+    assert channel.profile_verdict is None and channel.profile_updated_at is None
+    (call,) = llm.calls
+    assert call["purpose"] == "profile_trial" and call["priority"] == "daily"
+    assert call["system"] == "ПРОБНЫЙ ПРОМПТ"
+
+
+def test_build_trial_keeps_existing_profile(ready):
+    channel = _channel(ready)
+    _posts(ready, channel, 3)
+    stored = build_profile(ready, channel, FakeLLM(_answer()))
+
+    trial = build_profile(
+        ready, channel, FakeLLM(_answer(text="Другой вывод")), purpose="profile_trial", store=False
+    )
+
+    assert trial["answer"]["text"] == "Другой вывод"
+    ready.refresh(channel)
+    assert channel.profile == stored and channel.profile_text == "Вывод о канале."
+
+
 def test_build_without_posts_makes_no_call(ready):
     channel = _channel(ready)
     llm = FakeLLM()
@@ -393,6 +433,32 @@ def test_step_saves_error_profile_after_unusable_answer(ready):
     assert bad.profile_text is None and bad.profile_verdict is None
     assert good.profile["answer"]["verdict"] == "partial"
     assert profile_step(ready, llm=FakeLLM()) == 0
+
+
+def test_step_saves_error_profile_after_rejected_request_and_does_not_repeat(ready):
+    channel = _ready_channel(ready)
+    llm = FakeLLM(LLMRejected("Запрос отклонён DeepSeek (HTTP 400): content risk"))
+
+    assert profile_step(ready, llm=llm) == 1
+
+    ready.refresh(channel)
+    assert channel.profile["answer"] is None
+    assert "HTTP 400" in channel.profile["error"]
+    assert channel.profile["stats"]["posts"] == 3
+    assert channel.profile_text is None and channel.profile_verdict is None
+    # Not retried on the next tick: no call (an empty script would fail on pop).
+    assert profile_step(ready, llm=FakeLLM()) == 0
+    assert len(llm.calls) == 1
+
+
+def test_step_auth_error_propagates(ready):
+    channel = _ready_channel(ready)
+
+    with pytest.raises(LLMAuthError):
+        profile_step(ready, llm=FakeLLM(LLMAuthError("Ключ DeepSeek не принят (HTTP 401)")))
+
+    ready.refresh(channel)
+    assert channel.profile is None
 
 
 def test_step_budget_error_propagates_and_keeps_done_channels(ready):

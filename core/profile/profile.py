@@ -16,9 +16,9 @@ from typing import Any
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from core.db.models import CHANNEL_VERDICTS, Channel, Extraction, Post
+from core.db.models import CHANNEL_VERDICTS, Channel, Extraction, Post, Prompt
 from core.db.settings import get_setting
-from core.llm_gateway import LLMBadResponse, LLMResult, call_llm
+from core.llm_gateway import LLMBadResponse, LLMRejected, LLMResult, call_llm
 from core.profile.stats import channel_stats
 from core.prompts import active_prompt
 
@@ -165,8 +165,16 @@ def build_profile(
     session: Session,
     channel: Channel,
     llm: Callable[..., LLMResult] = call_llm,
+    *,
+    prompt: Prompt | None = None,
+    purpose: str = "profile",
+    store: bool = True,
 ) -> dict[str, Any]:
     """Build and save the profile of the channel (flush); the caller commits.
+
+    `prompt` is a version of the profile prompt (the active one when None); `purpose` goes to the
+    gateway (`profile_trial` for trial runs). With `store=False` the profile is only returned:
+    the channel is not changed.
 
     `channel.profile` keys: stats (see `channel_stats`), answer (cleaned model answer: actual_role,
     verdict, suggested_role, text, strengths, weaknesses, examples; None without a sample),
@@ -187,7 +195,8 @@ def build_profile(
     if sample:
         roles = get_setting(session, "roles", [])
         roles = roles if isinstance(roles, list) else []
-        prompt = active_prompt(session, "profile")
+        if prompt is None:
+            prompt = active_prompt(session, "profile")
         user = build_user(channel, roles, stats, sample)
         result: LLMResult | None = None
         answer: dict[str, Any] | None = None
@@ -197,7 +206,7 @@ def build_profile(
             try:
                 result = llm(
                     session,
-                    purpose="profile",
+                    purpose=purpose,
                     priority="daily",
                     system=prompt.text,
                     user=user,
@@ -222,7 +231,8 @@ def build_profile(
         if answer is None or result is None:
             raise last_error or LLMBadResponse("нет ответа модели")
         profile.update(answer=answer, model=result.model, cost_usd=round(cost, 6))
-    store_profile(session, channel, profile)
+    if store:
+        store_profile(session, channel, profile)
     return profile
 
 
@@ -234,10 +244,11 @@ def profile_step(
     """Build profiles of `active` channels without one; commit per channel.
 
     A channel qualifies when its history is finished (status `active`), no post waits for
-    extraction (`new`) and `profile` is empty. A channel whose answer stayed unusable gets a
-    profile with the statistics and `error` (it is not retried every tick; "recalculate" fixes
-    it). Other gateway errors (`BudgetExceeded`, `PeakHoursDeferred`, `LLMError`) propagate and
-    end the step.
+    extraction (`new`) and `profile` is empty. A channel whose answer stayed unusable
+    (`LLMBadResponse`) or was rejected by the API (`LLMRejected`) gets a profile with the
+    statistics and `error` (it is not retried every tick; "recalculate" fixes it). Other gateway
+    errors (`BudgetExceeded`, `PeakHoursDeferred`, `LLMAuthError`, `LLMError`) propagate and end
+    the step.
     """
     pending = select(Post.id).where(Post.channel_id == Channel.id, Post.status == "new").exists()
     kind = func.jsonb_typeof(Channel.profile)  # NULL for SQL NULL, 'null' for JSON null
@@ -256,7 +267,7 @@ def profile_step(
         channel = session.get(Channel, channel_id)
         try:
             build_profile(session, channel, llm)
-        except LLMBadResponse as exc:
+        except (LLMBadResponse, LLMRejected) as exc:
             logger.warning("profile of channel %s failed: %s", channel_id, exc)
             profile = {
                 "stats": channel_stats(session, channel),

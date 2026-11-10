@@ -671,7 +671,7 @@ def test_runs_create_queues_a_run(client, db: Session):
     assert run.channel_ids == [channel.id] and run.since == date(2026, 11, 1)
     assert 'id="metric-runs"' in response.text
     assert 'hx-trigger="every 5s"' in response.text  # a working run: polling
-    assert "0 / 3 (0%)" in response.text and "ожидает" in response.text
+    assert "отправлено 0 из 3 (0 %)" in response.text and "ожидает" in response.text
     assert "Остановить" in response.text and "Канал проб" in response.text
 
 
@@ -701,16 +701,59 @@ def test_runs_create_errors_make_no_run(client, db: Session):
 def test_runs_list_shows_progress_and_stops_polling_when_idle(client, db: Session):
     metric, _, _ = run_setup(db, n_posts=4)
     run = create_run(db, metric, [], None)
-    run.status, run.done, run.cost_usd = "running", 1, 0.0123
+    run.status, run.done, run.values_saved, run.cost_usd = "running", 1, 0, 0.0123
     db.commit()
     page = client.get(f"/metrics/{metric.id}/runs")
-    assert "1 / 4 (25%)" in page.text and "идёт" in page.text and "$0.0123" in page.text
+    assert "отправлено 1 из 4 (25 %)" in page.text and "идёт" in page.text
+    assert "получено значений 0" in page.text and "потрачено $0.0123" in page.text
     assert 'hx-trigger="every 5s"' in page.text
-    run.status, run.done = "done", 4
+    run.status, run.done, run.values_saved = "done", 4, 3
     db.commit()
     page = client.get(f"/metrics/{metric.id}/runs")
-    assert "4 / 4 (100%)" in page.text and "готово" in page.text
+    assert "отправлено 4 из 4 (100 %)" in page.text and "готово" in page.text
+    assert "получено значений 3" in page.text
     assert "hx-trigger" not in page.text and "Остановить" not in page.text
+
+
+def test_runs_list_done_run_is_100_percent_even_if_sent_differs_from_total(client, db: Session):
+    metric, _, _ = run_setup(db, n_posts=4)
+    run = create_run(db, metric, [], None)
+    run.status, run.done, run.values_saved = "done", 2, 1  # skipped by the model / total changed
+    db.commit()
+    page = client.get(f"/metrics/{metric.id}/runs")
+    assert "отправлено 2 из 4 (100 %)" in page.text and 'value="100"' in page.text
+    run.status, run.done = "running", 6  # more sent than counted: still capped
+    db.commit()
+    page = client.get(f"/metrics/{metric.id}/runs")
+    assert "отправлено 6 из 4 (100 %)" in page.text
+
+
+def test_runs_estimate_counts_only_posts_of_channels_with_the_role(client, db: Session):
+    metric = make_metric(db, code="role_metric", applies_to={"roles": ["Аналитик"]})
+    set_status(db, metric, "active")
+    analyst = make_channel(db)
+    analyst.role_main = "Аналитик"
+    extra = make_channel(db, tg_id=7002, title="Второй")
+    extra.role_main, extra.role_extra = "Новости", "Аналитик"
+    news = make_channel(db, tg_id=7003, title="Новости")
+    news.role_main = "Новости"
+    snapshot = save_snapshot(db, "prefix", None)
+    for ch, n in ((analyst, 3), (extra, 2), (news, 5)):
+        for post in add_posts(db, ch, n):
+            db.add(
+                Extraction(
+                    post_id=post.id, snapshot_hash=snapshot, model="m", data={}, is_current=True
+                )
+            )
+    db.commit()
+    url = f"/metrics/{metric.id}/runs/estimate"
+    assert "К пересчёту: 5 постов, ≈ $0.0005" in client.get(url).text  # 3 + 2, not the news 5
+    only_news = client.get(url, params={"channels": [news.id]})
+    assert "Нечего считать" in only_news.text
+    assert "К пересчёту: 3 поста" in client.get(url, params={"channels": [analyst.id]}).text
+    created = client.post(f"/metrics/{metric.id}/runs", data={})
+    assert created.status_code == 200
+    assert db.scalar(select(MetricRun)).total == 5
 
 
 def test_runs_stop(client, db: Session):
@@ -729,6 +772,18 @@ def test_runs_stop(client, db: Session):
     client.post(f"/metrics/{metric.id}/runs/{run.id}/stop")
     db.expire_all()
     assert db.get(MetricRun, run.id).status == "done"
+
+
+def test_runs_stop_running_run_keeps_progress(client, db: Session):
+    metric, _, _ = run_setup(db)
+    run = create_run(db, metric, [], None)
+    run.status, run.done, run.values_saved, run.cost_usd = "running", 2, 1, 0.01
+    db.commit()
+    page = client.post(f"/metrics/{metric.id}/runs/{run.id}/stop")
+    db.expire_all()
+    stopped = db.get(MetricRun, run.id)
+    assert stopped.status == "stopped" and (stopped.done, stopped.values_saved) == (2, 1)
+    assert "остановлено" in page.text and "отправлено 2 из 3 (66 %)" in page.text
 
 
 def test_runs_stop_foreign_or_unknown_run_is_404(client, db: Session):

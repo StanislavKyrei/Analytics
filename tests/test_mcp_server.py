@@ -8,7 +8,10 @@ from datetime import UTC, datetime
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
 
+import mcp_server.server
+from core.config import Settings
 from core.db.models import Channel, Post
+from mcp_server.db_role import reader_password
 from mcp_server.server import TOOL_NAMES, build_server
 
 
@@ -86,6 +89,30 @@ def test_import_prints_nothing_to_stdout():
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout == ""
+
+
+def test_default_factory_connects_as_mcp_reader(monkeypatch):
+    settings = Settings(
+        database_url="postgresql+psycopg://owner:ownerpw@dbhost:5433/geo",
+        postgres_password="base-password",
+        mcp_db_password=None,
+        _env_file=None,
+    )
+    monkeypatch.setattr(mcp_server.server, "get_settings", lambda: settings)
+    url = mcp_server.server.default_session_factory().kw["bind"].url
+    assert url.username == "mcp_reader"
+    assert (url.host, url.port, url.database) == ("dbhost", 5433, "geo")
+    assert url.password == reader_password(settings)
+    assert url.password != "ownerpw"
+
+
+def test_server_does_not_import_owner_session():
+    code = (
+        "import sys, mcp_server.server, mcp_server.queries; "
+        "sys.exit(1 if 'core.db.session' in sys.modules else 0)"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
 
 
 def _payload(result):

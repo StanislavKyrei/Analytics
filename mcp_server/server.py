@@ -15,9 +15,12 @@ from contextlib import AbstractContextManager
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
-from sqlalchemy.orm import Session
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
 
+from core.config import get_settings
 from mcp_server import queries
+from mcp_server.db_role import reader_url
 
 SERVER_NAME = "geo"
 TOOL_NAMES = (
@@ -52,17 +55,24 @@ def setup_logging() -> None:
 
 
 def default_session_factory() -> SessionFactory:
-    """Session factory of the application (imported lazily: it creates the engine)."""
-    from core.db.session import SessionLocal
+    """Session factory connected as the read-only role `mcp_reader`.
 
-    return SessionLocal
+    Own engine (not `core.db.session`, which uses the owner credentials): the address comes
+    from DATABASE_URL, the user and password from `reader_url`.
+    """
+    engine = create_engine(
+        reader_url(get_settings()),
+        pool_pre_ping=True,
+        connect_args={"connect_timeout": 3},
+    )
+    return sessionmaker(engine, expire_on_commit=False)
 
 
 def build_server(session_factory: SessionFactory | None = None) -> FastMCP:
     """Create the FastMCP server with nine read-only tools.
 
     `session_factory` returns a context manager yielding a Session (closed on exit);
-    by default it is `core.db.session.SessionLocal`.
+    by default it connects as `mcp_reader` (see `default_session_factory`).
     """
     factory = session_factory or default_session_factory()
     mcp = FastMCP(SERVER_NAME, instructions=INSTRUCTIONS)

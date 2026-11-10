@@ -279,18 +279,138 @@ def test_repeat_makes_new_current_and_keeps_old(db):
     assert db.scalar(select(func.count()).select_from(PromptSnapshot)) == 1
 
 
-def test_retry_after_schema_error(db):
-    posts = _posts(db)
-    bad = {"posts": [_answer(posts[0])]}  # the second post is missing
-    good = {"posts": [_answer(posts[0]), _answer(posts[1])]}
-    llm = FakeLLM(bad, good, cost=0.01)
+def test_missing_post_is_asked_again_in_a_separate_batch(db):
+    posts = _posts(db, (TEXT1, TEXT2, "Третий пост про золото."))
+    first = {"posts": [_answer(posts[0])]}  # posts 1 and 2 are missing
+    second = {"posts": [_answer(posts[2]), _answer(posts[1])]}
+    llm = FakeLLM(first, second, cost=0.01)
 
     batch = extract_posts(db, posts, "daily", "extraction", prompt=PROMPT, llm=llm)
 
     assert len(llm.calls) == 2
+    assert llm.calls[0]["items"] == 3
+    assert llm.calls[1]["items"] == 2
+    assert f"=== Пост {posts[0].id} |" not in llm.calls[1]["user"]
+    assert f"=== Пост {posts[1].id} |" in llm.calls[1]["user"]
+    assert f"=== Пост {posts[2].id} |" in llm.calls[1]["user"]
+    assert batch.failed == {}
     assert batch.cost_usd == pytest.approx(0.02)  # both calls are counted
-    assert [i.post_id for i in batch.items] == [posts[0].id, posts[1].id]
+    # items follow the order of the posts, not of the answers
+    assert [i.post_id for i in batch.items] == [p.id for p in posts]
     assert sum(i.cost_usd for i in batch.items) == pytest.approx(0.02)
+
+
+def test_one_bad_element_does_not_fail_the_batch(db):
+    posts = _posts(db, tuple(f"Пост номер {i}" for i in range(8)))
+    answers = [_answer(post) for post in posts]
+    answers[3]["claims"] = [{"id": "c1", "kind": "claim", "text": "x"}]  # dropped softly
+    answers[5]["topics"] = ["cats"]
+    llm = FakeLLM({"posts": answers})
+
+    batch = extract_posts(db, posts, "daily", "extraction", prompt=PROMPT, llm=llm)
+
+    assert len(llm.calls) == 1  # no retry
+    assert len(batch.items) == 8 and batch.failed == {}
+    assert "warnings" in batch.items[3].data and "warnings" in batch.items[5].data
+    assert "warnings" not in batch.items[0].data
+
+
+def test_post_missing_twice_is_failed_others_done(db):
+    posts = _posts(db, (TEXT1, TEXT2, "Третий пост."))
+    first = {"posts": [_answer(posts[0])]}
+    second = {"posts": [_answer(posts[2])]}  # post 1 is still missing
+    llm = FakeLLM(first, second)
+
+    batch = extract_posts(db, posts, "daily", "extraction", prompt=PROMPT, llm=llm)
+    save_results(db, batch)
+
+    assert len(llm.calls) == 2
+    assert batch.failed == {posts[1].id: "Модель не вернула результат по посту"}
+    for post in posts:
+        db.refresh(post)
+    assert [p.status for p in posts] == ["done", "error", "done"]
+    assert posts[1].error == "Модель не вернула результат по посту"
+    assert posts[0].error is None and posts[2].error is None
+    assert db.scalar(select(func.count()).select_from(Extraction)) == 2
+
+
+def test_both_posts_missing_in_both_answers_are_errors(db):
+    posts = _posts(db, (TEXT1, TEXT2, "Третий пост."))
+    llm = FakeLLM({"posts": [_answer(posts[0])]}, {"posts": []})
+
+    batch = extract_posts(db, posts, "daily", "extraction", prompt=PROMPT, llm=llm)
+    save_results(db, batch)
+
+    assert len(llm.calls) == 2
+    assert set(batch.failed) == {posts[1].id, posts[2].id}
+    for post in posts:
+        db.refresh(post)
+    assert [p.status for p in posts] == ["done", "error", "error"]
+    assert {posts[1].error, posts[2].error} == {"Модель не вернула результат по посту"}
+
+
+def test_retry_that_answers_unusably_marks_missing_failed(db):
+    posts = _posts(db)
+    llm = FakeLLM({"posts": [_answer(posts[0])]}, LLMBadResponse("не JSON"))
+
+    batch = extract_posts(db, posts, "daily", "extraction", prompt=PROMPT, llm=llm)
+
+    assert len(llm.calls) == 2  # one retry only
+    assert [i.post_id for i in batch.items] == [posts[0].id]
+    assert list(batch.failed) == [posts[1].id]
+
+
+def test_extra_post_in_answer_is_ignored(db):
+    posts = _posts(db, (TEXT2,))
+    extra = _answer(posts[0])
+    extra["post_id"] = posts[0].id + 1000
+    llm = FakeLLM({"posts": [_answer(posts[0]), extra]})
+
+    batch = extract_posts(db, posts, "daily", "extraction", prompt=PROMPT, llm=llm)
+
+    assert len(llm.calls) == 1
+    assert [i.post_id for i in batch.items] == [posts[0].id]
+    assert batch.failed == {}
+
+
+def test_warnings_are_saved_in_extraction_data(db):
+    posts = _posts(db, (TEXT2,))
+    answer = _answer(posts[0], countries=["uk", "Britain"], topics=["cats"])
+    batch = extract_posts(
+        db, posts, "daily", "extraction", prompt=PROMPT, llm=FakeLLM({"posts": [answer]})
+    )
+    save_results(db, batch)
+
+    extraction = db.scalars(select(Extraction)).one()
+    assert extraction.data["countries"] == ["GB"]
+    assert extraction.data["warnings"] == [
+        'страна "Britain" — неверный код, отброшена',
+        'тема "cats" не из списка — отброшена',
+    ]
+
+
+def test_save_results_clears_error_of_done_post(db):
+    posts = _posts(db, (TEXT2,))
+    posts[0].status = "error"
+    posts[0].error = "старая причина"
+    db.flush()
+    batch = extract_posts(
+        db, posts, "daily", "extraction", prompt=PROMPT, llm=FakeLLM({"posts": [_answer(posts[0])]})
+    )
+    save_results(db, batch)
+    db.refresh(posts[0])
+    assert posts[0].status == "done" and posts[0].error is None
+
+
+def test_save_results_clears_error_of_skipped_post(db):
+    posts = _posts(db, (TEXT2,))
+    posts[0].error = "старая причина"
+    db.flush()
+    llm = FakeLLM({"posts": [_answer(posts[0], skip=True)]})
+    batch = extract_posts(db, posts, "daily", "extraction", prompt=PROMPT, llm=llm)
+    save_results(db, batch)
+    db.refresh(posts[0])
+    assert posts[0].status == "skipped" and posts[0].error is None
 
 
 def test_retry_after_bad_json_then_success(db):
@@ -303,17 +423,23 @@ def test_retry_after_bad_json_then_success(db):
     assert batch.cost_usd == pytest.approx(0.01)
 
 
-def test_second_schema_error_fails(db):
+def test_wrong_structure_twice_fails(db):
     posts = _posts(db)
-    bad = {"posts": [_answer(posts[0])]}
+    bad = {"items": []}
     llm = FakeLLM(bad, bad)
 
-    with pytest.raises(ExtractionFailed) as exc:
+    with pytest.raises(ExtractionFailed, match="posts"):
         extract_posts(db, posts, "daily", "extraction", prompt=PROMPT, llm=llm)
 
     assert len(llm.calls) == 2
-    assert str(posts[1].id) in str(exc.value)
     assert db.scalar(select(func.count()).select_from(Extraction)) == 0
+
+
+def test_wrong_structure_then_good_answer(db):
+    posts = _posts(db, (TEXT2,))
+    llm = FakeLLM([], {"posts": [_answer(posts[0])]})
+    batch = extract_posts(db, posts, "daily", "extraction", prompt=PROMPT, llm=llm)
+    assert len(llm.calls) == 2 and len(batch.items) == 1
 
 
 def test_second_bad_json_fails(db):
@@ -504,3 +630,68 @@ def test_reextract_upserts_metric_value(db):
     second = run(5)
 
     assert _metric_values(db) == {(posts[0].id, "tone_x"): (5, second.id, 1)}
+
+
+QUOTE = "нефть подорожает к весне до 100 долларов"
+
+
+def _reextract(db, posts, claims):
+    llm = FakeLLM({"posts": [_answer(posts[0], claims)]})
+    batch = extract_posts(db, posts, "daily", "extraction", prompt=PROMPT, llm=llm)
+    return save_results(db, batch)[0]
+
+
+def test_reextract_carries_outcome_to_same_forecast(db):
+    _set_scale(db)
+    posts = _posts(db, (TEXT1,))
+    first = _reextract(db, posts, [_forecast_claim(QUOTE)])
+    old = db.scalars(select(Forecast).where(Forecast.extraction_id == first.id)).one()
+    old.outcome = "yes"
+    old.resolved_at = datetime(2026, 11, 1, 9, tzinfo=UTC)
+    db.flush()
+
+    claim = _forecast_claim(QUOTE)
+    claim["text"] = "«НЕФТЬ» подорожает до 100 долларов"  # other quotes and case
+    second = _reextract(db, posts, [claim])
+
+    new = db.scalars(select(Forecast).where(Forecast.extraction_id == second.id)).one()
+    db.refresh(old)
+    assert new.outcome == "yes" and new.resolved_at == datetime(2026, 11, 1, 9, tzinfo=UTC)
+    assert old.outcome is None and old.resolved_at is None
+    assert (
+        db.scalar(select(func.count()).select_from(Forecast).where(Forecast.outcome == "yes")) == 1
+    )
+
+
+def test_reextract_keeps_outcome_on_old_when_text_differs(db):
+    _set_scale(db)
+    posts = _posts(db, (TEXT1,))
+    first = _reextract(db, posts, [_forecast_claim(QUOTE)])
+    old = db.scalars(select(Forecast).where(Forecast.extraction_id == first.id)).one()
+    old.outcome = "no"
+    db.flush()
+
+    claim = _forecast_claim(QUOTE)
+    claim["text"] = "Золото упадёт ниже 2000 долларов к лету"
+    second = _reextract(db, posts, [claim])
+
+    new = db.scalars(select(Forecast).where(Forecast.extraction_id == second.id)).one()
+    db.refresh(old)
+    assert new.outcome is None and old.outcome == "no"
+
+
+def test_repeated_saves_move_outcome_along_without_duplicates(db):
+    _set_scale(db)
+    posts = _posts(db, (TEXT1,))
+    first = _reextract(db, posts, [_forecast_claim(QUOTE)])
+    first_forecast = db.scalars(select(Forecast).where(Forecast.extraction_id == first.id)).one()
+    first_forecast.outcome = "yes"
+    first_forecast.resolved_at = datetime(2026, 11, 1, tzinfo=UTC)
+    db.flush()
+
+    for _ in range(3):
+        last = _reextract(db, posts, [_forecast_claim(QUOTE)])
+
+    resolved = db.scalars(select(Forecast).where(Forecast.outcome.is_not(None))).all()
+    assert [f.extraction_id for f in resolved] == [last.id]
+    assert resolved[0].resolved_at == datetime(2026, 11, 1, tzinfo=UTC)

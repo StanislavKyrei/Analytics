@@ -1,8 +1,9 @@
-"""Building a digest: one LLM call over the posts of a period (P2.md, "Сводка").
+"""Building a digest: one LLM call over the posts waiting for a digest (P2.md, "Сводка").
 
 `build_digest` collects the input, asks the model for stories, drops everything that is not
 backed by the input (foreign post ids, foreign channels, empty positions and stories), sorts
-the stories and stores a `Digest`. The caller commits.
+the stories, stores a `Digest` and marks all selected posts with `posts.digest_id`, so that
+the next digest does not take them again. The caller commits.
 """
 
 from __future__ import annotations
@@ -10,22 +11,20 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from core.db.models import Digest
-from core.digest.input import collect_input
+from core.db.models import Digest, Post, Prompt
+from core.digest.input import collect_input, period_for
 from core.llm_gateway import LLMBadResponse, LLMResult, call_llm
 from core.prompts import active_prompt
 
 logger = logging.getLogger(__name__)
 
-# The period of the very first digest.
-DEFAULT_PERIOD = timedelta(hours=24)
 # One call and one retry after an unusable answer.
 MAX_ATTEMPTS = 2
 
@@ -78,18 +77,9 @@ def parse_digest(data: Any) -> DigestResponse:
         ) from exc
 
 
-def period_for(session: Session, now: datetime) -> tuple[datetime, datetime]:
-    """From `period_to` of the latest digest (or `now` - 24 h) up to `now`."""
-    last = session.execute(
-        select(Digest.period_to).order_by(Digest.created_at.desc(), Digest.id.desc()).limit(1)
-    ).scalar_one_or_none()
-    return (last if last is not None else now - DEFAULT_PERIOD), now
-
-
 def estimate_input_posts(session: Session, now: datetime) -> int:
     """Number of posts a digest built at `now` would get (no LLM call)."""
-    period_from, period_to = period_for(session, now)
-    return len(collect_input(session, period_from, period_to)["posts"])
+    return len(collect_input(session, now)[0]["posts"])
 
 
 def clean_stories(response: DigestResponse, digest_input: dict[str, Any]) -> list[dict[str, Any]]:
@@ -133,25 +123,18 @@ def clean_stories(response: DigestResponse, digest_input: dict[str, Any]) -> lis
     return [story for _, story in cleaned]
 
 
-def build_digest(
+def _ask_model(
     session: Session,
-    now: datetime,
-    llm: Callable[..., LLMResult] = call_llm,
-) -> Digest | None:
-    """Build and add (flush) a digest for the period up to `now`.
+    prompt: Prompt,
+    digest_input: dict[str, Any],
+    llm: Callable[..., LLMResult],
+    purpose: str,
+) -> tuple[DigestResponse, float, str | None]:
+    """Call the model with the digest input; one retry after an unusable answer.
 
-    Returns None, without an LLM call and without a record, when the period has no posts.
-    An unusable answer (bad JSON or schema) is retried once; then `DigestFailed`. Gateway
-    errors (`BudgetExceeded`, `PeakHoursDeferred`, other `LLMError`) propagate without retry.
-    A digest whose stories are all dropped by the cleaning is still saved (with empty stories),
-    otherwise the same period would be sent to the model again on every tick.
+    Returns (parsed response, summed cost, model). `DigestFailed` after the retry; gateway
+    errors other than `LLMBadResponse` propagate. Shared by `build_digest` and `trial_digest`.
     """
-    period_from, period_to = period_for(session, now)
-    digest_input = collect_input(session, period_from, period_to)
-    if not digest_input["posts"]:
-        return None
-
-    prompt = active_prompt(session, "digest")
     user = json.dumps(digest_input, ensure_ascii=False)
     total_cost = 0.0
     model = None
@@ -161,7 +144,7 @@ def build_digest(
         try:
             result = llm(
                 session,
-                purpose="digest",
+                purpose=purpose,
                 priority="daily",
                 system=prompt.text,
                 user=user,
@@ -181,6 +164,57 @@ def build_digest(
             logger.warning("digest: schema error (attempt %d): %s", attempt, exc)
     if response is None:
         raise DigestFailed(f"Не удалось получить сводку от модели: {last_error}") from last_error
+    return response, total_cost, model
+
+
+def trial_digest(
+    session: Session,
+    prompt: Prompt,
+    llm: Callable[..., LLMResult] = call_llm,
+) -> dict[str, Any]:
+    """Trial run of a digest prompt over the input of the latest digest; nothing is saved.
+
+    Returns {"old": stories of the latest digest, "new": cleaned stories of the new answer,
+    "cost_usd", "input_posts"}. `LookupError` ("Сводок ещё нет") when there is no digest.
+    Only the gateway writes (`llm_usage`, purpose `digest_trial`).
+    """
+    last = session.scalars(
+        select(Digest).order_by(Digest.created_at.desc(), Digest.id.desc()).limit(1)
+    ).first()
+    if last is None:
+        raise LookupError("Сводок ещё нет")
+    digest_input, _ = collect_input(session, last.created_at, digest=last)
+    response, cost, _model = _ask_model(session, prompt, digest_input, llm, "digest_trial")
+    return {
+        "old": (last.content or {}).get("stories") or [],
+        "new": clean_stories(response, digest_input),
+        "cost_usd": cost,
+        "input_posts": len(digest_input["posts"]),
+    }
+
+
+def build_digest(
+    session: Session,
+    now: datetime,
+    llm: Callable[..., LLMResult] = call_llm,
+) -> Digest | None:
+    """Build and add (flush) a digest from the posts waiting for one.
+
+    Returns None, without an LLM call and without a record, when no post is waiting.
+    An unusable answer (bad JSON or schema) is retried once; then `DigestFailed`. Gateway
+    errors (`BudgetExceeded`, `PeakHoursDeferred`, other `LLMError`) propagate without retry.
+    A digest whose stories are all dropped by the cleaning is still saved (with empty stories),
+    otherwise the same posts would be sent to the model again on every tick.
+    After saving, all selected posts get `digest_id` - including those cut off by `MAX_POSTS`:
+    they do not move to the next digest. `period_from`/`period_to` are for display only.
+    """
+    period_from, period_to = period_for(session, now)
+    digest_input, post_ids = collect_input(session, now)
+    if not digest_input["posts"]:
+        return None
+
+    prompt = active_prompt(session, "digest")
+    response, total_cost, model = _ask_model(session, prompt, digest_input, llm, "digest")
 
     digest = Digest(
         created_at=now,
@@ -195,4 +229,5 @@ def build_digest(
     )
     session.add(digest)
     session.flush()
+    session.execute(update(Post).where(Post.id.in_(post_ids)).values(digest_id=digest.id))
     return digest

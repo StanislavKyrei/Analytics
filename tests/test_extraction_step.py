@@ -3,13 +3,21 @@ import re
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from pydantic import SecretStr
 from sqlalchemy import select
 
 from core.config import Settings
 from core.db.models import Channel, Extraction, Post, Prompt
-from core.extraction.step import BATCH_SIZE, extraction_step
-from core.llm_gateway import BudgetExceeded, LLMError, LLMResult, PeakHoursDeferred
+from core.extraction.step import BATCH_SIZE, extraction_step, retry_errors
+from core.llm_gateway import (
+    BudgetExceeded,
+    LLMAuthError,
+    LLMError,
+    LLMRejected,
+    LLMResult,
+    PeakHoursDeferred,
+)
 from worker import main as worker_main
 
 LONG = "Министр сообщил, что поставки нефти в регионе вырастут на пять процентов."
@@ -156,6 +164,95 @@ def test_error_after_two_failures_then_next_batch_continues(db):
     assert set(_statuses(db, bad)) == {"error"}
     assert set(_statuses(db, good)) == {"done"}
     assert db.scalar(select(Extraction).where(Extraction.post_id == bad[0].id)) is None
+    assert db.get(Post, bad[0].id).error.startswith("Модель ответила неверно дважды: ")
+    assert db.get(Post, good[0].id).error is None
+
+
+class RejectingLLM(FakeLLM):
+    """Rejects (HTTP 400) every call that contains the post `bad_id`."""
+
+    def __init__(self, bad_id):
+        super().__init__()
+        self.bad_id = bad_id
+
+    def __call__(self, session, **kwargs):
+        ids = [int(i) for i in _POST_RE.findall(kwargs["user"])]
+        if self.bad_id in ids:
+            self.calls.append({"priority": kwargs["priority"], "ids": ids})
+            raise LLMRejected("Запрос отклонён DeepSeek (HTTP 400): Content Exists Risk")
+        return super().__call__(session, **kwargs)
+
+
+def test_rejected_post_is_found_by_splitting_and_not_sent_again(db):
+    _prompt(db)
+    a = _channel(db, 9451)
+    posts = [_post(db, a, n) for n in range(1, BATCH_SIZE + 1)]
+    bad = posts[3]
+    llm = RejectingLLM(bad.id)
+
+    processed = extraction_step(db, llm=llm)
+
+    assert processed == BATCH_SIZE
+    assert db.get(Post, bad.id).status == "error"
+    assert db.get(Post, bad.id).error == "Запрос отклонён DeepSeek (HTTP 400): Content Exists Risk"
+    others = [p for p in posts if p.id != bad.id]
+    assert set(_statuses(db, others)) == {"done"}
+    assert {db.get(Post, p.id).error for p in others} == {None}
+    calls_after_first_tick = len(llm.calls)
+
+    assert extraction_step(db, llm=llm) == 0  # the rejected post is not picked again
+
+    assert len(llm.calls) == calls_after_first_tick
+
+
+def test_split_batch_counts_as_one_batch_of_the_limit(db):
+    _prompt(db)
+    a = _channel(db, 9452)
+    posts = [_post(db, a, n) for n in range(1, BATCH_SIZE * 2 + 1)]
+    llm = RejectingLLM(posts[0].id)  # the oldest post: in the second batch
+    processed = extraction_step(db, max_batches=1, llm=llm)  # the first batch has no bad post
+
+    assert processed == BATCH_SIZE
+    assert _statuses(db, posts).count("new") == BATCH_SIZE
+
+    bad_batch_calls = len(llm.calls)
+    # one more tick with a limit of one batch: the second batch is split, yet it is one batch
+    assert extraction_step(db, max_batches=1, llm=llm) == BATCH_SIZE
+    assert len(llm.calls) - bad_batch_calls > 2  # the halving made several calls
+    assert _statuses(db, posts).count("new") == 0
+    assert db.get(Post, posts[0].id).status == "error"
+
+
+def test_auth_error_leaves_the_step_and_posts_stay_new(db):
+    _prompt(db)
+    a = _channel(db, 9453)
+    posts = [_post(db, a, n) for n in range(1, 4)]
+    llm = FakeLLM(LLMAuthError("Ключ DeepSeek не принят (HTTP 401)"))
+
+    with pytest.raises(LLMAuthError):
+        extraction_step(db, llm=llm)
+
+    assert len(llm.calls) == 1
+    assert set(_statuses(db, posts)) == {"new"}
+
+
+def test_retry_errors_returns_only_own_channel_errors_to_new(db):
+    a, b = _channel(db, 9454), _channel(db, 9455)
+    own_error = _post(db, a, 1, status="error")
+    own_error.error = "причина"
+    own_done = _post(db, a, 2, status="done")
+    other_error = _post(db, b, 1, status="error")
+    other_error.error = "чужая причина"
+    db.flush()
+
+    assert retry_errors(db, a.id) == 1
+    db.flush()
+    db.expire_all()
+
+    assert (own_error.status, own_error.error) == ("new", None)
+    assert own_done.status == "done"
+    assert (other_error.status, other_error.error) == ("error", "чужая причина")
+    assert retry_errors(db, a.id) == 0
 
 
 def test_one_invalid_answer_is_retried(db):
@@ -254,8 +351,9 @@ def test_worker_skips_llm_steps_without_key(monkeypatch, caplog):
     steps = [("one", lambda s: called.append(1) or 1)]
 
     with caplog.at_level(logging.WARNING, logger="worker"):
-        assert worker_main.run_llm_steps(_settings(None), lambda: nullcontext(None), steps) == {}
-        assert worker_main.run_llm_steps(_settings("  "), lambda: nullcontext(None), steps) == {}
+        for key in (None, "  "):
+            result = worker_main.run_llm_steps(_settings(key), lambda: nullcontext(None), steps)
+            assert result == worker_main.LLMStepsResult({}, False, None)
 
     assert called == []
     assert sum("DEEPSEEK_API_KEY" in r.message for r in caplog.records) == 1  # warned once
@@ -275,7 +373,65 @@ def test_worker_step_errors_do_not_stop_other_steps(db):
 
     result = worker_main.run_llm_steps(_settings("key"), lambda: nullcontext(db), steps)
 
-    assert result == {"d": 5}
+    assert result.results == {"d": 5}
+    assert result.auth_failed is False
+    assert result.last_error == ("c", "boom")  # budget and peak deferral are not "errors"
+
+
+def test_worker_last_error_is_the_latest_failed_step(db):
+    def broken(text):
+        def step(session):
+            raise RuntimeError(text)
+
+        return step
+
+    steps = [("a", broken("first")), ("b", lambda s: 1), ("c", broken("second"))]
+
+    result = worker_main.run_llm_steps(_settings("key"), lambda: nullcontext(db), steps)
+
+    assert result.results == {"b": 1}
+    assert result.last_error == ("c", "second")
+
+
+def test_worker_auth_error_skips_remaining_steps(db, caplog):
+    called = []
+
+    def extraction(session):
+        raise LLMAuthError("Ключ DeepSeek не принят (HTTP 401)")
+
+    def later(session):
+        called.append(1)
+        return 1
+
+    steps = [("quick", lambda s: 2), ("extraction", extraction), ("digest", later)]
+
+    with caplog.at_level(logging.WARNING, logger="worker"):
+        result = worker_main.run_llm_steps(_settings("key"), lambda: nullcontext(db), steps)
+
+    assert called == []
+    assert result.auth_failed is True
+    assert result.results == {"quick": 2}
+    assert result.last_error == ("extraction", "Ключ DeepSeek не принят (HTTP 401)")
+    assert sum(r.levelno == logging.WARNING for r in caplog.records) == 1  # one warning
+
+
+def test_worker_auth_error_does_not_stick_to_the_next_pass(db):
+    state = {"fail": True}
+
+    def step(session):
+        if state["fail"]:
+            raise LLMAuthError("Ключ DeepSeek не принят (HTTP 401)")
+        return 3
+
+    steps = [("a", step)]
+
+    def factory():
+        return nullcontext(db)
+
+    assert worker_main.run_llm_steps(_settings("key"), factory, steps).auth_failed is True
+    state["fail"] = False
+    again = worker_main.run_llm_steps(_settings("key"), factory, steps)
+    assert again.auth_failed is False and again.results == {"a": 3}
 
 
 def test_worker_default_steps_have_extraction_after_quick_analysis():

@@ -6,11 +6,14 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
+from core import worker_status
+from core.config import get_settings
 from core.db.models import LlmUsage
 from core.db.settings import get_setting, set_setting
 from web.app import app
 from web.deps import get_session
 from web.routes.settings import CALLS_LIMIT, budget_overview, build_context, purpose_label
+from web.templating import worker_banner
 
 
 @pytest.fixture
@@ -348,3 +351,116 @@ def test_full_page_after_error_shows_message(client: TestClient, db: Session):
     assert response.status_code == 400
     assert "<html" in response.text and "Расход за месяц" in response.text
     assert "Резерв не может быть больше лимита" in response.text
+
+
+# --- system state block and the worker banner ---
+
+
+def status_dict(ts: datetime, **kw) -> dict:
+    base = {
+        "ts": ts.isoformat(),
+        "telegram": "ok",
+        "deepseek": "ok",
+        "bot": True,
+        "notify_chat": True,
+        "publish_chat": True,
+        "posts_new": 7,
+        "posts_error": 3,
+        "last_error": None,
+    }
+    return base | kw
+
+
+def put_status(db: Session, status: dict) -> None:
+    set_setting(db, worker_status.SETTING_KEY, status)
+    db.commit()
+
+
+def test_system_block_without_status(client: TestClient, db: Session):
+    text = client.get("/settings").text
+    assert "Состояние системы" in text
+    assert "Воркер ещё не записал состояние" in text
+
+
+def test_system_block_shows_labels_and_hints(client: TestClient, db: Session):
+    ts = datetime.now(UTC) - timedelta(minutes=1)
+    error = {"step": "digest", "text": "что-то сломалось", "at": ts.isoformat()}
+    put_status(
+        db,
+        status_dict(
+            ts,
+            telegram="no_credentials",
+            deepseek="rejected",
+            bot=False,
+            publish_chat=False,
+            last_error=error,
+        ),
+    )
+    text = client.get("/settings").text
+    assert "не заданы TG_API_ID и TG_API_HASH" in text
+    assert "ключ не принят" in text
+    assert "docs/CHECKLIST.md" in text
+    assert "BOT_TOKEN" in text and "PUBLISH_CHAT_ID" in text
+    assert "NOTIFY_CHAT_ID" not in text  # notify chat is set: no hint
+    assert "Постов в очереди" in text and ">7<" in text.replace(" ", "")
+    assert "Постов с ошибкой" in text and ">3<" in text.replace(" ", "")
+    assert "что-то сломалось" in text
+    assert "Воркер ещё не записал состояние" not in text
+
+
+def test_system_block_all_ok_has_no_hints(client: TestClient, db: Session):
+    put_status(db, status_dict(datetime.now(UTC)))
+    text = client.get("/settings").text
+    assert "CHECKLIST" not in text
+    assert "TG_API_ID" not in text
+
+
+def test_system_block_never_shows_secret_values(client: TestClient, db: Session, monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-secret-value-123")
+    monkeypatch.setenv("BOT_TOKEN", "bot-secret-token-456")
+    monkeypatch.setenv("NOTIFY_CHAT_ID", "-100777888")
+    get_settings.cache_clear()
+    try:
+        put_status(db, status_dict(datetime.now(UTC)))
+        text = client.get("/settings").text
+    finally:
+        get_settings.cache_clear()
+    for secret in ("sk-secret-value-123", "bot-secret-token-456", "-100777888"):
+        assert secret not in text
+
+
+def test_worker_banner_for_stale_status(client: TestClient, db: Session):
+    put_status(db, status_dict(datetime.now(UTC) - timedelta(minutes=6)))
+    for path in ("/settings", "/channels", "/"):
+        assert "Воркер не работает" in client.get(path).text
+    assert "Воркер не работает" in worker_banner()
+
+
+def test_worker_banner_without_status(client: TestClient, db: Session):
+    text = client.get("/settings").text
+    assert "Воркер не работает" in text
+    assert "ещё не записал состояние" in worker_banner()
+
+
+def test_worker_banner_hidden_for_fresh_status(client: TestClient, db: Session):
+    put_status(db, status_dict(datetime.now(UTC) - timedelta(minutes=4)))
+    assert worker_banner() is None
+    assert "Воркер не работает" not in client.get("/settings").text
+
+
+def test_worker_banner_with_broken_timestamp(client: TestClient, db: Session):
+    put_status(db, status_dict(datetime.now(UTC)) | {"ts": "not a date"})
+    assert "Воркер не работает" in worker_banner()
+    assert client.get("/settings").status_code == 200
+
+
+def test_worker_banner_database_error_does_not_break_page(client: TestClient, monkeypatch, caplog):
+    def broken():
+        raise RuntimeError("db is down")
+
+    monkeypatch.setattr("web.templating.session_factory", broken)
+    assert worker_banner() is None
+    response = client.get("/digests")
+    assert response.status_code == 200
+    assert "Воркер не работает" not in response.text
+    assert "Cannot read the worker status" in caplog.text

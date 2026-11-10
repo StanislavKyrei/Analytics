@@ -586,9 +586,12 @@ RUNS_SHOWN = 20
 
 
 def progress_percent(done: int, total: int, status: str) -> int:
-    """Progress in whole percent, 0..100. Without posts a finished run is 100%, no division by 0."""
+    """Progress in whole percent, 0..100. A finished run is always 100% (`done` counts sent posts
+    and may differ from `total`); no division by 0."""
+    if status == "done":
+        return 100
     if total <= 0:
-        return 100 if status == "done" else 0
+        return 0
     return max(0, min(100, int(done * 100 / total)))
 
 

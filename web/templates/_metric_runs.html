@@ -23,7 +23,7 @@
   <table>
     <thead>
       <tr><th>Создан</th><th>Каналы</th><th>С даты</th><th class="num">Версия</th><th>Статус</th>
-        <th>Прогресс</th><th class="num">Цена</th><th></th></tr>
+        <th>Прогресс</th><th></th></tr>
     </thead>
     <tbody>
     {% for r in run_rows %}
@@ -34,8 +34,8 @@
         <td class="num">{{ r.run.metric_version }}</td>
         <td>{{ r.status }}</td>
         <td><progress max="100" value="{{ r.percent }}"></progress>
-          {{ r.run.done }} / {{ r.run.total }} ({{ r.percent }}%)</td>
-        <td class="num">{{ r.run.cost_usd|usd }}</td>
+          отправлено {{ r.run.done }} из {{ r.run.total }} ({{ r.percent }} %),
+          получено значений {{ r.run.values_saved }}, потрачено {{ r.run.cost_usd|usd }}</td>
         <td>
           {% if r.can_stop %}
           <form method="post" action="/metrics/{{ m.id }}/runs/{{ r.run.id }}/stop" class="inline"

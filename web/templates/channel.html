@@ -6,8 +6,6 @@
 <dl class="info">
   <dt>Username</dt><dd>{% if ch.username %}@{{ ch.username }}{% else %}—{% endif %}</dd>
   <dt>Описание</dt><dd class="text">{{ ch.description or "—" }}</dd>
-  <dt>Роль</dt><dd>{{ ch.role_main or "—" }}</dd>
-  <dt>Цель</dt><dd class="text">{{ ch.purpose or "—" }}</dd>
   <dt>Статус</dt>
   <dd>
     {{ status_label(ch.status) }}
@@ -26,6 +24,13 @@
   <dt>Последний опрос</dt><dd>{{ ch.last_polled_at|local_dt }}</dd>
   <dt>Прогресс</dt><dd>{% include "_progress.html" %}</dd>
 </dl>
+
+{% include "_retry_errors.html" %}
+
+<h2>Карточка канала</h2>
+{% with form=card.form, options=card.options, text_max=card.text_max, message=card.message, error=card.error %}
+{% include "_channel_card.html" %}
+{% endwith %}
 
 <h2>Профиль канала</h2>
 <div id="channel-profile">

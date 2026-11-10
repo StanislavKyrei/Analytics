@@ -6,9 +6,16 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from core.db.models import Channel, Extraction, MetricRun, MetricValue, Post, Prompt
-from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMResult, PeakHoursDeferred
+from core.llm_gateway import (
+    BudgetExceeded,
+    LLMAuthError,
+    LLMBadResponse,
+    LLMRejected,
+    LLMResult,
+    PeakHoursDeferred,
+)
 from core.metrics.only import METRIC_ONLY_BATCH
-from core.metrics.runs import create_run, metric_runs_step
+from core.metrics.runs import applicable_channel_ids, count_pending, create_run, metric_runs_step
 from core.metrics.store import create_metric, set_status, update_metric
 from core.prompts import save_snapshot
 from worker import main as worker_main
@@ -275,6 +282,21 @@ def test_peak_and_budget_wait_for_next_tick(db, error):
     assert (run.status, run.done) == ("done", 30)
 
 
+def test_auth_error_propagates_and_run_stays_running(db):
+    metric = _metric(db)
+    ch = _channel(db, 1)
+    _posts(db, ch, 5)
+    run = create_run(db, metric, [ch.id], None)
+    db.commit()
+
+    with pytest.raises(LLMAuthError):
+        metric_runs_step(db, 10, llm=FakeLLM(LLMAuthError("Ключ DeepSeek не принят (HTTP 401)")))
+
+    db.refresh(run)
+    assert run.status == "running" and run.done == 0 and run.cost_usd == 0
+    assert _values(db, metric) == []
+
+
 def test_llm_error_stops_step_but_run_stays_running(db):
     metric = _metric(db)
     ch = _channel(db, 1)
@@ -288,7 +310,7 @@ def test_llm_error_stops_step_but_run_stays_running(db):
     assert run.status == "running" and run.cost_usd == 0
 
 
-def test_batch_without_new_values_finishes_run(db):
+def test_batch_without_values_does_not_finish_run_cursor_goes_on(db):
     metric = _metric(db)
     ch = _channel(db, 1)
     posts = _posts(db, ch, 3)
@@ -299,25 +321,98 @@ def test_batch_without_new_values_finishes_run(db):
     assert metric_runs_step(db, 10, llm=llm) == 0
 
     db.refresh(run)
-    assert (run.status, run.done, run.total) == ("done", 0, 3)
-    assert len(llm.calls) == 1  # no endless loop
+    assert (run.status, run.done, run.total, run.values_saved) == ("done", 3, 3, 0)
+    assert len(llm.calls) == 1  # no endless loop: the cursor moved past the posts
+    assert (run.cursor_post_id, run.cursor_date) == (posts[0].id, posts[0].date)  # the oldest
+
+    # a later tick does not send them again
+    assert metric_runs_step(db, 10, llm=llm) == 0
+    assert len(llm.calls) == 1
 
 
-def test_posts_skipped_by_model_are_not_resent_within_step(db):
+def test_empty_answer_of_a_batch_does_not_stop_the_run(db):
     metric = _metric(db)
     ch = _channel(db, 1)
-    posts = _posts(db, ch, 30)
-    top = {p.id for p in posts[-5:]}  # the newest five get no value
+    posts = _posts(db, ch, 45)
+    newest = {p.id for p in posts[-20:]}  # the whole first batch gets no value
     run = create_run(db, metric, [ch.id], None)
     db.commit()
-    llm = FakeLLM(skip_ids=top)
+    llm = FakeLLM(skip_ids=newest)
 
     assert metric_runs_step(db, 10, llm=llm) == 25
 
     db.refresh(run)
-    assert run.status == "done" and run.done == 25
+    assert (run.status, run.done, run.values_saved) == ("done", 45, 25)
+    assert len(llm.calls) == 3
+
+
+def test_one_value_out_of_sixty_posts_all_sent_once(db):
+    metric = _metric(db)
+    ch = _channel(db, 1)
+    posts = _posts(db, ch, 60)
+    lucky = posts[30]
+    run = create_run(db, metric, [ch.id], None)
+    db.commit()
+    llm = FakeLLM(skip_ids={p.id for p in posts} - {lucky.id})
+
+    assert metric_runs_step(db, 10, llm=llm) == 1
+
+    db.refresh(run)
+    assert (run.status, run.done, run.total, run.values_saved) == ("done", 60, 60, 1)
+    assert [len(c["ids"]) for c in llm.calls] == [20, 20, 20]
     seen = [i for call in llm.calls for i in call["ids"]]
-    assert len(seen) == len(set(seen)) == 30
+    assert len(seen) == len(set(seen)) == 60  # no post was sent twice
+    assert {v.post_id for v in _values(db, metric)} == {lucky.id}
+
+
+def test_cursor_is_updated_after_every_batch(db):
+    metric = _metric(db)
+    ch = _channel(db, 1)
+    posts = _posts(db, ch, 45)
+    run = create_run(db, metric, [ch.id], None)
+    db.commit()
+    newest_first = list(reversed(posts))
+
+    metric_runs_step(db, 1, llm=FakeLLM())
+    db.refresh(run)
+    assert (run.cursor_date, run.cursor_post_id) == (newest_first[19].date, newest_first[19].id)
+    assert (run.done, run.values_saved) == (20, 20)
+
+    metric_runs_step(db, 1, llm=FakeLLM())
+    db.refresh(run)
+    assert (run.cursor_date, run.cursor_post_id) == (newest_first[39].date, newest_first[39].id)
+    assert (run.done, run.values_saved, run.status) == (40, 40, "running")
+
+
+def test_cursor_orders_by_date_then_id(db):
+    metric = _metric(db)
+    ch = _channel(db, 1)
+    same = BASE + timedelta(days=3)
+    snapshot = save_snapshot(db, "prefix", None)
+    db.flush()
+    posts = []
+    for i in range(1, 31):  # all with the same date: the order is decided by id
+        post = Post(channel_id=ch.id, tg_msg_id=i, date=same, text=f"T{i}", status="done")
+        db.add(post)
+        db.flush()
+        db.add(
+            Extraction(post_id=post.id, snapshot_hash=snapshot, model="m", data={}, is_current=True)
+        )
+        posts.append(post)
+    db.flush()
+    run = create_run(db, metric, [ch.id], None)
+    db.commit()
+    llm = FakeLLM(
+        skip_ids={p.id for p in posts}
+    )  # no values: only the cursor protects from repeats
+
+    metric_runs_step(db, 10, llm=llm)
+
+    assert [c["ids"] for c in llm.calls] == [
+        [p.id for p in reversed(posts)][:20],
+        [p.id for p in reversed(posts)][20:],
+    ]
+    assert db.get(MetricRun, run.id).done == 30
 
 
 def test_disabled_metric_pauses_run(db):
@@ -368,6 +463,137 @@ def test_rerun_is_idempotent(db):
     assert len(_values(db, metric)) == 4
 
 
+# --- where to count (applies_to) and the cursor across restarts ------------------------------
+
+
+def _channel_with_role(db, tg_id, role, status="active"):
+    channel = _channel(db, tg_id, status=status)
+    channel.role_main = role
+    db.flush()
+    return channel
+
+
+def test_applicable_channel_ids(db):
+    metric = _metric(db)
+    news = _channel_with_role(db, 1, "news")
+    other = _channel_with_role(db, 2, "analytics")
+    rejected = _channel_with_role(db, 3, "news", status="rejected")
+    extra = _channel(db, 4)
+    extra.role_extra = "news"
+    db.flush()
+
+    assert applicable_channel_ids(db, metric, []) == [news.id, other.id, extra.id]  # all
+    assert applicable_channel_ids(db, metric, [other.id, rejected.id]) == [other.id, rejected.id]
+
+    update_metric(db, metric, applies_to={"roles": ["news"]})
+    assert applicable_channel_ids(db, metric, []) == [news.id, extra.id]  # role_main or extra
+    assert applicable_channel_ids(db, metric, [news.id, other.id]) == [news.id]
+
+    update_metric(db, metric, applies_to={"channel_ids": [other.id]})
+    assert applicable_channel_ids(db, metric, []) == [other.id]
+    assert applicable_channel_ids(db, metric, [news.id]) == []
+
+
+def test_channel_outside_applies_to_is_not_counted_nor_sent(db):
+    metric = create_metric(
+        db,
+        code="tone_news",
+        name="Тон",
+        instruction="Оцени тон",
+        type="scale",
+        params={"min": 1, "max": 5},
+        status="active",
+        applies_to={"roles": ["news"]},
+    )
+    news = _channel_with_role(db, 1, "news")
+    other = _channel_with_role(db, 2, "analytics")
+    news_posts = _posts(db, news, 3)
+    other_posts = _posts(db, other, 4, start=100)
+
+    assert count_pending(db, metric, [], None) == 3
+    assert count_pending(db, metric, [other.id], None) == 0
+    run = create_run(db, metric, [], None)
+    assert run.total == 3
+    db.commit()
+    llm = FakeLLM()
+
+    assert metric_runs_step(db, 10, llm=llm) == 3
+
+    seen = {i for call in llm.calls for i in call["ids"]}
+    assert seen == {p.id for p in news_posts}
+    assert not seen & {p.id for p in other_posts}
+    db.refresh(run)
+    assert (run.status, run.done, run.values_saved) == ("done", 3, 3)
+
+
+def test_role_change_acts_from_the_next_batch(db):
+    metric = create_metric(
+        db,
+        code="tone_news",
+        name="Тон",
+        instruction="Оцени тон",
+        type="scale",
+        params={"min": 1, "max": 5},
+        status="active",
+        applies_to={"roles": ["news"]},
+    )
+    ch = _channel_with_role(db, 1, "news")
+    _posts(db, ch, 45)
+    run = create_run(db, metric, [ch.id], None)
+    db.commit()
+    llm = FakeLLM()
+    metric_runs_step(db, 1, llm=llm)
+    assert len(llm.calls) == 1
+
+    ch.role_main = "analytics"  # the metric no longer applies to the channel
+    db.commit()
+    metric_runs_step(db, 10, llm=llm)
+
+    assert len(llm.calls) == 1
+    db.refresh(run)
+    assert (run.status, run.done) == ("done", 20)
+
+
+def test_new_session_continues_from_cursor_not_from_values(db):
+    metric = _metric(db)
+    ch = _channel(db, 1)
+    posts = _posts(db, ch, 45)
+    run = create_run(db, metric, [ch.id], None)
+    db.commit()
+    first = FakeLLM(skip_ids={p.id for p in posts})  # no values at all: only the cursor remembers
+    metric_runs_step(db, 1, llm=first)
+    run_id = run.id
+
+    second = FakeLLM(skip_ids={p.id for p in posts})
+    with Session(db.get_bind(), join_transaction_mode="create_savepoint") as fresh:
+        assert metric_runs_step(fresh, 10, llm=second) == 0
+
+    db.refresh(run)
+    assert (run.status, run.done, run.values_saved) == ("done", 45, 0)
+    seen = [i for call in (first.calls + second.calls) for i in call["ids"]]
+    assert len(seen) == len(set(seen)) == 45
+    assert [len(c["ids"]) for c in second.calls] == [20, 5]
+    assert db.get(MetricRun, run_id).cursor_post_id == posts[0].id
+
+
+def test_stop_between_ticks_sends_no_more_batches(db):
+    metric = _metric(db)
+    ch = _channel(db, 1)
+    _posts(db, ch, 45)
+    run = create_run(db, metric, [ch.id], None)
+    db.commit()
+    llm = FakeLLM()
+    metric_runs_step(db, 1, llm=llm)
+
+    run.status = "stopped"  # the admin presses "stop" between ticks
+    db.commit()
+    assert metric_runs_step(db, 10, llm=llm) == 0
+
+    assert len(llm.calls) == 1
+    db.refresh(run)
+    assert (run.status, run.done) == ("stopped", 20)
+
+
 # --- worker ----------------------------------------------------------------------------------
 
 
@@ -383,3 +609,91 @@ def test_worker_metric_runs_wrapper_uses_batch_limit(db, monkeypatch):
 
     assert dict(worker_main.LLM_STEPS)["metric_runs"](db) == 7
     assert calls == [(db, 10)]
+
+
+# --- rejected requests ------------------------------------------------------------------------
+
+
+class RejectingLLM(FakeLLM):
+    """Raises LLMRejected for every call whose batch contains a post of `bad_ids`."""
+
+    def __init__(self, bad_ids, **kwargs):
+        super().__init__(**kwargs)
+        self.bad_ids = set(bad_ids)
+
+    def __call__(self, session, **kwargs):
+        ids = [int(i) for i in _POST_RE.findall(kwargs["user"])]
+        if self.bad_ids & set(ids):
+            self.calls.append({"ids": ids, **kwargs})
+            raise LLMRejected("Запрос отклонён DeepSeek (HTTP 400): content risk")
+        return super().__call__(session, **kwargs)
+
+
+def test_rejected_post_is_skipped_and_other_values_are_saved(db):
+    metric = _metric(db)
+    ch = _channel(db, 1)
+    posts = _posts(db, ch, METRIC_ONLY_BATCH)
+    bad = posts[7]
+    run = create_run(db, metric, [ch.id], None)
+    db.commit()
+    llm = RejectingLLM({bad.id})
+
+    assert metric_runs_step(db, 10, llm=llm) == METRIC_ONLY_BATCH - 1
+
+    db.refresh(run)
+    assert run.status == "done" and run.done == METRIC_ONLY_BATCH  # the rejected post was sent
+    assert run.values_saved == METRIC_ONLY_BATCH - 1
+    saved = {v.post_id for v in _values(db, metric)}
+    assert saved == {p.id for p in posts} - {bad.id}
+    assert run.cost_usd > 0
+    # The first call had all 20 posts; the rejected post was sent alone at the end of the split.
+    assert len(llm.calls[0]["ids"]) == METRIC_ONLY_BATCH
+    assert [bad.id] in [c["ids"] for c in llm.calls]
+
+
+def test_all_posts_rejected_finishes_run_without_values(db):
+    metric = _metric(db)
+    ch = _channel(db, 1)
+    posts = _posts(db, ch, 3)
+    run = create_run(db, metric, [ch.id], None)
+    db.commit()
+
+    assert metric_runs_step(db, 10, llm=RejectingLLM({p.id for p in posts})) == 0
+
+    db.refresh(run)
+    assert run.status == "done" and run.done == 3 and run.values_saved == 0
+    assert _values(db, metric) == []
+
+
+def test_rejected_posts_are_not_resent_by_a_later_step(db):
+    metric = _metric(db)
+    ch = _channel(db, 1)
+    posts = _posts(db, ch, 3)
+    run = create_run(db, metric, [ch.id], None)
+    db.commit()
+    metric_runs_step(db, 1, llm=RejectingLLM({posts[1].id}))
+    llm = FakeLLM()
+
+    metric_runs_step(db, 10, llm=llm)
+
+    assert llm.calls == []  # the run is over; the rejected post is not sent again
+    assert db.get(MetricRun, run.id).status == "done"
+    assert db.get(Post, posts[1].id).status == "done"  # the post status is untouched
+
+
+def test_auth_error_in_the_middle_of_split_keeps_saved_parts(db):
+    metric = _metric(db)
+    ch = _channel(db, 1)
+    posts = _posts(db, ch, 4)
+    run = create_run(db, metric, [ch.id], None)
+    db.commit()
+    # Call 1 (all four posts) is rejected, call 2 (first half) succeeds, call 3 hits a bad key.
+    llm = FakeLLM(LLMRejected("400"), None, LLMAuthError("Ключ DeepSeek не принят (HTTP 401)"))
+
+    with pytest.raises(LLMAuthError):
+        metric_runs_step(db, 10, llm=llm)
+
+    db.refresh(run)
+    assert run.status == "running" and run.done == 2
+    assert len(_values(db, metric)) == 2
+    assert {v.post_id for v in _values(db, metric)} <= {p.id for p in posts}

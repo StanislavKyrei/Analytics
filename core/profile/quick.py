@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import func, or_, select
@@ -18,7 +19,7 @@ from sqlalchemy.orm import Session
 from core.db.models import Channel
 from core.db.settings import get_setting
 from core.extraction.schema import TOPICS
-from core.llm_gateway import LLMBadResponse, LLMResult, call_llm
+from core.llm_gateway import LLMBadResponse, LLMRejected, LLMResult, call_llm
 from core.prompts import active_prompt
 
 logger = logging.getLogger(__name__)
@@ -137,7 +138,11 @@ def quick_analysis_step(
 ) -> int:
     """Analyze `review` channels whose quick analysis has no suggestion yet; commit per channel.
 
-    Gateway errors (`BudgetExceeded`, `PeakHoursDeferred`, `LLMError`) propagate and end the step.
+    An unusable answer (`LLMBadResponse`) or a rejected request (`LLMRejected`) for one channel
+    is saved as `suggestion = {"error", "failed_at"}` and the step goes on to the next channel;
+    the channel is not picked again until the author presses "Повторить анализ". Other gateway
+    errors (`BudgetExceeded`, `PeakHoursDeferred`, `LLMAuthError`, `LLMError`) propagate and end
+    the step.
     """
     kind = func.jsonb_typeof(Channel.quick["suggestion"])
     ids = (
@@ -157,7 +162,16 @@ def quick_analysis_step(
     done = 0
     for channel_id in ids:
         channel = session.get(Channel, channel_id)
-        analyze_quick(session, channel, llm)
+        try:
+            analyze_quick(session, channel, llm)
+        except (LLMBadResponse, LLMRejected) as exc:
+            logger.warning("quick analysis of channel %s failed: %s", channel_id, exc)
+            quick = dict(channel.quick or {})
+            quick["suggestion"] = {
+                "error": str(exc),
+                "failed_at": datetime.now(UTC).isoformat(),
+            }
+            channel.quick = quick
         session.commit()
         done += 1
     return done

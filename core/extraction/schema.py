@@ -2,11 +2,24 @@
 
 from __future__ import annotations
 
+import copy
+import logging
 import re
+from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+log = logging.getLogger(__name__)
 
 TOPICS: tuple[str, ...] = (
     "sanctions_trade",
@@ -19,6 +32,7 @@ TOPICS: tuple[str, ...] = (
 CLAIM_KINDS: tuple[str, ...] = ("fact", "opinion", "rumor", "insider", "forecast", "need")
 CONFIDENCE_MIN = 0
 CONFIDENCE_MAX = 6
+FORECAST_DEFAULT_CONFIDENCE = 4  # put when the model gave a forecast without confidence
 
 _COUNTRY_RE = re.compile(r"^[A-Z]{2}$")  # "EU" matches too
 
@@ -202,44 +216,176 @@ def _format_error(post_id: Any, exc: ValidationError) -> str:
     return f"Пост {post_id}: " + "; ".join(parts)
 
 
-def parse_batch(data: dict, expected_ids: set[int] | list[int]) -> list[PostExtraction]:
-    """Validate a model response for a batch. Returns items in the order of the response.
+def _norm_country(value: Any) -> str | None:
+    """Normalized ISO alpha-2 code (`UK` -> `GB`) or None if the value is not a valid code."""
+    if not isinstance(value, str):
+        return None
+    code = value.strip().upper()
+    if code == "UK":
+        code = "GB"
+    return code if _COUNTRY_RE.match(code) else None
 
-    Raises ExtractionSchemaError if the structure is wrong, an item is invalid,
-    a requested post is missing, or an unrequested/duplicate post is present.
+
+_DATE_ADAPTER = TypeAdapter(date)
+
+
+def _valid_date(value: Any) -> bool:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return True  # blank is turned into null by the models
+    try:
+        _DATE_ADAPTER.validate_python(value)
+    except ValidationError:
+        return False
+    return True
+
+
+def _clean_confidence(claim: dict, warnings: list[str]) -> None:
+    value = claim.get("confidence")
+    cid = claim.get("id")
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if value is None:
+        pass
+    elif isinstance(value, bool) or not isinstance(value, int):
+        warnings.append(f"уверенность утверждения {cid} не целое число — убрана")
+        value = None
+    elif value > CONFIDENCE_MAX or value < CONFIDENCE_MIN:
+        limited = min(max(value, CONFIDENCE_MIN), CONFIDENCE_MAX)
+        warnings.append(f"уверенность утверждения {cid} = {value} вне шкалы — поставлено {limited}")
+        value = limited
+    if value is None and claim.get("kind") == "forecast":
+        warnings.append(
+            f"у прогноза {cid} не было уверенности — поставлено {FORECAST_DEFAULT_CONFIDENCE}"
+        )
+        value = FORECAST_DEFAULT_CONFIDENCE
+    claim["confidence"] = value
+
+
+def _clean_claim(claim: Any, warnings: list[str]) -> dict | None:
+    """Cleaned claim, or None if it must be dropped."""
+    if not isinstance(claim, dict):
+        warnings.append("утверждение не объект — отброшено")
+        return None
+    kind = claim.get("kind")
+    cid = claim.get("id")
+    if kind not in CLAIM_KINDS:
+        label = cid if cid not in (None, "") else "без id"
+        warnings.append(f'утверждение {label} неизвестного вида "{kind}" — отброшено')
+        return None
+    if cid in (None, "") or claim.get("text") in (None, ""):
+        warnings.append(f'утверждение вида "{kind}" без id или текста — отброшено')
+        return None
+    _clean_confidence(claim, warnings)
+    forecast = claim.get("forecast")
+    if isinstance(forecast, dict) and not _valid_date(forecast.get("deadline")):
+        warnings.append(f'срок прогноза {cid} "{forecast["deadline"]}" — неверная дата, убран')
+        forecast["deadline"] = None
+    return claim
+
+
+def clean_post(raw: dict) -> tuple[dict, list[str]]:
+    """Soften a raw post element of the model answer before pydantic validation.
+
+    Returns (cleaned copy, Russian warnings). Normalizes country codes, drops topics and claims
+    that are not allowed, fixes confidence, nulls invalid dates. Never raises: whatever is still
+    wrong is found by `PostExtraction` validation.
+    """
+    post = copy.deepcopy(raw)
+    warnings: list[str] = []
+
+    countries = post.get("countries")
+    if isinstance(countries, list):
+        kept = []
+        for value in countries:
+            code = _norm_country(value)
+            if code is None:
+                warnings.append(f'страна "{value}" — неверный код, отброшена')
+            else:
+                kept.append(code)
+        post["countries"] = kept
+
+    topics = post.get("topics")
+    if isinstance(topics, list):
+        kept = []
+        for topic in topics:
+            if topic in TOPICS:
+                kept.append(topic)
+            else:
+                warnings.append(f'тема "{topic}" не из списка — отброшена')
+        post["topics"] = kept
+
+    claims = post.get("claims")
+    if isinstance(claims, list):
+        cleaned = (_clean_claim(claim, warnings) for claim in claims)
+        post["claims"] = [claim for claim in cleaned if claim is not None]
+
+    numbers = post.get("numbers")
+    if isinstance(numbers, list):
+        for number in numbers:
+            if isinstance(number, dict) and number.get("country") is not None:
+                code = _norm_country(number["country"])
+                if code is None:
+                    warnings.append(f'страна "{number["country"]}" — неверный код, отброшена')
+                number["country"] = code
+
+    events = post.get("events")
+    if isinstance(events, list):
+        for event in events:
+            if isinstance(event, dict) and not _valid_date(event.get("event_date")):
+                warnings.append(f'дата события "{event["event_date"]}" — неверная, убрана')
+                event["event_date"] = None
+
+    return post, warnings
+
+
+@dataclass
+class ParsedBatch:
+    """Result of `parse_batch`: valid items, requested posts without a usable item, warnings."""
+
+    items: list[PostExtraction] = field(default_factory=list)
+    missing: list[int] = field(default_factory=list)
+    warnings: dict[int, list[str]] = field(default_factory=dict)
+
+
+def parse_batch(data: dict, expected_ids: set[int] | list[int]) -> ParsedBatch:
+    """Softly validate a model response for a batch (items in the order of the response).
+
+    Raises ExtractionSchemaError only if the structure is wrong (not `{"posts": [...]}`).
+    A bad element is skipped (logged), an unrequested post is ignored, a repeated `post_id`
+    keeps the first element; a requested post without a valid element goes to `missing`.
     """
     if not isinstance(data, dict) or not isinstance(data.get("posts"), list):
         raise ExtractionSchemaError('Ответ должен быть объектом вида {"posts": [...]}.')
 
     expected = set(expected_ids)
-    items: list[PostExtraction] = []
+    result = ParsedBatch()
     seen: set[int] = set()
     for raw in data["posts"]:
         raw_id = raw.get("post_id") if isinstance(raw, dict) else None
-        if not isinstance(raw, dict):
-            raise ExtractionSchemaError("Элемент списка posts должен быть объектом.")
+        if not isinstance(raw_id, int) or isinstance(raw_id, bool):
+            log.warning("extraction answer: element without an integer post_id skipped")
+            continue
+        if raw_id not in expected:
+            log.warning("extraction answer: post %s was not requested, ignored", raw_id)
+            continue
+        if raw_id in seen:
+            log.warning("extraction answer: post %s is repeated, the first one is kept", raw_id)
+            continue
+        seen.add(raw_id)
+        cleaned, warnings = clean_post(raw)
         try:
-            item = PostExtraction.model_validate(raw)
+            item = PostExtraction.model_validate(cleaned)
         except ValidationError as exc:
-            raise ExtractionSchemaError(_format_error(raw_id, exc)) from exc
-        if item.post_id in seen:
-            raise ExtractionSchemaError(
-                f"Пост {item.post_id} встречается в ответе больше одного раза."
-            )
-        seen.add(item.post_id)
-        items.append(item)
+            log.warning("extraction answer: %s", _format_error(raw_id, exc))
+            continue
+        result.items.append(item)
+        if warnings:
+            result.warnings[raw_id] = warnings
 
-    extra = sorted(seen - expected)
-    if extra:
-        raise ExtractionSchemaError(
-            "В ответе есть посты, которых не было в запросе: " + ", ".join(map(str, extra)) + "."
-        )
-    missing = sorted(expected - seen)
-    if missing:
-        raise ExtractionSchemaError(
-            "В ответе нет постов из запроса: " + ", ".join(map(str, missing)) + "."
-        )
-    return items
+    done = {item.post_id for item in result.items}
+    ordered = list(expected_ids) if isinstance(expected_ids, list) else sorted(expected)
+    result.missing = [post_id for post_id in dict.fromkeys(ordered) if post_id not in done]
+    return result
 
 
 def schema_description() -> str:

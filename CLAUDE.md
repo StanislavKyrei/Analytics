@@ -44,7 +44,8 @@ tests/
 - `make up` / `make down` / `make logs`
 - `make test` — pytest
 - `make lint` — ruff check + ruff format --check
-- `make migrate` — alembic upgrade head
+- `make migrate` — alembic upgrade head (для ручного запуска: миграции применяются автоматически при старте web)
+- Роль `mcp_reader` создаётся при старте web; `MCP_DB_PASSWORD` необязателен (без него пароль выводится из `POSTGRES_PASSWORD`)
 - `make revision m="..."` — новая миграция
 
 ## Жёсткие правила

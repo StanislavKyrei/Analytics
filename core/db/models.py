@@ -117,6 +117,7 @@ class Post(Base):
         CheckConstraint(_in_list("status", POST_STATUSES), name="ck_posts_status"),
         Index("ix_posts_channel_date", "channel_id", "date"),
         Index("ix_posts_search", "search", postgresql_using="gin"),
+        Index("ix_posts_digest_id", "digest_id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -132,6 +133,10 @@ class Post(Base):
     url: Mapped[str | None] = mapped_column(String)
     is_backfill: Mapped[bool] = mapped_column(Boolean, server_default=false())
     status: Mapped[str] = mapped_column(String, server_default="new")
+    # Reason of the 'error' status (NULL for other statuses).
+    error: Mapped[str | None] = mapped_column(Text)
+    # Digest that took this post (NULL: not yet in any digest).
+    digest_id: Mapped[int | None] = mapped_column(ForeignKey("digests.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     search: Mapped[str] = mapped_column(TSVECTOR, Computed(SEARCH_EXPR, persisted=True))
 
@@ -317,9 +322,15 @@ class MetricRun(Base):
     # Lower bound of post dates; NULL means the whole history.
     since: Mapped[date | None] = mapped_column(Date)
     status: Mapped[str] = mapped_column(String, server_default="pending")
+    # Number of posts sent to the model (not the number of saved values).
     done: Mapped[int] = mapped_column(Integer, server_default="0")
     total: Mapped[int] = mapped_column(Integer, server_default="0")
     cost_usd: Mapped[float] = mapped_column(Float, server_default="0")
+    # Cursor over history, order (date desc, id desc): the last post of the last batch.
+    cursor_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cursor_post_id: Mapped[int | None] = mapped_column(Integer)
+    # Number of metric values actually saved by this run.
+    values_saved: Mapped[int] = mapped_column(Integer, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

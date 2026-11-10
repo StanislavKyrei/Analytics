@@ -12,9 +12,12 @@ from core.collector.channels import (
     reject_review,
     request_pause,
     subtract_months,
+    update_card,
 )
 from core.collector.cli import main
 from core.db.models import Channel, Setting
+from core.db.settings import set_setting
+from core.metrics.store import active_metrics_for, create_metric
 
 NOW = datetime(2026, 11, 9, 10, 30, tzinfo=UTC)
 
@@ -205,3 +208,93 @@ def test_reject_review(db: Session):
     assert reject_review(db, ch) is ch
     assert (ch.status, ch.error) == ("rejected", "Отклонён после быстрого анализа")
     assert queue_channel(db, "chan", 1).created is True  # a rejected one does not block
+
+
+# ---- update_card ----
+
+
+def card_channel(db: Session, **kw) -> Channel:
+    set_setting(db, "roles", ["Аналитик", "Новости", "Блогер"])
+    set_setting(db, "schools", ["Реалисты", "Либералы"])
+    ch = Channel(tg_id=7001, username="card_chan", status="active", **kw)
+    db.add(ch)
+    db.flush()
+    return ch
+
+
+def test_update_card_saves_values(db: Session):
+    ch = card_channel(db)
+    out = update_card(
+        db,
+        ch,
+        role_main="Аналитик",
+        role_extra=" Новости ",
+        purpose=" следить за рынком ",
+        side="запад",
+        school="Реалисты",
+    )
+    assert out is ch
+    db.expire(ch)
+    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school) == (
+        "Аналитик",
+        "Новости",
+        "следить за рынком",
+        "запад",
+        "Реалисты",
+    )
+
+
+def test_update_card_empty_values_become_null(db: Session):
+    ch = card_channel(
+        db, role_main="Аналитик", role_extra="Новости", purpose="x", side="y", school="Реалисты"
+    )
+    update_card(db, ch, role_main="", role_extra=None, purpose="  ", side="", school="")
+    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school) == (None,) * 5
+
+
+def test_update_card_truncates_texts_to_200(db: Session):
+    ch = card_channel(db)
+    update_card(
+        db, ch, role_main=None, role_extra=None, purpose="ц" * 300, side="с" * 201, school=None
+    )
+    assert ch.purpose == "ц" * 200 and ch.side == "с" * 200
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "text"),
+    [
+        ("role_main", "Нет такой", "Основной роли"),
+        ("role_extra", "Нет такой", "Дополнительной роли"),
+        ("school", "Нет такой", "школы"),
+    ],
+)
+def test_update_card_rejects_unknown_and_changes_nothing(db: Session, field, value, text):
+    ch = card_channel(db, role_main="Блогер", purpose="old", side="s", school="Либералы")
+    values = {"role_main": "Аналитик", "role_extra": None, "purpose": "new", "side": "n"}
+    values |= {"school": "Реалисты", field: value}
+    with pytest.raises(ValueError, match=text):
+        update_card(db, ch, **values)
+    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school) == (
+        "Блогер",
+        None,
+        "old",
+        "s",
+        "Либералы",
+    )
+
+
+def test_update_card_new_role_changes_active_metrics(db: Session):
+    ch = card_channel(db, role_main="Аналитик")
+    create_metric(
+        db,
+        code="card_news_only",
+        name="Тон",
+        instruction="Оцени тон",
+        type="scale",
+        params={"min": 1, "max": 5},
+        applies_to={"roles": ["Новости"]},
+        status="active",
+    )
+    assert "card_news_only" not in {m.code for m in active_metrics_for(db, ch)}
+    update_card(db, ch, role_main="Новости", role_extra=None, purpose=None, side=None, school=None)
+    assert "card_news_only" in {m.code for m in active_metrics_for(db, ch)}

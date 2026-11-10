@@ -102,3 +102,18 @@ def test_cache_share(db):
     add(db, cached=999, fresh=0, ok=False)  # failed calls are ignored
     assert cache_share(db, "extraction") == pytest.approx(400 / 1000)
     assert cache_share(db, "digest") is None
+
+
+def test_estimate_cost_digest_profile_draft_trials_use_base_purpose(db):
+    assert estimate_cost(db, "digest_trial", 2) == pytest.approx(0.001)  # digest fallback
+    assert estimate_cost(db, "profile_trial", 10) == pytest.approx(0.005)
+    assert estimate_cost(db, "draft_trial", 10) == pytest.approx(0.005)
+
+    add(db, purpose="digest", cost=0.4, items=100)  # 0.004 per post
+    add(db, purpose="profile", cost=0.3, items=10)
+    add(db, purpose="draft", cost=0.2, items=1)
+    add(db, purpose="digest_trial", cost=99, items=1)  # trial rows are not statistics
+    assert estimate_cost(db, "digest_trial", 50) == pytest.approx(0.2)
+    assert estimate_cost(db, "profile_trial", 10) == pytest.approx(0.3)
+    assert estimate_cost(db, "draft_trial", 1) == pytest.approx(0.2)
+    assert estimate_cost(db, "digest", 50) == pytest.approx(0.2)

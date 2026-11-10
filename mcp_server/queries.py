@@ -416,8 +416,10 @@ def forecasts(
     limit: int | None = None,
     now: datetime | None = None,
 ) -> list[dict]:
-    """Forecasts of current extractions, optionally of one channel and one status.
+    """Visible forecasts, optionally of one channel and one status.
 
+    Visible = of the current extraction or with an outcome; `from_previous` is true for a
+    forecast of a replaced extraction (kept because it has an outcome).
     Status: open / due / resolved / unverifiable (see `forecast_status`); `now` is for tests.
     Resolved ones come newest first, others by deadline (no deadline last).
     """
@@ -428,10 +430,11 @@ def forecasts(
         )
     today = local_today(now)
     stmt = (
-        select(Forecast, Post, Channel.username)
-        .join(Extraction, (Extraction.id == Forecast.extraction_id) & Extraction.is_current)
+        select(Forecast, Post, Channel.username, Extraction.is_current)
+        .join(Extraction, Extraction.id == Forecast.extraction_id)
         .join(Post, Post.id == Forecast.post_id)
         .join(Channel, Channel.id == Post.channel_id)
+        .where(or_(Extraction.is_current, Forecast.outcome.is_not(None)))
     )
     if channel is not None and channel != "":
         stmt = stmt.where(Post.channel_id == resolve_channel(session, channel).id)
@@ -466,6 +469,7 @@ def forecasts(
             "post_url": post.url,
             "channel_id": post.channel_id,
             "channel": f"@{username}" if username else None,
+            "from_previous": not current,
         }
-        for f, post, username in rows
+        for f, post, username, current in rows
     ]

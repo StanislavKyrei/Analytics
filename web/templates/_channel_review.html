@@ -18,7 +18,13 @@
 <div id="channel-review">
   <h2>Результат быстрого анализа</h2>
   {% if error %}<p class="status fail">{{ error }}</p>{% endif %}
-  {% if advice %}
+  {% if quick_error %}
+  <div id="quick-error">
+    <p class="status fail">Быстрый анализ не удался{% if quick_failed_at %} ({{ quick_failed_at|local_dt }}){% endif %}: {{ quick_error }}</p>
+    <button type="button" hx-post="/channels/{{ ch.id }}/quick/retry" hx-target="#channel-review" hx-swap="outerHTML">Повторить анализ</button>
+    <p class="hint">Рекомендаций нет — роль и цель можно выбрать самим и добавить канал без анализа.</p>
+  </div>
+  {% elif advice %}
   <dl class="info">
     <dt>Темы (по мнению модели)</dt><dd>{{ topic_labels|join(", ") or "—" }}</dd>
     <dt>Сторона</dt><dd>{{ advice.side or "—" }}</dd>

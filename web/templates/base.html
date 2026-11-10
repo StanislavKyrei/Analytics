@@ -21,6 +21,8 @@
   </nav>
   {% set banner = budget_banner() %}
   {% if banner %}<div class="banner warn">{{ banner }}</div>{% endif %}
+  {% set worker_warning = worker_banner() %}
+  {% if worker_warning %}<div class="banner warn">{{ worker_warning }}</div>{% endif %}
   <main>
     {% block content %}{% endblock %}
   </main>

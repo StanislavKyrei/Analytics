@@ -17,7 +17,13 @@ FALLBACK_COST_METRIC_ONLY = 0.0001
 FALLBACK_COST_DIGEST = 0.0005  # per input post of a digest
 
 # Trial calls are priced like the real ones: statistics use the base purpose.
-BASE_PURPOSE = {"extraction_trial": "extraction", "metric_trial": "metric_run"}
+BASE_PURPOSE = {
+    "extraction_trial": "extraction",
+    "metric_trial": "metric_run",
+    "digest_trial": "digest",
+    "profile_trial": "profile",
+    "draft_trial": "draft",
+}
 
 
 def base_purpose(purpose: str) -> str:
@@ -28,7 +34,7 @@ def fallback_cost(purpose: str) -> float:
     """Price per post without history: metric_only runs are cheaper than extraction."""
     if base_purpose(purpose) == "metric_run":
         return FALLBACK_COST_METRIC_ONLY
-    if purpose == "digest":
+    if base_purpose(purpose) == "digest":
         return FALLBACK_COST_DIGEST
     return FALLBACK_COST_EXTRACTION
 

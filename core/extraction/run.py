@@ -21,8 +21,8 @@ from core.db.models import Channel, Extraction, Forecast, Metric, Post
 from core.db.settings import get_setting
 from core.extraction.build import build_prefix, build_user, prefix_hash
 from core.extraction.quotes import annotate_quotes
-from core.extraction.schema import ExtractionSchemaError, PostExtraction, parse_batch
-from core.forecasts import probability_for
+from core.extraction.schema import ExtractionSchemaError, ParsedBatch, parse_batch
+from core.forecasts import carry_outcomes, probability_for
 from core.llm_gateway import LLMBadResponse, LLMResult, call_llm
 from core.metrics import store as metric_store
 from core.prompts import active_prompt, save_snapshot
@@ -30,6 +30,7 @@ from core.prompts import active_prompt, save_snapshot
 log = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 2  # the first call and one retry
+POST_NOT_RETURNED = "Модель не вернула результат по посту"
 
 
 class ExtractionFailed(Exception):
@@ -57,6 +58,8 @@ class ExtractionBatch:
     items: list[ExtractionItem] = field(default_factory=list)
     # metrics that were put into the prompt prefix: only their codes are saved from the answer
     metrics: list[Metric] = field(default_factory=list)
+    # post_id -> Russian reason: posts the model did not return a usable result for
+    failed: dict[int, str] = field(default_factory=dict)
 
 
 def metrics_for_posts(session: Session, posts: Sequence[Post]) -> tuple[list[Metric], str]:
@@ -78,13 +81,18 @@ def _call_and_parse(
     priority: str,
     purpose: str,
     llm: Callable[..., LLMResult],
-) -> tuple[LLMResult, list[PostExtraction], float]:
-    """Call the model, at most twice. Returns (last result, parsed items, total cost)."""
+    attempts: int = MAX_ATTEMPTS,
+) -> tuple[LLMResult, ParsedBatch, float]:
+    """Call the model, at most `attempts` times, while the answer is not JSON of the right shape.
+
+    Returns (last result, parsed batch, total cost). Posts without a usable element are in
+    `ParsedBatch.missing`; the caller decides what to do with them.
+    """
     user = build_user(posts)
     expected = [post.id for post in posts]
     total_cost = 0.0
     last_error = ""
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+    for attempt in range(1, attempts + 1):
         try:
             result = llm(
                 session,
@@ -103,7 +111,7 @@ def _call_and_parse(
                 return result, parse_batch(result.data, expected), total_cost
             except ExtractionSchemaError as exc:
                 last_error = str(exc)
-        log.warning("extraction attempt %s/%s failed: %s", attempt, MAX_ATTEMPTS, last_error)
+        log.warning("extraction attempt %s/%s failed: %s", attempt, attempts, last_error)
     raise ExtractionFailed(last_error)
 
 
@@ -123,8 +131,10 @@ def extract_posts(
     `metrics_block=None` (default): the block is built from the active metrics of the channel
     (they become `batch.metrics`). An explicit string (a trial run) is used as is and the batch
     has no metrics, so no metric values are saved from it.
-    One retry on invalid JSON or a response that does not match the schema; a second failure
-    raises `ExtractionFailed`. Other gateway errors (budget, peak hours, ...) propagate.
+    One retry on invalid JSON or a wrong structure of the answer; a second failure raises
+    `ExtractionFailed`. A bad element of the answer is dropped softly (see `parse_batch`); posts
+    without a usable element are sent once more in a separate batch, and those still missing
+    end up in `ExtractionBatch.failed`. Other gateway errors (budget, peak hours, ...) propagate.
     """
     if prompt is None:
         prompt = active_prompt(session, "extraction")
@@ -133,13 +143,38 @@ def extract_posts(
         batch_metrics, metrics_block = metrics_for_posts(session, posts)
     prefix = build_prefix(prompt.text, metrics_block)
     result, parsed, cost = _call_and_parse(session, posts, prefix, priority, purpose, llm)
+    parsed_items = list(parsed.items)
+    warnings = dict(parsed.warnings)
+    failed: dict[int, str] = {}
 
+    if parsed.missing:
+        by_id = {post.id: post for post in posts}
+        retry_posts = [by_id[post_id] for post_id in parsed.missing]
+        log.warning("extraction: %s posts missing in the answer, asking again", len(retry_posts))
+        try:
+            result, retried, retry_cost = _call_and_parse(
+                session, retry_posts, prefix, priority, purpose, llm, attempts=1
+            )
+        except ExtractionFailed as exc:
+            # the retry answered unusably: the other posts of the batch are still good
+            log.warning("extraction: retry of missing posts failed: %s", exc)
+            retried = ParsedBatch(missing=list(parsed.missing))
+            retry_cost = 0.0
+        cost += retry_cost
+        parsed_items.extend(retried.items)
+        warnings.update(retried.warnings)
+        failed = {post_id: POST_NOT_RETURNED for post_id in retried.missing}
+
+    order = {post.id: i for i, post in enumerate(posts)}
+    parsed_items.sort(key=lambda parsed_item: order[parsed_item.post_id])
     texts = {post.id: post.text or "" for post in posts}
-    per_post = cost / len(posts)
+    per_post = cost / len(parsed_items) if parsed_items else 0.0
     items = []
-    for parsed_item in parsed:
+    for parsed_item in parsed_items:
         data = parsed_item.model_dump(mode="json")
         share = annotate_quotes(data, texts[parsed_item.post_id])
+        if warnings.get(parsed_item.post_id):
+            data["warnings"] = warnings[parsed_item.post_id]
         items.append(
             ExtractionItem(
                 post_id=parsed_item.post_id,
@@ -157,6 +192,7 @@ def extract_posts(
         cost_usd=cost,
         items=items,
         metrics=batch_metrics,
+        failed=failed,
     )
 
 
@@ -200,7 +236,8 @@ def save_results(session: Session, batch: ExtractionBatch) -> list[Extraction]:
 
     The new extraction becomes `is_current`; the previous current one of the post is kept
     with `is_current = false` (together with its forecasts). Post status: `skipped` if the
-    model answered `skip: true`, otherwise `done`.
+    model answered `skip: true`, otherwise `done` (`error` is cleared); posts in `batch.failed`
+    become `error` with the reason in `posts.error`.
     """
     save_snapshot(session, batch.prefix, batch.prompt_id)
     scale = get_setting(session, "confidence_scale", []) or []
@@ -228,7 +265,9 @@ def save_results(session: Session, batch: ExtractionBatch) -> list[Extraction]:
         session.add(extraction)
         session.flush()
         if not item.skip:
-            session.add_all(_forecast_rows(extraction, item.data, scale))
+            forecasts = _forecast_rows(extraction, item.data, scale)
+            session.add_all(forecasts)
+            carry_outcomes(session, item.post_id, forecasts)
             if batch.metrics:
                 # `data["metrics"]` keeps the raw answer; only valid values of requested codes
                 # go to metric_values
@@ -240,6 +279,13 @@ def save_results(session: Session, batch: ExtractionBatch) -> list[Extraction]:
                     metrics=batch.metrics,
                 )
         post.status = "skipped" if item.skip else "done"
+        post.error = None
         saved.append(extraction)
+    for post_id, reason in batch.failed.items():
+        post = session.get(Post, post_id)
+        if post is None:
+            raise LookupError(f"post {post_id} not found")
+        post.status = "error"
+        post.error = reason
     session.flush()
     return saved

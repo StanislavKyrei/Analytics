@@ -273,6 +273,69 @@ def test_outcome_without_htmx_redirects(client, db):
     assert outcome_of(db, ids["due"]) == "yes"
 
 
+# --- forecasts from a previous extraction ---
+
+
+def seed_previous(db: Session) -> dict[str, int]:
+    """A current forecast, a resolved one in a non-current extraction, and a hidden one."""
+    channel = make_channel(db, 1, "alpha")
+    post, old = make_extraction(db, channel, 1, is_current=False)
+    ids = {
+        "old_resolved": add_forecast(
+            db, post, old, "a", text="Старый проверенный", outcome="yes"
+        ).id,
+        "old_hidden": add_forecast(db, post, old, "b", text="Старый без исхода").id,
+    }
+    new_post, new = make_extraction(db, channel, 2)
+    ids["current"] = add_forecast(db, new_post, new, "a", text="Текущий прогноз").id
+    db.commit()
+    return ids
+
+
+def test_from_previous_mark_only_for_non_current_extraction(client, db):
+    seed_previous(db)
+    html = client.get("/forecasts?tab=all").text
+    assert "Старый проверенный" in html
+    assert "Текущий прогноз" in html
+    assert "Старый без исхода" not in html
+    assert html.count("из прошлого извлечения") == 1
+    old_row = html[html.index("Старый проверенный") :]
+    assert old_row.index("из прошлого извлечения") < old_row.index("</tr>")
+    assert "из прошлого извлечения" in client.get("/forecasts?tab=all&status=resolved").text
+
+
+def test_no_mark_for_current_forecasts(client, db):
+    seed(db)
+    assert "из прошлого извлечения" not in client.get("/forecasts?tab=all").text
+
+
+def test_outcome_of_previous_forecast_works_and_keeps_mark(client, db):
+    ids = seed_previous(db)
+    response = client.post(
+        f"/forecasts/{ids['old_resolved']}/outcome",
+        data={"outcome": "no", "tab": "all"},
+        headers=HX,
+    )
+    assert response.status_code == 200
+    assert outcome_of(db, ids["old_resolved"]) == "no"
+    assert "из прошлого извлечения" in response.text
+    # the reset works the same way; the row keeps the mark
+    response = client.post(
+        f"/forecasts/{ids['old_resolved']}/outcome",
+        data={"outcome": "none", "tab": "all"},
+        headers=HX,
+    )
+    assert response.status_code == 200
+    assert outcome_of(db, ids["old_resolved"]) is None
+    assert "из прошлого извлечения" in response.text
+    # a current forecast row has no mark
+    response = client.post(
+        f"/forecasts/{ids['current']}/outcome", data={"outcome": "yes", "tab": "all"}, headers=HX
+    )
+    assert outcome_of(db, ids["current"]) == "yes"
+    assert "из прошлого извлечения" not in response.text
+
+
 # --- rating ---
 
 

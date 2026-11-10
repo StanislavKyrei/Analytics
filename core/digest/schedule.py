@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
@@ -17,15 +18,20 @@ from sqlalchemy.orm import Session
 from core.bot import BotError, send_message
 from core.config import get_settings
 from core.db.models import Digest
-from core.db.settings import get_setting
-from core.digest.build import build_digest
-from core.llm_gateway import LLMResult, call_llm
+from core.db.settings import get_setting, set_setting
+from core.digest.build import DigestFailed, build_digest
+from core.llm_gateway import LLMRejected, LLMResult, call_llm
 
 logger = logging.getLogger(__name__)
 
 # Slots older than this are not built after a long downtime.
 SLOT_LOOKBACK = timedelta(hours=48)
 MAX_TITLES = 10
+# At most this many failed attempts per slot, with a pause between them.
+MAX_DIGEST_ATTEMPTS = 3
+DIGEST_RETRY_PAUSE = timedelta(minutes=15)
+DIGEST_ATTEMPTS_KEY = "digest_attempts"
+ERROR_MAX = 500
 
 
 def _parse_time(value: object) -> time | None:
@@ -72,6 +78,49 @@ def due_slot(
     return latest
 
 
+def _parse_iso(value: object) -> datetime | None:
+    """ISO string -> aware datetime (naive is taken as UTC); anything else is None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _current_slot(session: Session, now: datetime, tz: ZoneInfo) -> datetime | None:
+    """The due, not yet covered slot at `now` (None when nothing is due)."""
+    times = get_setting(session, "digest_times", [])
+    last_created_at = session.scalar(select(func.max(Digest.created_at)))
+    return due_slot(now, times if isinstance(times, list) else [], tz, last_created_at)
+
+
+def _slot_attempts(session: Session, slot: datetime) -> dict[str, Any] | None:
+    """The stored attempts record when it belongs to `slot`; None for another slot or garbage."""
+    record = get_setting(session, DIGEST_ATTEMPTS_KEY)
+    if not isinstance(record, dict) or _parse_iso(record.get("slot")) != slot:
+        return None
+    count = record.get("count")
+    if isinstance(count, bool) or not isinstance(count, int):
+        return None
+    return record
+
+
+def last_digest_error(session: Session, now: datetime | None = None) -> str | None:
+    """Error of the last failed attempt of the current slot, while the slot has no digest.
+
+    None when no slot is due (it is covered by a digest) or the slot has no recorded failure.
+    """
+    now = now or datetime.now(UTC)
+    slot = _current_slot(session, now, ZoneInfo(get_settings().app_tz))
+    if slot is None:
+        return None
+    attempts = _slot_attempts(session, slot)
+    error = attempts.get("error") if attempts else None
+    return error if isinstance(error, str) and error else None
+
+
 def format_notification(digest: Digest, tz: ZoneInfo, admin_url: str) -> str:
     """Notification text: title with local date and time, story titles, link to the digest."""
     local = digest.created_at.astimezone(tz)
@@ -97,19 +146,52 @@ def digest_step(
     No posts -> no digest and no notification; the slot stays uncovered, so the step looks
     again on every tick for up to 48 hours (cheap: no LLM call without posts). A failed
     notification is logged and not repeated (`sent_at` stays NULL); the digest is kept.
+
+    Failed attempts are counted per slot in `settings.digest_attempts`: `DigestFailed` and
+    `LLMRejected` are recorded (not raised); after `MAX_DIGEST_ATTEMPTS` the slot is left alone,
+    and between attempts there is a pause of `DIGEST_RETRY_PAUSE`. A new slot starts from zero.
+    Budget, peak-hours, auth and network errors propagate and are not counted.
     """
     settings = get_settings()
     now = now or datetime.now(UTC)
     tz = ZoneInfo(settings.app_tz)
-    times = get_setting(session, "digest_times", [])
-    last_created_at = session.scalar(select(func.max(Digest.created_at)))
-
-    slot = due_slot(now, times if isinstance(times, list) else [], tz, last_created_at)
+    slot = _current_slot(session, now, tz)
     if slot is None:
         return 0
-    digest = build_digest(session, now, llm)
+    attempts = _slot_attempts(session, slot)
+    if attempts is not None:
+        if attempts["count"] >= MAX_DIGEST_ATTEMPTS:
+            return 0
+        last_at = _parse_iso(attempts.get("last_at"))
+        if last_at is not None and now - last_at < DIGEST_RETRY_PAUSE:
+            return 0
+    try:
+        digest = build_digest(session, now, llm)
+    except (DigestFailed, LLMRejected) as exc:
+        count = (attempts["count"] if attempts else 0) + 1
+        logger.warning(
+            "digest for slot %s failed (attempt %d of %d): %s",
+            slot.isoformat(),
+            count,
+            MAX_DIGEST_ATTEMPTS,
+            exc,
+        )
+        set_setting(
+            session,
+            DIGEST_ATTEMPTS_KEY,
+            {
+                "slot": slot.isoformat(),
+                "count": count,
+                "last_at": now.isoformat(),
+                "error": str(exc)[:ERROR_MAX],
+            },
+        )
+        session.commit()
+        return 0
     if digest is None:
         return 0
+    if attempts is not None:
+        set_setting(session, DIGEST_ATTEMPTS_KEY, None)
     # The digest is saved before the notification: a bot failure must not lose it.
     session.commit()
     logger.info("digest %s built for slot %s", digest.id, slot.isoformat())

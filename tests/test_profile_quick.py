@@ -7,7 +7,14 @@ import worker.main as worker_main
 from core.db.models import Channel, Prompt
 from core.db.settings import set_setting
 from core.extraction.schema import TOPICS
-from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMResult, PeakHoursDeferred
+from core.llm_gateway import (
+    BudgetExceeded,
+    LLMAuthError,
+    LLMBadResponse,
+    LLMRejected,
+    LLMResult,
+    PeakHoursDeferred,
+)
 from core.profile.quick import analyze_quick, clean_suggestion, quick_analysis_step
 
 ROLES = ["Аналитик", "Инсайдер"]
@@ -242,6 +249,16 @@ def test_step_respects_max_channels(ready):
     assert quick_analysis_step(ready, max_channels=2, llm=FakeLLM(GOOD, GOOD)) == 1
 
 
+def test_step_auth_error_propagates(ready):
+    channel = _channel(ready)
+
+    with pytest.raises(LLMAuthError):
+        quick_analysis_step(ready, llm=FakeLLM(LLMAuthError("Ключ DeepSeek не принят (HTTP 401)")))
+
+    ready.refresh(channel)
+    assert channel.quick["suggestion"] is None
+
+
 def test_step_budget_error_propagates_and_keeps_done_channels(ready):
     first, second = _channel(ready), _channel(ready)
     llm = FakeLLM(GOOD, BudgetExceeded("лимит"))
@@ -266,3 +283,64 @@ def test_worker_runs_quick_analysis_before_extraction(db, monkeypatch):
 
     assert dict(worker_main.LLM_STEPS)["channel_quick"](db) == 1
     assert calls == [db]
+
+
+# --- failures do not repeat forever -----------------------------------------------------------
+
+
+def _bad_twice():
+    return [LLMBadResponse("не JSON"), LLMBadResponse("опять не JSON")]
+
+
+def test_step_bad_answer_marks_channel_and_goes_on(ready):
+    first, second = _channel(ready), _channel(ready)
+    llm = FakeLLM(*_bad_twice(), GOOD)
+
+    assert quick_analysis_step(ready, llm=llm) == 2
+
+    ready.refresh(first)
+    ready.refresh(second)
+    mark = first.quick["suggestion"]
+    assert mark["error"] == "опять не JSON" and mark["failed_at"]
+    assert first.quick["counts"]["12"] == 30 and len(first.quick["sample"]) == 3
+    assert second.quick["suggestion"]["role"] == "Аналитик"
+    assert len(llm.calls) == 3
+
+
+def test_step_does_not_call_model_again_for_failed_channel(ready):
+    first = _channel(ready)
+    quick_analysis_step(ready, llm=FakeLLM(*_bad_twice()))
+    llm = FakeLLM(GOOD)
+
+    assert quick_analysis_step(ready, llm=llm) == 0
+
+    ready.refresh(first)
+    assert llm.calls == [] and "error" in first.quick["suggestion"]
+
+
+def test_step_rejected_request_marks_channel_and_goes_on(ready):
+    first, second = _channel(ready), _channel(ready)
+    text = "Запрос отклонён DeepSeek (HTTP 400): bad"
+    llm = FakeLLM(LLMRejected(text), GOOD)
+
+    assert quick_analysis_step(ready, llm=llm) == 2
+    assert quick_analysis_step(ready, llm=llm) == 0
+
+    ready.refresh(first)
+    ready.refresh(second)
+    assert first.quick["suggestion"]["error"] == text
+    assert second.quick["suggestion"]["role"] == "Аналитик"
+    assert len(llm.calls) == 2  # the rejection is not retried inside the channel
+
+
+def test_step_retry_after_clearing_mark_analyzes_again(ready):
+    first = _channel(ready)
+    quick_analysis_step(ready, llm=FakeLLM(LLMRejected("отказ")))
+    ready.refresh(first)
+    first.quick = {**first.quick, "suggestion": None}
+    ready.flush()
+
+    assert quick_analysis_step(ready, llm=FakeLLM(GOOD)) == 1
+
+    ready.refresh(first)
+    assert first.quick["suggestion"]["role"] == "Аналитик"

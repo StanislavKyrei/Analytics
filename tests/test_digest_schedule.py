@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -8,10 +8,17 @@ from sqlalchemy import select
 
 from core.bot import BotError
 from core.db.models import Channel, Digest, Extraction, Post, Prompt, PromptSnapshot
-from core.db.settings import set_setting
+from core.db.settings import get_setting, set_setting
 from core.digest import schedule
-from core.digest.schedule import MAX_TITLES, digest_step, due_slot, format_notification
-from core.llm_gateway import BudgetExceeded, LLMResult
+from core.digest.schedule import (
+    DIGEST_RETRY_PAUSE,
+    MAX_TITLES,
+    digest_step,
+    due_slot,
+    format_notification,
+    last_digest_error,
+)
+from core.llm_gateway import BudgetExceeded, LLMAuthError, LLMError, LLMRejected, LLMResult
 from worker import main as worker_main
 
 TBILISI = ZoneInfo("Asia/Tbilisi")
@@ -271,6 +278,181 @@ def test_step_llm_error_propagates_without_digest(ready, conf):
         digest_step(db, FakeLLM(error=BudgetExceeded("limit")), send, now=utc(5, 4, 35))
     assert _digests(db) == []
     assert send.calls == []
+
+
+def test_step_auth_error_propagates_without_digest(ready, conf):
+    db = ready
+    channel = _channel(db)
+    _post(db, channel, utc(5, 3, 0))
+    send = FakeSend()
+    error = LLMAuthError("Ключ DeepSeek не принят (HTTP 401)")
+
+    with pytest.raises(LLMAuthError):
+        digest_step(db, FakeLLM(error=error), send, now=utc(5, 4, 35))
+    assert _digests(db) == []
+    assert send.calls == []
+
+
+# --- attempts per slot ------------------------------------------------------------------------
+
+
+class BadAnswerLLM(FakeLLM):
+    """Answers with data that is not a digest: `build_digest` raises DigestFailed."""
+
+    def __call__(self, session, **kwargs):
+        self.calls += 1
+        return LLMResult(text="", data=["not an object"], cost_usd=0.01, model="m")
+
+
+def _bad_answer_llm():
+    return BadAnswerLLM()
+
+
+def _attempts(db):
+    return get_setting(db, "digest_attempts")
+
+
+def test_step_failed_digest_gets_three_attempts_with_pause(ready, conf, caplog):
+    db = ready
+    channel = _channel(db)
+    _post(db, channel, utc(5, 3, 0))
+    llm, send = _bad_answer_llm(), FakeSend()
+    start = utc(5, 4, 35)
+
+    for i in range(3):
+        assert digest_step(db, llm, send, now=start + i * DIGEST_RETRY_PAUSE) == 0
+    assert llm.calls == 3 * 2  # each build asks the model twice (one retry of an unusable answer)
+    record = _attempts(db)
+    assert record["count"] == 3
+    assert record["slot"] == utc(5, 4, 30).isoformat()
+    assert record["last_at"] == (start + 2 * DIGEST_RETRY_PAUSE).isoformat()
+    assert "Не удалось получить сводку" in record["error"]
+    assert "attempt 3 of 3" in caplog.text
+
+    # The fourth attempt does not happen, however much time passes within the slot.
+    assert digest_step(db, llm, send, now=start + timedelta(hours=3)) == 0
+    assert llm.calls == 6
+    assert _digests(db) == [] and send.calls == []
+
+
+def test_step_waits_fifteen_minutes_after_a_failure(ready, conf):
+    db = ready
+    channel = _channel(db)
+    _post(db, channel, utc(5, 3, 0))
+    llm, send = _bad_answer_llm(), FakeSend()
+
+    digest_step(db, llm, send, now=utc(5, 4, 35))
+    calls = llm.calls
+    assert digest_step(db, llm, send, now=utc(5, 4, 45)) == 0
+    assert digest_step(db, llm, send, now=utc(5, 4, 49)) == 0
+    assert llm.calls == calls
+    assert _attempts(db)["count"] == 1
+
+    digest_step(db, llm, send, now=utc(5, 4, 50))
+    assert llm.calls > calls
+    assert _attempts(db)["count"] == 2
+
+
+def test_step_new_slot_gives_three_attempts_again(ready, conf):
+    db = ready
+    channel = _channel(db)
+    _post(db, channel, utc(5, 3, 0))
+    llm, send = _bad_answer_llm(), FakeSend()
+    for i in range(4):
+        digest_step(db, llm, send, now=utc(5, 4, 35) + i * DIGEST_RETRY_PAUSE)
+    assert _attempts(db)["count"] == 3
+    calls = llm.calls
+
+    # 15:00 UTC is the evening slot.
+    assert digest_step(db, llm, send, now=utc(5, 15, 5)) == 0
+
+    assert llm.calls > calls
+    record = _attempts(db)
+    assert record["slot"] == utc(5, 15).isoformat() and record["count"] == 1
+
+
+def test_step_rejected_request_counts_as_attempt_and_is_not_raised(ready, conf):
+    db = ready
+    channel = _channel(db)
+    _post(db, channel, utc(5, 3, 0))
+    llm = FakeLLM(error=LLMRejected("Запрос отклонён DeepSeek (HTTP 400): content risk"))
+
+    assert digest_step(db, llm, FakeSend(), now=utc(5, 4, 35)) == 0
+
+    record = _attempts(db)
+    assert record["count"] == 1 and "HTTP 400" in record["error"]
+    assert llm.calls == 1  # a rejection is not retried inside the build
+
+
+@pytest.mark.parametrize(
+    "error", [BudgetExceeded("limit"), LLMAuthError("Ключ не принят"), LLMError("network")]
+)
+def test_step_other_errors_propagate_and_are_not_counted(ready, conf, error):
+    db = ready
+    channel = _channel(db)
+    _post(db, channel, utc(5, 3, 0))
+
+    with pytest.raises(type(error)):
+        digest_step(db, FakeLLM(error=error), FakeSend(), now=utc(5, 4, 35))
+
+    assert _attempts(db) is None
+
+
+def test_step_success_after_failure_clears_attempts(ready, conf):
+    db = ready
+    channel = _channel(db)
+    post = _post(db, channel, utc(5, 3, 0))
+    send = FakeSend()
+    digest_step(db, _bad_answer_llm(), send, now=utc(5, 4, 35))
+    assert _attempts(db)["count"] == 1
+
+    llm = FakeLLM([_story("a", channel, post)])
+    assert digest_step(db, llm, send, now=utc(5, 4, 51)) == 1
+
+    assert not _attempts(db)
+    assert len(_digests(db)) == 1
+
+
+def test_last_digest_error_for_current_open_slot(ready, conf):
+    db = ready
+    channel = _channel(db)
+    post = _post(db, channel, utc(5, 3, 0))
+    assert last_digest_error(db, utc(5, 4, 40)) is None
+
+    digest_step(
+        db,
+        FakeLLM(error=LLMRejected("Запрос отклонён DeepSeek (HTTP 400): x")),
+        None,
+        now=utc(5, 4, 35),
+    )
+
+    assert "HTTP 400" in last_digest_error(db, utc(5, 4, 40))
+    assert "HTTP 400" in last_digest_error(db, utc(5, 10, 0))  # same slot, still open
+    # A new slot has no error of its own.
+    assert last_digest_error(db, utc(5, 15, 1)) is None
+    # A digest closes the slot: the error is hidden.
+    llm = FakeLLM([_story("a", channel, post)])
+    digest_step(db, llm, FakeSend(), now=utc(5, 4, 51))
+    assert last_digest_error(db, utc(5, 5, 0)) is None
+
+
+def test_last_digest_error_hidden_when_slot_is_covered_by_manual_build(ready, conf):
+    db = ready
+    channel = _channel(db)
+    _post(db, channel, utc(5, 3, 0))
+    digest_step(db, FakeLLM(error=LLMRejected("400")), None, now=utc(5, 4, 35))
+    db.add(
+        Digest(
+            created_at=utc(5, 4, 40),
+            period_from=utc(4, 15),
+            period_to=utc(5, 4, 40),
+            content={"stories": []},
+            cost_usd=0,
+        )
+    )
+    db.flush()
+
+    assert last_digest_error(db, utc(5, 4, 45)) is None
 
 
 def test_step_without_digest_times_does_nothing(db, conf):

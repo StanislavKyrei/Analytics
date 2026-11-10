@@ -1,0 +1,52 @@
+{# Trial run of a draft version. view: "form" (whole block) or "result". #}
+{% if view == "form" %}
+<div id="draft-trial">
+  <p class="meta">Версия пишет текст поста по сюжету последней сводки без сохранения: черновик не
+    создаётся, ничего не публикуется, в базу ничего не пишется (кроме учёта расхода), это платный
+    вызов DeepSeek.</p>
+  {% if last_digest is none %}
+  <p class="meta">Сводок ещё нет.</p>
+  {% elif not stories %}
+  <p class="meta">В последней сводке нет сюжетов.</p>
+  {% else %}
+  <form hx-post="/prompts/{{ prompt.id }}/trial/draft" hx-target="#draft-trial-result" hx-swap="innerHTML"
+        hx-indicator="#draft-trial-wait" hx-disabled-elt="find button">
+    <label>Сюжет
+      <select name="story_key">
+        {% for s in stories %}
+        <option value="{{ s.key }}"{% if s.key == story_key %} selected{% endif %}>{{ s.title }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button type="submit">Запустить (≈ {{ estimate|usd }})</button>
+    <span id="draft-trial-wait" class="htmx-indicator">идёт прогон…</span>
+  </form>
+  {% endif %}
+  <div id="draft-trial-result"></div>
+</div>
+{% else %}
+{% if error %}
+<p class="status fail">{{ error }}</p>
+{% else %}
+<p class="meta">Сюжет: {{ story_title }} · в базу ничего не записано</p>
+<table>
+  <thead><tr>
+    <th>Последний черновик этого сюжета</th>
+    <th>Новая версия</th>
+  </tr></thead>
+  <tbody>
+    <tr>
+      <td>
+        {% if old is none %}
+        <p class="meta">Черновиков по этому сюжету ещё нет.</p>
+        {% else %}
+        <p class="meta">{{ old.status }} · {{ old.created_at|local_dt }}</p>
+        <pre class="prompt-text">{{ old.text }}</pre>
+        {% endif %}
+      </td>
+      <td><pre class="prompt-text">{{ new }}</pre></td>
+    </tr>
+  </tbody>
+</table>
+{% endif %}
+{% endif %}

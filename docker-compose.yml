@@ -13,7 +13,13 @@ services:
 
   web:
     build: .
-    command: uvicorn web.app:app --host 0.0.0.0 --port 8000
+    # Startup order: migrations (failure stops the container, restart policy retries),
+    # then the read-only MCP role (failure is ignored; db_role prints only the error class),
+    # then the web server.
+    command:
+      - sh
+      - -c
+      - alembic upgrade head && (python -m mcp_server.db_role || true) && exec uvicorn web.app:app --host 0.0.0.0 --port 8000
     env_file: .env
     ports:
       - "127.0.0.1:8000:8000"
@@ -23,6 +29,17 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    # Healthy once /health answers; the worker waits for this, so it starts on a migrated schema.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
     restart: unless-stopped
 
   worker:
@@ -35,20 +52,22 @@ services:
     volumes:
       # Read-write: the Telethon session file lives here.
       - ./secrets:/secrets
+    # Starts after web is healthy: web applies the migrations on startup.
     depends_on:
       db:
+        condition: service_healthy
+      web:
         condition: service_healthy
     restart: unless-stopped
 
   # MCP server for Claude (stdio, read-only DB role). Started on demand via .mcp.json:
-  # `docker compose --profile tools run --rm -T mcp`. No env_file: only the reader credentials.
+  # `docker compose --profile tools run --rm -T mcp`. The server takes only host, port and database
+  # from DATABASE_URL and always connects as mcp_reader (password: see mcp_server/db_role.py).
   mcp:
     build: .
     profiles: ["tools"]
     command: python -m mcp_server
-    environment:
-      DATABASE_URL: postgresql+psycopg://mcp_reader:${MCP_DB_PASSWORD}@db:5432/${POSTGRES_DB}
-      APP_TZ: ${APP_TZ:-Asia/Tbilisi}
+    env_file: .env
     stdin_open: true
     depends_on:
       - db

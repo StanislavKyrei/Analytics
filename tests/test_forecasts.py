@@ -7,12 +7,14 @@ from core.forecasts import (
     MIN_RATED,
     all_forecasts,
     brier,
+    carry_outcomes,
     channel_ratings,
     check_status,
     count_forecasts,
     due,
     forecast_status,
     local_today,
+    same_forecast,
     set_outcome,
     smoothed,
     unverifiable,
@@ -223,6 +225,26 @@ def test_all_forecasts_only_current_extractions(db):
     assert count_forecasts(db, now=NOW) == 1
 
 
+def test_all_forecasts_outcome_of_non_current_extraction_is_visible(db):
+    channel = make_channel(db, 1)
+    post, old = make_extraction(db, channel, 1, is_current=False)
+    resolved = add_forecast(db, post, old, "a", outcome="yes", resolved_at=RESOLVED)
+    add_forecast(db, post, old, "b", deadline=date(2026, 5, 1))  # no outcome: not visible
+    post2, current = make_extraction(db, channel, 2)
+    keep = add_forecast(db, post2, current, "a", deadline=date(2026, 5, 1))
+
+    rows = {r.forecast.id: r for r in all_forecasts(db, status=None, now=NOW)}
+    assert set(rows) == {resolved.id, keep.id}
+    assert rows[resolved.id].from_previous is True
+    assert rows[resolved.id].status == "resolved"
+    assert rows[keep.id].from_previous is False
+    assert count_forecasts(db, now=NOW) == 2
+
+    (row,) = all_forecasts(db, status="resolved", now=NOW)
+    assert row.forecast.id == resolved.id and row.from_previous is True
+    assert [r.forecast.id for r in due(db, now=NOW)] == [keep.id]
+
+
 def test_all_forecasts_channel_filter_and_pagination(db):
     ch1, ch2 = make_channel(db, 1), make_channel(db, 2)
     post1, ex1 = make_extraction(db, ch1, 1)
@@ -328,24 +350,31 @@ def test_channel_ratings_no_probabilities_at_all(db):
     assert rating.shown is False
 
 
-def test_channel_ratings_ignore_non_current_extractions(db):
+def test_channel_ratings_count_outcomes_of_non_current_extractions(db):
     old = rated_channel(db, 1, [("yes", 0.8)] * 12, is_current=False)
     current = rated_channel(db, 2, [("no", 0.8)] * 10)
     ratings = {r.channel_id: r for r in channel_ratings(db)}
-    assert old.id not in ratings
+    assert ratings[old.id].n == 12
     assert ratings[current.id].n == 10
 
 
-def test_channel_ratings_replaced_extraction_does_not_double_count(db):
+def test_channel_ratings_ignore_non_current_without_outcome(db):
     channel = make_channel(db, 1)
     post, old = make_extraction(db, channel, 1, is_current=False)
-    add_forecast(db, post, old, "c1", outcome="no", probability=0.9)
-    new = Extraction(
-        post_id=post.id, snapshot_hash="fc-snap", model="m", data={"claims": []}, is_current=True
+    add_forecast(db, post, old, "c1", probability=0.9)
+    assert channel_ratings(db) == []
+
+
+def test_channel_ratings_replaced_extraction_one_pair_after_carry(db):
+    channel = make_channel(db, 1)
+    post, old = make_extraction(db, channel, 1)
+    old_forecast = add_forecast(
+        db, post, old, "c1", text="Нефть подорожает", outcome="yes", probability=0.9
     )
-    db.add(new)
-    db.flush()
-    add_forecast(db, post, new, "c1", outcome="yes", probability=0.9)
+    new = second_extraction(db, post, old)
+    new_forecast = add_forecast(db, post, new, "c1", text="Нефть подорожает", probability=0.9)
+    carry_outcomes(db, post.id, [new_forecast])
+    assert old_forecast.outcome is None
     (rating,) = channel_ratings(db)
     assert rating.n == 1
     assert rating.hit_share == 1.0
@@ -356,3 +385,136 @@ def test_channel_ratings_order(db):
     better = rated_channel(db, 2, [("yes", 0.9)] * 10)
     small = rated_channel(db, 3, [("yes", 0.9)] * 3)
     assert [r.channel_id for r in channel_ratings(db)] == [better.id, worse.id, small.id]
+
+
+# --- carrying outcomes to a new extraction ---
+
+RESOLVED = datetime(2026, 5, 1, 8, tzinfo=UTC)
+
+
+def second_extraction(db, post, old_extraction) -> Extraction:
+    """A newer current extraction of the same post (the old one becomes not current)."""
+    old_extraction.is_current = False
+    db.flush()
+    extraction = Extraction(
+        post_id=post.id, snapshot_hash="fc-snap", model="m", data={"claims": []}, is_current=True
+    )
+    db.add(extraction)
+    db.flush()
+    return extraction
+
+
+def test_same_forecast():
+    assert same_forecast("Нефть подорожает до 100 долларов", "«нефть» подорожает до 100  долларов")
+    assert same_forecast("Ёлка вырастет", "елка вырастет")
+    assert not same_forecast("Нефть подорожает до 100 долларов", "Золото упадёт ниже 2000")
+    # whole texts are compared: a fragment of the other text is not the same forecast
+    assert not same_forecast("нефть подорожает", "Аналитик считает, что нефть подорожает до 100")
+    assert not same_forecast("", "нефть")
+
+
+def test_carry_outcome_moves_to_same_text(db):
+    post, old_extraction = make_extraction(db, make_channel(db, 8001), 1)
+    old = add_forecast(
+        db, post, old_extraction, "c1", text="Нефть подорожает до 100 долларов",
+        outcome="yes", resolved_at=RESOLVED,
+    )  # fmt: skip
+    new_extraction = second_extraction(db, post, old_extraction)
+    new = add_forecast(db, post, new_extraction, "c1", text="«нефть» ПОДОРОЖАЕТ до 100 долларов")
+
+    assert carry_outcomes(db, post.id, [new]) == 1
+
+    assert new.outcome == "yes" and new.resolved_at == RESOLVED
+    assert old.outcome is None and old.resolved_at is None
+
+
+def test_carry_outcome_keeps_old_when_text_differs(db):
+    post, old_extraction = make_extraction(db, make_channel(db, 8002), 1)
+    old = add_forecast(
+        db, post, old_extraction, "c1", text="Нефть подорожает до 100 долларов",
+        outcome="no", resolved_at=RESOLVED,
+    )  # fmt: skip
+    new_extraction = second_extraction(db, post, old_extraction)
+    new = add_forecast(db, post, new_extraction, "c1", text="Золото упадёт ниже 2000 долларов")
+
+    assert carry_outcomes(db, post.id, [new]) == 0
+
+    assert new.outcome is None and new.resolved_at is None
+    assert old.outcome == "no" and old.resolved_at == RESOLVED
+
+
+def test_carry_outcomes_matches_one_to_one(db):
+    post, old_extraction = make_extraction(db, make_channel(db, 8003), 1)
+    oil = add_forecast(
+        db, post, old_extraction, "c1", text="Нефть подорожает до 100 долларов к весне",
+        outcome="yes", resolved_at=RESOLVED,
+    )  # fmt: skip
+    gold = add_forecast(
+        db, post, old_extraction, "c2", text="Золото упадёт ниже 2000 долларов к лету",
+        outcome="no", resolved_at=RESOLVED + timedelta(days=1),
+    )  # fmt: skip
+    new_extraction = second_extraction(db, post, old_extraction)
+    # new ones come in the opposite order
+    new_gold = add_forecast(
+        db, post, new_extraction, "c1", text="Золото упадёт ниже 2000 долларов к лету"
+    )
+    new_oil = add_forecast(
+        db, post, new_extraction, "c2", text="Нефть подорожает до 100 долларов к весне"
+    )
+
+    assert carry_outcomes(db, post.id, [new_gold, new_oil]) == 2
+
+    assert (new_oil.outcome, new_oil.resolved_at) == ("yes", RESOLVED)
+    assert (new_gold.outcome, new_gold.resolved_at) == ("no", RESOLVED + timedelta(days=1))
+    assert oil.outcome is None and gold.outcome is None
+
+
+def test_carry_outcomes_two_old_one_similar_new_takes_best_only(db):
+    post, old_extraction = make_extraction(db, make_channel(db, 8004), 1)
+    exact = add_forecast(
+        db, post, old_extraction, "c1", text="Нефть подорожает до 100 долларов",
+        outcome="yes", resolved_at=RESOLVED,
+    )  # fmt: skip
+    close = add_forecast(
+        db, post, old_extraction, "c2", text="Нефть подорожает до 100 долларов!",
+        outcome="no", resolved_at=RESOLVED,
+    )  # fmt: skip
+    new_extraction = second_extraction(db, post, old_extraction)
+    new = add_forecast(db, post, new_extraction, "c1", text="Нефть подорожает до 100 долларов")
+
+    assert carry_outcomes(db, post.id, [new]) == 1
+
+    assert new.outcome == "yes"
+    assert exact.outcome is None
+    assert close.outcome == "no"  # no second new forecast: stays with the old one
+
+
+def test_carry_outcomes_ignores_other_posts_and_unresolved(db):
+    channel = make_channel(db, 8005)
+    post, old_extraction = make_extraction(db, channel, 1)
+    other_post, other_extraction = make_extraction(db, channel, 2)
+    unresolved = add_forecast(db, post, old_extraction, "c1", text="Нефть подорожает до 100")
+    foreign = add_forecast(
+        db, other_post, other_extraction, "c1", text="Нефть подорожает до 100", outcome="yes"
+    )
+    new_extraction = second_extraction(db, post, old_extraction)
+    new = add_forecast(db, post, new_extraction, "c1", text="Нефть подорожает до 100")
+
+    assert carry_outcomes(db, post.id, [new]) == 0
+
+    assert new.outcome is None and unresolved.outcome is None and foreign.outcome == "yes"
+
+
+def test_carry_outcomes_repeated_call_does_not_move_again(db):
+    post, old_extraction = make_extraction(db, make_channel(db, 8006), 1)
+    old = add_forecast(
+        db, post, old_extraction, "c1", text="Нефть подорожает до 100",
+        outcome="yes", resolved_at=RESOLVED,
+    )  # fmt: skip
+    new_extraction = second_extraction(db, post, old_extraction)
+    new = add_forecast(db, post, new_extraction, "c1", text="Нефть подорожает до 100")
+
+    assert carry_outcomes(db, post.id, [new]) == 1
+    assert carry_outcomes(db, post.id, [new]) == 0  # the new one already has an outcome
+
+    assert (new.outcome, new.resolved_at) == ("yes", RESOLVED) and old.outcome is None

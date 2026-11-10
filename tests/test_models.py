@@ -124,6 +124,104 @@ def test_post_defaults_and_status_check(db):
         db.flush()
 
 
+def test_post_error_column(db):
+    channel = _channel(db)
+    post = _post(channel, 1, "hello")
+    db.add(post)
+    db.flush()
+    db.refresh(post)
+    assert post.error is None
+
+    post.status = "error"
+    post.error = "Модель не вернула результат по посту"
+    db.flush()
+    db.expire(post)
+    assert post.status == "error"
+    assert post.error == "Модель не вернула результат по посту"
+
+
+def test_migration_0011_downgrades_to_0010():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0011")
+        engine = create_engine(url)
+        assert "error" in {c["name"] for c in inspect(engine).get_columns("posts")}
+
+        command.downgrade(config, "0010")
+        assert "error" not in {c["name"] for c in inspect(engine).get_columns("posts")}
+
+        command.upgrade(config, "head")
+        assert "error" in {c["name"] for c in inspect(engine).get_columns("posts")}
+        engine.dispose()
+
+
+def test_post_digest_id_saved_and_fk(db):
+    channel = _channel(db)
+    digest = _digest(db)
+    post = _post(channel, 1, "hello")
+    db.add(post)
+    db.flush()
+    db.refresh(post)
+    assert post.digest_id is None
+
+    post.digest_id = digest.id
+    db.flush()
+    db.expire(post)
+    assert post.digest_id == digest.id
+    assert "ix_posts_digest_id" in {i["name"] for i in inspect(db.get_bind()).get_indexes("posts")}
+
+    db.add(_post(channel, 2, "x", digest_id=999999))
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_migration_0012_fills_digest_id_and_downgrades_to_0011():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0011")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO channels (username) VALUES ('a')"))
+            conn.execute(
+                text(
+                    "INSERT INTO digests (period_from, period_to, content) VALUES "
+                    "('2026-01-02+00', '2026-01-03+00', '{\"stories\": []}')"
+                )
+            )
+            rows = [
+                # (msg id, status, is_backfill, date)
+                (1, "done", False, "2026-01-02 10:00+00"),  # inside the period
+                (2, "done", False, "2026-01-02 00:00+00"),  # period_from is inclusive
+                (3, "done", False, "2026-01-03 00:00+00"),  # period_to is exclusive
+                (4, "done", True, "2026-01-02 10:00+00"),  # backfill
+                (5, "new", False, "2026-01-02 10:00+00"),  # not done
+                (6, "done", False, "2026-01-01 10:00+00"),  # before the period
+            ]
+            for msg_id, status, backfill, when in rows:
+                conn.execute(
+                    text(
+                        "INSERT INTO posts (channel_id, tg_msg_id, date, status, is_backfill) "
+                        "SELECT id, :m, :d, :s, :b FROM channels WHERE username = 'a'"
+                    ),
+                    {"m": msg_id, "d": when, "s": status, "b": backfill},
+                )
+
+        command.upgrade(config, "0012")
+        with engine.connect() as conn:
+            digest_id = conn.execute(text("SELECT id FROM digests")).scalar_one()
+            marked = dict(conn.execute(text("SELECT tg_msg_id, digest_id FROM posts")).all())
+        assert marked == {1: digest_id, 2: digest_id, 3: None, 4: None, 5: None, 6: None}
+        assert "ix_posts_digest_id" in {i["name"] for i in inspect(engine).get_indexes("posts")}
+
+        command.downgrade(config, "0011")
+        assert "digest_id" not in {c["name"] for c in inspect(engine).get_columns("posts")}
+        assert "ix_posts_digest_id" not in {i["name"] for i in inspect(engine).get_indexes("posts")}
+
+        command.upgrade(config, "head")
+        assert "digest_id" in {c["name"] for c in inspect(engine).get_columns("posts")}
+        engine.dispose()
+
+
 def test_post_unique_per_channel(db):
     first, second = _channel(db, tg_id=1), _channel(db, tg_id=2)
     db.add_all([_post(first, 5, "a"), _post(second, 5, "b")])  # same msg id, other channel
@@ -646,6 +744,8 @@ def test_metric_run_defaults(db):
 
     assert row.status == "pending"
     assert (row.done, row.total, row.cost_usd) == (0, 0, 0)
+    assert row.values_saved == 0
+    assert (row.cursor_date, row.cursor_post_id) == (None, None)
     assert row.channel_ids == []
     assert row.since is None
     assert row.created_at.tzinfo is not None
@@ -658,6 +758,54 @@ def test_metric_run_stores_channels_and_since(db):
     assert row.channel_ids == [1, 2]
     assert row.since == date(2026, 1, 1)
     assert row.total == 40
+
+
+def test_metric_run_cursor_saved_and_read(db):
+    when = datetime(2026, 3, 5, 12, 30, tzinfo=UTC)
+    row = _run(db, _metric(db), cursor_date=when, cursor_post_id=77, values_saved=12, done=20)
+    db.expire(row)
+
+    assert row.cursor_date == when
+    assert row.cursor_post_id == 77
+    assert (row.done, row.values_saved) == (20, 12)
+
+
+def test_migration_0013_adds_cursor_columns_and_downgrades_to_0012():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0012")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO metrics (code, name, instruction, type) "
+                    "VALUES ('m', 'm', 'i', 'number')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO metric_runs (metric_id, metric_version, done) "
+                    "SELECT id, 1, 5 FROM metrics WHERE code = 'm'"
+                )
+            )
+        command.upgrade(config, "0013")
+        with engine.connect() as conn:
+            old = conn.execute(
+                text("SELECT done, values_saved, cursor_date, cursor_post_id FROM metric_runs")
+            ).one()
+        assert tuple(old) == (5, 0, None, None)  # old rows get values_saved = 0
+        columns = {c["name"]: c for c in inspect(engine).get_columns("metric_runs")}
+        assert {"cursor_date", "cursor_post_id", "values_saved"} <= set(columns)
+        assert columns["cursor_date"]["nullable"] and columns["cursor_post_id"]["nullable"]
+        assert not columns["values_saved"]["nullable"]
+
+        command.downgrade(config, "0012")
+        names = {c["name"] for c in inspect(engine).get_columns("metric_runs")}
+        assert not {"cursor_date", "cursor_post_id", "values_saved"} & names
+
+        command.upgrade(config, "head")
+        assert "values_saved" in {c["name"] for c in inspect(engine).get_columns("metric_runs")}
+        engine.dispose()
 
 
 def test_metric_run_status_check(db):

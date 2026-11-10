@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi.templating import Jinja2Templates
 
+from core import worker_status
 from core.config import get_settings
 from core.db.session import SessionLocal
 from core.db.settings import get_setting
@@ -94,6 +95,28 @@ def budget_banner() -> str | None:
     )
 
 
+def worker_banner() -> str | None:
+    """Text of the 'worker is not running' banner, or None. A database error never breaks a page."""
+    try:
+        with session_factory() as session:
+            status = get_setting(session, worker_status.SETTING_KEY)
+    except Exception:
+        log.exception("Cannot read the worker status for the banner")
+        return None
+    ts = worker_status.parse_ts(status)
+    if ts is None:
+        return (
+            "Воркер не работает: он ещё не записал состояние. "
+            "Проверьте контейнер worker (docker compose logs worker)."
+        )
+    if datetime.now(UTC) - ts > worker_status.WORKER_STALE:
+        return (
+            f"Воркер не работает: последний тик был {local_dt(ts)}. "
+            "Проверьте контейнер worker (docker compose logs worker)."
+        )
+    return None
+
+
 templates = Jinja2Templates(directory=Path(__file__).resolve().parent / "templates")
 templates.env.filters["local_dt"] = local_dt
 templates.env.filters["clip"] = clip
@@ -102,3 +125,4 @@ templates.env.filters["metric_value"] = format_metric_value
 templates.env.globals["menu"] = MENU
 templates.env.globals["status_label"] = status_label
 templates.env.globals["budget_banner"] = budget_banner
+templates.env.globals["worker_banner"] = worker_banner

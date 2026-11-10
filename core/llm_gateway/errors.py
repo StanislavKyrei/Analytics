@@ -15,3 +15,11 @@ class BudgetExceeded(LLMError):
 
 class PeakHoursDeferred(LLMError):
     """Backfill call is not allowed during peak hours; retry later."""
+
+
+class LLMRejected(LLMError):
+    """The API rejected the request (HTTP 4xx except 401/403/429). Not retried."""
+
+
+class LLMAuthError(LLMError):
+    """The API key was not accepted (HTTP 401/403). Not retried; the message has no API text."""

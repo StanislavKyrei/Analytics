@@ -4,17 +4,30 @@ from collections.abc import Sequence
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from core.db.models import PROMPT_KINDS, Channel, Extraction, Post, Prompt
-from core.extraction.run import ExtractionFailed, ExtractionItem, extract_posts
+from core.db.models import PROMPT_KINDS, Channel, Digest, Draft, Extraction, Post, Prompt
+from core.digest.build import DigestFailed, trial_digest
+from core.digest.input import collect_input
+from core.drafts import DraftFailed, StoryNotFound, generate_draft_text
+from core.extraction.run import ExtractionBatch, ExtractionFailed, ExtractionItem, extract_posts
 from core.extraction.step import BATCH_SIZE
-from core.llm_gateway import BudgetExceeded, LLMError, PeakHoursDeferred
+from core.llm_gateway import (
+    BudgetExceeded,
+    LLMBadResponse,
+    LLMError,
+    PeakHoursDeferred,
+    split_on_reject,
+)
 from core.llm_gateway.stats import estimate_cost, version_stats
+from core.profile.profile import build_profile
 from core.prompts import activate, create_version, list_versions
 from web.deps import LlmDep, SessionDep
+from web.routes.channels import VERDICT_LABELS
+from web.routes.digests import story_views
+from web.routes.drafts import STATUS_LABELS as DRAFT_STATUS_LABELS
 from web.routes.metrics import plural_posts
 from web.templating import templates
 
@@ -150,6 +163,12 @@ def prompt_page(request: Request, session: SessionDep, prompt_id: int):
     context = {"prompt": prompt, "label": kind_label(prompt.kind), "stats": stats}
     if prompt.kind == "extraction":
         context.update(_trial_context(session, prompt, None, "last", view="form"))
+    elif prompt.kind == "digest":
+        context.update(_digest_trial_context(session, view="form"))
+    elif prompt.kind == "profile":
+        context.update(_profile_trial_context(session, view="form"))
+    elif prompt.kind == "draft":
+        context.update(_draft_trial_context(session, view="form"))
     return templates.TemplateResponse(request, "prompt.html", context)
 
 
@@ -268,10 +287,19 @@ def _render_trial(
     )
 
 
-def _trial_prompt(session: Session, prompt_id: int) -> Prompt:
+TRIAL_KIND_ERRORS = {
+    "extraction": "Этот пробный прогон есть только у извлечения",
+    "digest": "Этот пробный прогон есть только у сводки",
+    "profile": "Этот пробный прогон есть только у профиля канала",
+    "draft": "Этот пробный прогон есть только у черновика поста",
+}
+
+
+def _trial_prompt(session: Session, prompt_id: int, kind: str = "extraction") -> Prompt:
+    """The prompt version for a trial route; 400 when its kind does not fit the route."""
     prompt = _get_prompt(session, prompt_id)
-    if prompt.kind != "extraction":
-        raise HTTPException(status_code=400, detail="Пробный прогон есть только у извлечения")
+    if prompt.kind != kind:
+        raise HTTPException(status_code=400, detail=TRIAL_KIND_ERRORS.get(kind, "Неверный вид"))
     return prompt
 
 
@@ -314,7 +342,9 @@ def trial_run(
     the saved current extraction next to the new one. Nothing is written.
 
     A batch with an unusable answer (ExtractionFailed) gets an error in its rows, the other
-    batches go on. Budget, peak hours and gateway errors stop the run: if no batch was
+    batches go on. A batch the API rejects (LLMRejected) is halved (`split_on_reject`): the
+    rejected post gets a row with the API text, the others get their results.
+    Budget, peak hours and gateway errors stop the run: if no batch was
     processed the answer is 400, otherwise the finished rows are shown (200) with a warning.
     Metrics are not requested (`metrics_block=""`): the trial compares the base extraction.
     """
@@ -337,13 +367,13 @@ def trial_run(
     failed: dict[int, str] = {}  # post id -> error text
     cost = 0.0
     warning = None
-    processed = 0
-    for start in range(0, len(posts), BATCH_SIZE):
-        batch_posts = posts[start : start + BATCH_SIZE]
+    processed: set[int] = set()  # ids of posts that have a result or an error
+
+    def call(part: list[Post]) -> ExtractionBatch | ExtractionFailed:
         try:
-            batch = extract_posts(
+            return extract_posts(
                 session,
-                batch_posts,
+                part,
                 "daily",
                 "extraction_trial",
                 prompt=prompt,
@@ -351,9 +381,26 @@ def trial_run(
                 metrics_block="",
             )
         except ExtractionFailed as e:
-            failed.update({p.id: f"Модель ответила неверно: {e}" for p in batch_posts})
-            processed += len(batch_posts)
-            continue
+            return e
+
+    def on_result(part: list[Post], result: ExtractionBatch | ExtractionFailed) -> None:
+        nonlocal cost
+        processed.update(p.id for p in part)
+        if isinstance(result, ExtractionFailed):
+            failed.update({p.id: f"Модель ответила неверно: {result}" for p in part})
+            return
+        cost += result.cost_usd
+        new_items.update({item.post_id: item for item in result.items})
+        failed.update(result.failed)  # posts the model did not return a result for
+
+    def on_reject(post: Post, reason: str) -> None:
+        # the API refused this post alone (the batch was halved down to it)
+        processed.add(post.id)
+        failed[post.id] = reason
+
+    for start in range(0, len(posts), BATCH_SIZE):
+        try:
+            split_on_reject(posts[start : start + BATCH_SIZE], call, on_result, on_reject)
         except BudgetExceeded:
             warning = "Месячный лимит расходов на DeepSeek исчерпан."
         except PeakHoursDeferred:
@@ -362,14 +409,13 @@ def trial_run(
             warning = f"Ошибка обращения к DeepSeek: {e}"
         if warning:
             break
-        cost += batch.cost_usd
-        processed += len(batch_posts)
-        new_items.update({item.post_id: item for item in batch.items})
-    if warning and processed == 0:
+    if warning and not processed:
         return fail(warning)
 
     rows = []
-    for post in posts[:processed]:
+    for post in posts:
+        if post.id not in processed:
+            continue
         old = current.get(post.id)
         item = new_items.get(post.id)
         rows.append(
@@ -395,6 +441,261 @@ def trial_run(
         cost=cost,
         totals=totals,
         warning=warning,
-        not_run=len(posts) - processed,
+        not_run=len(posts) - len(processed),
         preview=POST_PREVIEW,
     )
+
+
+# --- Trial run of a digest version (nothing is saved except llm_usage, written by the gateway) ---
+
+
+def _last_digest(session: Session) -> Digest | None:
+    return session.scalar(select(Digest).order_by(Digest.created_at.desc(), Digest.id.desc()))
+
+
+def _digest_trial_context(session: Session, view: str, **extra: object) -> dict:
+    """Context of the digest trial block: the latest digest, its post count and the price."""
+    last = _last_digest(session)
+    n_posts = 0
+    if last is not None:
+        n_posts = len(collect_input(session, last.created_at, digest=last)[0]["posts"])
+    return {
+        "view": view,
+        "last_digest": last,
+        "n_posts": n_posts,
+        "n_posts_text": plural_posts(n_posts),
+        "estimate": estimate_cost(session, "digest_trial", n_posts),
+        **extra,
+    }
+
+
+@router.post("/prompts/{prompt_id:int}/trial/digest", response_class=HTMLResponse)
+def trial_digest_run(request: Request, session: SessionDep, llm: LlmDep, prompt_id: int):
+    """Run this digest version over the input of the latest digest and show the stories of that
+    digest next to the new ones. Only `llm_usage` is written (by the gateway); the session is
+    rolled back afterwards. Errors are shown as text in the block (400)."""
+    prompt = _trial_prompt(session, prompt_id, "digest")
+
+    def render(**extra):
+        context = {"prompt": prompt, **_digest_trial_context(session, "result", **extra)}
+        status_code = 400 if extra.get("error") else 200
+        return templates.TemplateResponse(
+            request, "_prompt_trial_digest.html", context, status_code=status_code
+        )
+
+    def fail(text: str):
+        session.rollback()
+        return render(error=text)
+
+    try:
+        result = trial_digest(session, prompt, llm=llm)
+    except LookupError as e:
+        return fail(str(e))
+    except DigestFailed as e:
+        return fail(str(e))
+    except BudgetExceeded:
+        return fail("Месячный лимит расходов на DeepSeek исчерпан.")
+    except PeakHoursDeferred:
+        return fail("Сейчас часы пик: вызов отложен, попробуйте позже.")
+    except LLMError as e:
+        return fail(f"Ошибка обращения к DeepSeek: {e}")
+    session.rollback()
+    return render(
+        old=story_views(session, {"stories": result["old"]}),
+        new=story_views(session, {"stories": result["new"]}),
+        cost=result["cost_usd"],
+        input_posts=result["input_posts"],
+    )
+
+
+# --- Trial run of a profile version (only llm_usage is written; the profile is not stored) ---
+
+
+def _profile_trial_channels(session: Session) -> list[Channel]:
+    """Channels that can be tried: `active` ones and those that already have a profile."""
+    kind = func.jsonb_typeof(Channel.profile)  # NULL for SQL NULL, 'null' for JSON null
+    has_profile = kind.is_not(None) & (kind != "null")
+    return list(
+        session.scalars(
+            select(Channel)
+            .where(or_(Channel.status == "active", has_profile))
+            .order_by(Channel.title, Channel.id)
+        )
+    )
+
+
+def profile_view(profile: dict | None) -> dict | None:
+    """A `channels.profile` dict (or a fresh one) -> what the trial table shows."""
+    if not profile:
+        return None
+    answer = profile.get("answer") or {}
+    return {
+        "error": profile.get("error"),
+        "has_answer": bool(answer),
+        "verdict_label": VERDICT_LABELS.get(answer.get("verdict") or ""),
+        "actual_role": answer.get("actual_role"),
+        "suggested_role": answer.get("suggested_role"),
+        "text": answer.get("text"),
+        "strengths": answer.get("strengths") or [],
+        "weaknesses": answer.get("weaknesses") or [],
+        "model": profile.get("model"),
+    }
+
+
+def _profile_trial_context(
+    session: Session, view: str, channel_id: int | None = None, **extra: object
+) -> dict:
+    channels = _profile_trial_channels(session)
+    if channel_id is None and channels:
+        channel_id = channels[0].id
+    return {
+        "view": view,
+        "channels": channels,
+        "channel_id": channel_id,
+        "estimate": estimate_cost(session, "profile_trial", 1),
+        **extra,
+    }
+
+
+@router.post("/prompts/{prompt_id:int}/trial/profile", response_class=HTMLResponse)
+def trial_profile_run(
+    request: Request,
+    session: SessionDep,
+    llm: LlmDep,
+    prompt_id: int,
+    channel_id: int | None = Form(None),
+):
+    """Build the profile of the channel with this version and show the saved profile next to the
+    new one. `channels.profile` is not changed; only `llm_usage` is written (by the gateway) and
+    the session is rolled back afterwards. Errors are shown as text in the block (400)."""
+    prompt = _trial_prompt(session, prompt_id, "profile")
+
+    def render(**extra):
+        context = {
+            "prompt": prompt,
+            **_profile_trial_context(session, "result", channel_id, **extra),
+        }
+        status_code = 400 if extra.get("error") else 200
+        return templates.TemplateResponse(
+            request, "_prompt_trial_profile.html", context, status_code=status_code
+        )
+
+    def fail(text: str):
+        session.rollback()
+        return render(error=text)
+
+    channel = session.get(Channel, channel_id) if channel_id is not None else None
+    if channel is None:
+        return fail("Выберите канал." if _profile_trial_channels(session) else "Нет каналов.")
+    old = profile_view(channel.profile)
+    channel_name = channel.title or channel.username or f"канал {channel.id}"
+    try:
+        profile = build_profile(
+            session, channel, llm, prompt=prompt, purpose="profile_trial", store=False
+        )
+    except LLMBadResponse as e:
+        return fail(f"Модель ответила неверно: {e}")
+    except BudgetExceeded:
+        return fail("Месячный лимит расходов на DeepSeek исчерпан.")
+    except PeakHoursDeferred:
+        return fail("Сейчас часы пик: вызов отложен, попробуйте позже.")
+    except LLMError as e:
+        return fail(f"Ошибка обращения к DeepSeek: {e}")
+    session.rollback()
+    if not profile.get("answer"):
+        return fail("У канала нет разобранных постов: профиль строить не из чего.")
+    return render(
+        old=old,
+        new=profile_view(profile),
+        cost=profile.get("cost_usd") or 0.0,
+        channel_name=channel_name,
+    )
+
+
+# --- Trial run of a draft version (nothing is saved except llm_usage, written by the gateway) ---
+
+
+def _draft_trial_context(
+    session: Session, view: str, story_key: str | None = None, **extra: object
+) -> dict:
+    """Context of the draft trial block: the stories of the latest digest and the price."""
+    last = _last_digest(session)
+    stories = story_views(session, last.content) if last is not None else []
+    stories = [s for s in stories if s["key"]]
+    if story_key is None and stories:
+        story_key = stories[0]["key"]
+    return {
+        "view": view,
+        "last_digest": last,
+        "stories": stories,
+        "story_key": story_key,
+        "estimate": estimate_cost(session, "draft_trial", 1),
+        **extra,
+    }
+
+
+@router.post("/prompts/{prompt_id:int}/trial/draft", response_class=HTMLResponse)
+def trial_draft_run(
+    request: Request,
+    session: SessionDep,
+    llm: LlmDep,
+    prompt_id: int,
+    story_key: str = Form(""),
+):
+    """Make the text of a draft for the story of the latest digest with this version and show it
+    next to the latest saved draft of that story (if any). Only `llm_usage` is written (by the
+    gateway); the session is rolled back afterwards. Errors are shown as text in the block (400)."""
+    prompt = _trial_prompt(session, prompt_id, "draft")
+
+    def render(**extra):
+        context = {
+            "prompt": prompt,
+            **_draft_trial_context(session, "result", story_key or None, **extra),
+        }
+        status_code = 400 if extra.get("error") else 200
+        return templates.TemplateResponse(
+            request, "_prompt_trial_draft.html", context, status_code=status_code
+        )
+
+    def fail(text: str):
+        session.rollback()
+        return render(error=text)
+
+    digest = _last_digest(session)
+    if digest is None:
+        return fail("Сводок ещё нет: черновик делается из сюжета сводки.")
+    if not story_key.strip():
+        return fail("Выберите сюжет.")
+    story = next((s for s in story_views(session, digest.content) if s["key"] == story_key), None)
+    if story is None:
+        return fail(f"В последней сводке нет сюжета с ключом «{story_key}».")
+    last_draft = session.scalar(
+        select(Draft)
+        .where(Draft.digest_id == digest.id, Draft.story_key == story_key)
+        .order_by(Draft.created_at.desc(), Draft.id.desc())
+    )
+    old = (
+        {
+            "text": last_draft.text,
+            "status": DRAFT_STATUS_LABELS.get(last_draft.status, last_draft.status),
+            "created_at": last_draft.created_at,
+        }
+        if last_draft
+        else None
+    )
+    try:
+        text = generate_draft_text(
+            session, digest, story_key, prompt=prompt, purpose="draft_trial", llm=llm
+        )
+    except StoryNotFound as e:
+        return fail(str(e))
+    except DraftFailed as e:
+        return fail(str(e))
+    except BudgetExceeded:
+        return fail("Месячный лимит расходов на DeepSeek исчерпан.")
+    except PeakHoursDeferred:
+        return fail("Сейчас часы пик: вызов отложен, попробуйте позже.")
+    except LLMError as e:
+        return fail(f"Ошибка обращения к DeepSeek: {e}")
+    session.rollback()
+    return render(old=old, new=text, story_title=story["title"])

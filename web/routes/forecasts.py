@@ -9,7 +9,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from core.db.models import Channel, Forecast, Post
+from core.db.models import Channel, Extraction, Forecast, Post
 from core.forecasts import (
     DEFAULT_PAGE_SIZE,
     MIN_RATED,
@@ -138,12 +138,14 @@ def forecasts_index(
 def _row_for(session: Session, forecast: Forecast) -> ForecastRow:
     post = session.get(Post, forecast.post_id)
     channel = session.get(Channel, post.channel_id)
+    extraction = session.get(Extraction, forecast.extraction_id)
     return ForecastRow(
         forecast=forecast,
         post=post,
         channel_id=channel.id,
         channel_username=channel.username,
         status=forecast_status(forecast.outcome, forecast.deadline, local_today()),
+        from_previous=not extraction.is_current,
     )
 
 

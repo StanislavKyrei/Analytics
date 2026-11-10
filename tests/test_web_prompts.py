@@ -8,8 +8,11 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from core.db.base import Base
 from core.db.models import (
     Channel,
+    Digest,
+    Draft,
     Extraction,
     Forecast,
     MetricValue,
@@ -17,7 +20,7 @@ from core.db.models import (
     Prompt,
     PromptSnapshot,
 )
-from core.llm_gateway import BudgetExceeded, LLMError, LLMResult, PeakHoursDeferred
+from core.llm_gateway import BudgetExceeded, LLMError, LLMRejected, LLMResult, PeakHoursDeferred
 from core.prompts import activate, create_version, save_snapshot
 from web.app import app
 from web.deps import get_llm, get_session
@@ -389,7 +392,7 @@ def test_trial_posts_last_and_review(db):
     assert trial_posts(db, channel.id + 999, "last") == []
 
 
-def test_prompt_page_has_trial_form_only_for_extraction(client, db):
+def test_prompt_page_has_extraction_trial_form_only_for_extraction(client, db):
     prompt, channel, posts = trial_setup(db)
     other = make_version(db, kind="digest", text="свод")
 
@@ -398,7 +401,8 @@ def test_prompt_page_has_trial_form_only_for_extraction(client, db):
     assert f'hx-post="/prompts/{prompt.id}/trial"' in page
     assert f'hx-get="/prompts/{prompt.id}/trial/estimate"' in page
     assert "Канал проб" in page and "3 поста" in page
-    assert "Пробный прогон" not in client.get(f"/prompts/{other.id}").text
+    other_page = client.get(f"/prompts/{other.id}").text
+    assert f'hx-post="/prompts/{other.id}/trial"' not in other_page
 
 
 def test_trial_estimate_fragment(client, db):
@@ -477,7 +481,7 @@ def test_trial_run_splits_into_batches_of_eight(client, db):
 
 def test_trial_run_failed_batch_shows_error_for_its_posts(client, db):
     prompt, channel, posts = trial_setup(db, n=10)
-    bad = {"posts": []}  # the model forgot all posts: both attempts fail
+    bad = {"items": []}  # wrong structure: both attempts fail
     llm = FakeLLM(bad, bad)  # the first batch (the 8 newest posts) fails twice
     use_llm(llm)
 
@@ -488,6 +492,52 @@ def test_trial_run_failed_batch_shows_error_for_its_posts(client, db):
     assert html.count("Модель ответила неверно") == 8
     assert html.count("НОВЫЙ итог") == 2  # the second batch went through
     assert "постов: 10" in html
+
+
+def test_trial_run_posts_not_returned_show_error(client, db):
+    prompt, channel, posts = trial_setup(db, n=10)
+    forgot = {"posts": []}  # the model forgot all posts, the repeat forgets them too
+    llm = FakeLLM(forgot, forgot)
+    use_llm(llm)
+
+    response = run_trial(client, prompt, channel)
+
+    assert response.status_code == 200
+    html = response.text
+    assert html.count("Модель не вернула результат по посту") == 8
+    assert html.count("НОВЫЙ итог") == 2
+    assert "постов: 10" in html
+
+
+def test_trial_run_rejected_post_shows_error_and_others_results(client, db):
+    prompt, channel, posts = trial_setup(db, n=5)
+    db.commit()
+    before = counts(db)
+    bad = posts[2]  # one post makes the API reject every batch it is in
+    calls: list[list[int]] = []
+
+    def llm(session, **kwargs):
+        ids = [int(i) for i in POST_RE.findall(kwargs["user"])]
+        calls.append(ids)
+        if bad.id in ids:
+            raise LLMRejected("Запрос отклонён DeepSeek (HTTP 400): Content Exists Risk")
+        data = {"posts": [new_answer(i) for i in ids]}
+        return LLMResult(text="", data=data, cost_usd=0.01, model="fake-model")
+
+    use_llm(llm)
+
+    response = run_trial(client, prompt, channel)
+
+    assert response.status_code == 200
+    html = response.text
+    assert html.count("Content Exists Risk") == 1
+    assert html.count("НОВЫЙ итог") == 4
+    assert "постов: 5" in html
+    assert "не обработано" not in html
+    assert [bad.id] in calls  # the batch was halved down to the rejected post
+    db.expire_all()
+    assert counts(db) == before
+    assert all(p.status == "done" and p.error is None for p in posts)
 
 
 @pytest.mark.parametrize(
@@ -539,4 +589,543 @@ def test_trial_run_bad_input(client, db):
     assert client.post("/prompts/999999/trial", data={"mode": "last"}).status_code == 404
     other = make_version(db, kind="digest", text="свод")
     assert run_trial(client, other, channel).status_code == 400
+    assert llm.calls == []
+
+
+# --- Trial run of a digest version ---
+
+
+def table_counts(db: Session) -> dict[str, int]:
+    """Row counts of all tables except llm_usage (the gateway writes there)."""
+    db.expire_all()
+    return {
+        table.name: db.scalar(select(func.count()).select_from(table))
+        for table in Base.metadata.sorted_tables
+        if table.name != "llm_usage"
+    }
+
+
+def digest_trial_setup(db: Session):
+    """A digest of two posts (one story) and a not yet active digest prompt version."""
+    prompt = make_version(db, kind="digest", text="Промпт сводки, новая версия")
+    channel = Channel(tg_id=8101, username="dtrial", title="Канал сводки", status="active")
+    db.add(channel)
+    db.flush()
+    posts = [
+        Post(
+            channel_id=channel.id,
+            tg_msg_id=i + 1,
+            date=datetime(2026, 11, 1, tzinfo=UTC) + timedelta(hours=i),
+            text=f"Текст поста {i + 1}",
+            url=f"https://t.me/dtrial/{i + 1}",
+            status="done",
+        )
+        for i in range(2)
+    ]
+    db.add_all(posts)
+    db.flush()
+    for post in posts:
+        add_current_extraction(db, post)
+    digest = Digest(
+        created_at=datetime(2026, 11, 2, 8, 0, tzinfo=UTC),
+        period_from=datetime(2026, 11, 1, tzinfo=UTC),
+        period_to=datetime(2026, 11, 2, 8, 0, tzinfo=UTC),
+        content={
+            "stories": [
+                {
+                    "key": "old-story",
+                    "title": "СТАРЫЙ сюжет",
+                    "what_happened": "Старое событие",
+                    "positions": [
+                        {
+                            "channel_id": channel.id,
+                            "post_ids": [posts[0].id],
+                            "text": "Старая позиция",
+                        }
+                    ],
+                }
+            ],
+            "input_posts": 2,
+        },
+    )
+    db.add(digest)
+    db.flush()
+    for post in posts:
+        post.digest_id = digest.id
+    db.commit()
+    return prompt, channel, posts, digest
+
+
+class DigestFakeLLM:
+    def __init__(self, answer):
+        self.answer = answer
+        self.calls: list[dict] = []
+
+    def __call__(self, session, **kwargs):
+        self.calls.append(kwargs)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return LLMResult(text="", data=self.answer, cost_usd=0.02, model="fake-model")
+
+
+def new_digest_answer(channel, posts) -> dict:
+    return {
+        "stories": [
+            {
+                "key": "new-story",
+                "title": "НОВЫЙ сюжет",
+                "what_happened": "Новое событие",
+                "positions": [
+                    {
+                        "channel_id": channel.id,
+                        "post_ids": [posts[1].id],
+                        "text": "Новая позиция",
+                    }
+                ],
+            }
+        ]
+    }
+
+
+def test_digest_prompt_page_shows_estimate_and_button(client, db):
+    prompt, channel, posts, digest = digest_trial_setup(db)
+
+    page = client.get(f"/prompts/{prompt.id}").text
+
+    assert "Пробный прогон" in page
+    assert f'hx-post="/prompts/{prompt.id}/trial/digest"' in page
+    assert "Запустить (≈ $" in page and "2 поста" in page
+
+
+def test_digest_prompt_page_without_digests_has_no_button(client, db):
+    prompt = make_version(db, kind="digest", text="свод")
+
+    page = client.get(f"/prompts/{prompt.id}").text
+
+    assert "Сводок ещё нет." in page
+    assert "/trial/digest" not in page
+
+
+def test_digest_trial_shows_old_and_new_stories_and_writes_nothing(client, db):
+    prompt, channel, posts, digest = digest_trial_setup(db)
+    before = table_counts(db)
+    llm = DigestFakeLLM(new_digest_answer(channel, posts))
+    use_llm(llm)
+
+    response = client.post(f"/prompts/{prompt.id}/trial/digest")
+
+    assert response.status_code == 200
+    html = response.text
+    assert "Сюжеты сводки от" in html and "Новая версия" in html
+    assert "СТАРЫЙ сюжет" in html and "Старое событие" in html and "Старая позиция" in html
+    assert "НОВЫЙ сюжет" in html and "Новое событие" in html and "Новая позиция" in html
+    assert "Канал сводки" in html
+    assert "Цена прогона: <b>$0.0200</b>" in html and "постов на входе: 2" in html
+    assert len(llm.calls) == 1
+    assert (llm.calls[0]["purpose"], llm.calls[0]["priority"]) == ("digest_trial", "daily")
+    assert "новая версия" in llm.calls[0]["system"]
+    assert table_counts(db) == before
+
+
+def test_digest_trial_without_digests_answers_400(client, db):
+    prompt = make_version(db, kind="digest", text="свод")
+    llm = DigestFakeLLM({"stories": []})
+    use_llm(llm)
+
+    response = client.post(f"/prompts/{prompt.id}/trial/digest")
+
+    assert response.status_code == 400
+    assert "Сводок ещё нет" in response.text
+    assert llm.calls == []
+
+
+@pytest.mark.parametrize(
+    "error, text",
+    [
+        (BudgetExceeded("limit"), "Месячный лимит расходов на DeepSeek исчерпан."),
+        (PeakHoursDeferred("peak"), "Сейчас часы пик"),
+        (LLMError("boom"), "Ошибка обращения к DeepSeek: boom"),
+    ],
+)
+def test_digest_trial_gateway_errors_answer_400(client, db, error, text):
+    prompt, channel, posts, digest = digest_trial_setup(db)
+    before = table_counts(db)
+    use_llm(DigestFakeLLM(error))
+
+    response = client.post(f"/prompts/{prompt.id}/trial/digest")
+
+    assert response.status_code == 400
+    assert text in response.text
+    assert table_counts(db) == before
+
+
+def test_digest_trial_unusable_answer_answers_400(client, db):
+    prompt, channel, posts, digest = digest_trial_setup(db)
+    use_llm(DigestFakeLLM({"nope": 1}))
+
+    response = client.post(f"/prompts/{prompt.id}/trial/digest")
+
+    assert response.status_code == 400
+    assert "Не удалось получить сводку от модели" in response.text
+
+
+def test_trial_routes_check_the_prompt_kind(client, db):
+    prompt, channel, posts, digest = digest_trial_setup(db)
+    extraction_prompt = make_version(db, kind="extraction", text="извлечение")
+    llm = DigestFakeLLM({"stories": []})
+    use_llm(llm)
+
+    assert client.post(f"/prompts/{extraction_prompt.id}/trial/digest").status_code == 400
+    assert client.get(f"/prompts/{prompt.id}/trial/estimate").status_code == 400
+    assert run_trial(client, prompt, channel).status_code == 400
+    assert client.post("/prompts/999999/trial/digest").status_code == 404
+    assert llm.calls == []
+
+
+# --- Trial run of profile and draft versions ---
+
+
+def profile_trial_setup(db: Session, with_profile=True):
+    """A channel with two analyzed posts, a saved profile and a not yet active profile version."""
+    prompt = make_version(db, kind="profile", text="Промпт профиля, новая версия")
+    channel = Channel(tg_id=8201, username="ptrial", title="Канал профиля", status="active")
+    db.add(channel)
+    db.flush()
+    posts = []
+    for i in range(2):
+        post = Post(
+            channel_id=channel.id,
+            tg_msg_id=i + 1,
+            date=datetime(2026, 11, 1, tzinfo=UTC) + timedelta(hours=i),
+            text=f"Текст поста {i + 1}",
+            url=f"https://t.me/ptrial/{i + 1}",
+            status="done",
+        )
+        db.add(post)
+        posts.append(post)
+    db.flush()
+    for post in posts:
+        add_current_extraction(db, post)
+    if with_profile:
+        channel.profile = {
+            "stats": {},
+            "answer": {
+                "actual_role": "СТАРАЯ роль",
+                "verdict": "confirmed",
+                "suggested_role": None,
+                "text": "СТАРЫЙ вывод",
+                "strengths": ["старая сила"],
+                "weaknesses": [],
+                "examples": [],
+            },
+            "sample_ids": [],
+            "model": "old-model",
+            "cost_usd": 0.01,
+        }
+        channel.profile_text = "СТАРЫЙ вывод"
+        channel.profile_verdict = "confirmed"
+    db.commit()
+    return prompt, channel, posts
+
+
+def new_profile_answer() -> dict:
+    return {
+        "actual_role": "НОВАЯ роль",
+        "verdict": "partial",
+        "suggested_role": None,
+        "text": "НОВЫЙ вывод",
+        "strengths": ["новая сила"],
+        "weaknesses": ["новая слабость"],
+        "examples": [],
+    }
+
+
+def run_profile_trial(client, prompt, channel):
+    return client.post(f"/prompts/{prompt.id}/trial/profile", data={"channel_id": channel.id})
+
+
+def test_profile_prompt_page_shows_channel_select_and_estimate(client, db):
+    prompt, channel, posts = profile_trial_setup(db)
+    db.add(Channel(tg_id=8202, username="newch", title="Новый канал", status="new"))
+    db.commit()
+
+    page = client.get(f"/prompts/{prompt.id}").text
+
+    assert "Пробный прогон" in page
+    assert f'hx-post="/prompts/{prompt.id}/trial/profile"' in page
+    assert "Канал профиля" in page and "Новый канал" not in page
+    assert "Запустить (≈ $" in page
+    assert "/trial/draft" not in page and "/trial/digest" not in page
+
+
+def test_profile_prompt_page_without_channels_has_no_button(client, db):
+    prompt = make_version(db, kind="profile", text="профиль")
+
+    page = client.get(f"/prompts/{prompt.id}").text
+
+    assert "Нет каналов с профилем или активных." in page
+    assert "/trial/profile" not in page
+
+
+def test_profile_trial_shows_old_and_new_and_changes_nothing(client, db):
+    prompt, channel, posts = profile_trial_setup(db)
+    before = table_counts(db)
+    old_profile = dict(channel.profile)
+    llm = DigestFakeLLM(new_profile_answer())
+    use_llm(llm)
+
+    response = run_profile_trial(client, prompt, channel)
+
+    assert response.status_code == 200
+    html = response.text
+    assert "Текущий профиль" in html and "Новая версия" in html
+    assert "СТАРЫЙ вывод" in html and "СТАРАЯ роль" in html and "старая сила" in html
+    assert "НОВЫЙ вывод" in html and "НОВАЯ роль" in html and "новая слабость" in html
+    assert "роль подтверждается частично" in html
+    assert "профиль канала не изменён" in html
+    assert "<b>$0.0200</b>" in html
+    assert len(llm.calls) == 1
+    assert (llm.calls[0]["purpose"], llm.calls[0]["priority"]) == ("profile_trial", "daily")
+    assert "новая версия" in llm.calls[0]["system"]
+    assert table_counts(db) == before
+    db.expire_all()
+    assert db.get(Channel, channel.id).profile == old_profile
+    assert db.get(Channel, channel.id).profile_text == "СТАРЫЙ вывод"
+
+
+def test_profile_trial_channel_without_profile(client, db):
+    prompt, channel, posts = profile_trial_setup(db, with_profile=False)
+    use_llm(DigestFakeLLM(new_profile_answer()))
+
+    response = run_profile_trial(client, prompt, channel)
+
+    assert response.status_code == 200
+    assert "Профиля ещё нет." in response.text and "НОВЫЙ вывод" in response.text
+    db.expire_all()
+    assert db.get(Channel, channel.id).profile is None
+
+
+def test_profile_trial_old_profile_with_error_is_shown(client, db):
+    prompt, channel, posts = profile_trial_setup(db, with_profile=False)
+    channel.profile = {"stats": {}, "answer": None, "error": "СТАРАЯ ошибка модели"}
+    db.commit()
+    use_llm(DigestFakeLLM(new_profile_answer()))
+
+    response = run_profile_trial(client, prompt, channel)
+
+    assert response.status_code == 200
+    assert "СТАРАЯ ошибка модели" in response.text and "НОВЫЙ вывод" in response.text
+
+
+def test_profile_trial_without_channel_answers_400(client, db):
+    prompt, channel, posts = profile_trial_setup(db)
+    llm = DigestFakeLLM(new_profile_answer())
+    use_llm(llm)
+
+    no_param = client.post(f"/prompts/{prompt.id}/trial/profile")
+    unknown = client.post(f"/prompts/{prompt.id}/trial/profile", data={"channel_id": 999999})
+
+    assert no_param.status_code == 400 and "Выберите канал." in no_param.text
+    assert unknown.status_code == 400 and "Выберите канал." in unknown.text
+    assert llm.calls == []
+
+
+def test_profile_trial_no_channels_at_all_answers_400(client, db):
+    prompt = make_version(db, kind="profile", text="профиль")
+    use_llm(DigestFakeLLM(new_profile_answer()))
+
+    response = client.post(f"/prompts/{prompt.id}/trial/profile")
+
+    assert response.status_code == 400 and "Нет каналов." in response.text
+
+
+def test_profile_trial_channel_without_analyzed_posts_answers_400(client, db):
+    prompt, channel, posts = profile_trial_setup(db)
+    for post in posts:
+        post.status = "new"
+    db.commit()
+    llm = DigestFakeLLM(new_profile_answer())
+    use_llm(llm)
+
+    response = run_profile_trial(client, prompt, channel)
+
+    assert response.status_code == 400
+    assert "нет разобранных постов" in response.text
+    assert llm.calls == []
+
+
+@pytest.mark.parametrize(
+    "error, text",
+    [
+        (BudgetExceeded("limit"), "Месячный лимит расходов на DeepSeek исчерпан."),
+        (PeakHoursDeferred("peak"), "Сейчас часы пик"),
+        (LLMRejected("отказ"), "Ошибка обращения к DeepSeek: отказ"),
+        (LLMError("boom"), "Ошибка обращения к DeepSeek: boom"),
+    ],
+)
+def test_profile_trial_gateway_errors_answer_400(client, db, error, text):
+    prompt, channel, posts = profile_trial_setup(db)
+    before = table_counts(db)
+    use_llm(DigestFakeLLM(error))
+
+    response = run_profile_trial(client, prompt, channel)
+
+    assert response.status_code == 400
+    assert text in response.text
+    assert table_counts(db) == before
+
+
+def test_profile_trial_unusable_answer_answers_400(client, db):
+    prompt, channel, posts = profile_trial_setup(db)
+    use_llm(DigestFakeLLM({"nothing": 1}))
+
+    response = run_profile_trial(client, prompt, channel)
+
+    assert response.status_code == 400
+    assert "Модель ответила неверно" in response.text
+    db.expire_all()
+    assert db.get(Channel, channel.id).profile["answer"]["text"] == "СТАРЫЙ вывод"
+
+
+def add_draft(db: Session, digest: Digest, story_key="old-story", text="СТАРЫЙ черновик"):
+    draft = Draft(digest_id=digest.id, story_key=story_key, text=text, status="approved")
+    db.add(draft)
+    db.commit()
+    return draft
+
+
+def run_draft_trial(client, prompt, story_key="old-story"):
+    return client.post(f"/prompts/{prompt.id}/trial/draft", data={"story_key": story_key})
+
+
+def test_draft_prompt_page_shows_story_select_and_estimate(client, db):
+    digest_prompt, channel, posts, digest = digest_trial_setup(db)
+    prompt = make_version(db, kind="draft", text="Промпт черновика")
+
+    page = client.get(f"/prompts/{prompt.id}").text
+
+    assert "Пробный прогон" in page
+    assert f'hx-post="/prompts/{prompt.id}/trial/draft"' in page
+    assert '<option value="old-story"' in page and "СТАРЫЙ сюжет" in page
+    assert "Запустить (≈ $" in page
+    assert "/trial/profile" not in page and "/trial/digest" not in page
+
+
+def test_draft_prompt_page_without_digests_has_no_button(client, db):
+    prompt = make_version(db, kind="draft", text="Промпт черновика")
+
+    page = client.get(f"/prompts/{prompt.id}").text
+
+    assert "Сводок ещё нет." in page
+    assert "/trial/draft" not in page
+
+
+def test_draft_trial_shows_last_draft_and_new_text_and_writes_nothing(client, db):
+    digest_prompt, channel, posts, digest = digest_trial_setup(db)
+    add_draft(db, digest, text="СТАРЫЙ черновик первый")
+    add_draft(db, digest, text="СТАРЫЙ черновик последний")
+    add_draft(db, digest, story_key="other-story", text="ЧУЖОЙ черновик")
+    prompt = make_version(db, kind="draft", text="Промпт черновика, новая версия")
+    before = table_counts(db)
+    llm = DigestFakeLLM({"text": "НОВЫЙ текст поста"})
+    use_llm(llm)
+
+    response = run_draft_trial(client, prompt)
+
+    assert response.status_code == 200
+    html = response.text
+    assert "Последний черновик этого сюжета" in html and "Новая версия" in html
+    assert "СТАРЫЙ черновик последний" in html and "одобрен" in html
+    assert "СТАРЫЙ черновик первый" not in html and "ЧУЖОЙ черновик" not in html
+    assert "НОВЫЙ текст поста" in html
+    assert len(llm.calls) == 1
+    assert (llm.calls[0]["purpose"], llm.calls[0]["priority"]) == ("draft_trial", "daily")
+    assert "новая версия" in llm.calls[0]["system"]
+    assert table_counts(db) == before
+
+
+def test_draft_trial_story_without_draft(client, db):
+    digest_prompt, channel, posts, digest = digest_trial_setup(db)
+    prompt = make_version(db, kind="draft", text="Промпт черновика")
+    use_llm(DigestFakeLLM({"text": "НОВЫЙ текст поста"}))
+
+    response = run_draft_trial(client, prompt)
+
+    assert response.status_code == 200
+    assert "Черновиков по этому сюжету ещё нет." in response.text
+    assert "НОВЫЙ текст поста" in response.text
+
+
+def test_draft_trial_without_digests_answers_400(client, db):
+    prompt = make_version(db, kind="draft", text="Промпт черновика")
+    llm = DigestFakeLLM({"text": "x"})
+    use_llm(llm)
+
+    response = run_draft_trial(client, prompt)
+
+    assert response.status_code == 400
+    assert "Сводок ещё нет" in response.text
+    assert llm.calls == []
+
+
+def test_draft_trial_bad_story_answers_400(client, db):
+    digest_prompt, channel, posts, digest = digest_trial_setup(db)
+    prompt = make_version(db, kind="draft", text="Промпт черновика")
+    llm = DigestFakeLLM({"text": "x"})
+    use_llm(llm)
+
+    unknown = run_draft_trial(client, prompt, "no-such-story")
+    empty = run_draft_trial(client, prompt, "")
+
+    assert unknown.status_code == 400 and "нет сюжета с ключом «no-such-story»" in unknown.text
+    assert empty.status_code == 400 and "Выберите сюжет." in empty.text
+    assert llm.calls == []
+
+
+@pytest.mark.parametrize(
+    "error, text",
+    [
+        (BudgetExceeded("limit"), "Месячный лимит расходов на DeepSeek исчерпан."),
+        (PeakHoursDeferred("peak"), "Сейчас часы пик"),
+        (LLMError("boom"), "Ошибка обращения к DeepSeek: boom"),
+    ],
+)
+def test_draft_trial_gateway_errors_answer_400(client, db, error, text):
+    digest_prompt, channel, posts, digest = digest_trial_setup(db)
+    prompt = make_version(db, kind="draft", text="Промпт черновика")
+    before = table_counts(db)
+    use_llm(DigestFakeLLM(error))
+
+    response = run_draft_trial(client, prompt)
+
+    assert response.status_code == 400
+    assert text in response.text
+    assert table_counts(db) == before
+
+
+def test_draft_trial_unusable_answer_answers_400(client, db):
+    digest_prompt, channel, posts, digest = digest_trial_setup(db)
+    prompt = make_version(db, kind="draft", text="Промпт черновика")
+    use_llm(DigestFakeLLM({"nope": 1}))
+
+    response = run_draft_trial(client, prompt)
+
+    assert response.status_code == 400
+    assert "Не удалось получить черновик от модели" in response.text
+
+
+def test_profile_and_draft_trial_routes_check_the_prompt_kind(client, db):
+    digest_prompt, channel, posts, digest = digest_trial_setup(db)
+    profile_prompt = make_version(db, kind="profile", text="профиль")
+    draft_prompt = make_version(db, kind="draft", text="черновик")
+    llm = DigestFakeLLM({"text": "x"})
+    use_llm(llm)
+
+    assert run_profile_trial(client, draft_prompt, channel).status_code == 400
+    assert run_profile_trial(client, digest_prompt, channel).status_code == 400
+    assert run_draft_trial(client, profile_prompt).status_code == 400
+    assert run_draft_trial(client, digest_prompt).status_code == 400
+    assert client.post(f"/prompts/{profile_prompt.id}/trial/digest").status_code == 400
+    assert client.post("/prompts/999999/trial/profile").status_code == 404
+    assert client.post("/prompts/999999/trial/draft").status_code == 404
     assert llm.calls == []

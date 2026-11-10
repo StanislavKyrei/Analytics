@@ -10,6 +10,9 @@
   <span id="build-wait" class="htmx-indicator">идёт построение…</span>
 </form>
 <div id="build-result"></div>
+{% if last_error %}
+<p class="status fail">Последняя попытка автоматической сводки не удалась: {{ last_error }}</p>
+{% endif %}
 
 {% if digest is none %}
 <p>Сводок пока нет. Первая будет построена по расписанию

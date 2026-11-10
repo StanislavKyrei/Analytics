@@ -586,6 +586,24 @@ def test_forecasts_only_current_extractions(db):
     rows = forecasts(db, ch.id, now=NOW)
     assert [r["id"] for r in rows] == [current.id]
     assert rows[0]["text"] == "Новый"
+    assert rows[0]["from_previous"] is False
+
+
+def test_forecasts_with_outcome_from_replaced_extraction_are_visible(db):
+    ch = make_channel(db, 9322)
+    post = make_post(db, ch, 1)
+    old = add_extraction(db, post, is_current=False)
+    new = add_extraction(db, post)
+    resolved = add_forecast(db, post, old, "c1", date(2026, 1, 1), outcome="yes", text="Исход")
+    add_forecast(db, post, old, "c2", date(2026, 1, 1), text="Без исхода")
+    current = add_forecast(db, post, new, "c1", date(2026, 1, 1), text="Новый")
+
+    rows = {r["id"]: r for r in forecasts(db, ch.id, now=NOW)}
+    assert set(rows) == {resolved.id, current.id}
+    assert rows[resolved.id]["from_previous"] is True
+    assert rows[current.id]["from_previous"] is False
+    assert [r["id"] for r in forecasts(db, ch.id, "resolved", now=NOW)] == [resolved.id]
+    assert [r["id"] for r in forecasts(db, ch.id, "due", now=NOW)] == [current.id]
 
 
 def test_forecasts_channel_filter_and_limit(db):

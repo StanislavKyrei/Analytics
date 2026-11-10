@@ -10,7 +10,7 @@
   <thead>
     <tr>
       <th>Название</th><th>@username</th><th>Роль</th><th>Статус</th>
-      <th class="num">Постов</th><th class="num">Разбор</th><th>Последний опрос</th><th></th>
+      <th class="num">Постов</th><th class="num">Разбор</th><th class="num">Расход</th><th>Последний опрос</th><th></th>
     </tr>
   </thead>
   <tbody>
@@ -23,6 +23,7 @@
       <td>{% if ch.status == "review" %}<a href="/channels/{{ ch.id }}">{{ status_label(ch.status) }}</a>{% elif ch.status == "new" and ch.analyze_only %}{{ status_label(ch.status) }} (быстрый анализ){% else %}{{ status_label(ch.status) }}{% endif %}{% if ch.status == "rejected" and ch.error %}<br><span class="hint">{{ ch.error }}</span>{% endif %}</td>
       <td class="num">{{ item.posts }}</td>
       <td class="num">{% if item.progress is none %}—{% else %}{{ item.progress }}%{% endif %}</td>
+      <td class="num" title="Всего: {{ item.cost_total|usd }}">{{ item.cost_month|usd }}</td>
       <td>{{ ch.last_polled_at|local_dt }}</td>
       <td>
         {% if ch.status in ("backfill", "active") %}
@@ -37,7 +38,7 @@
       </td>
     </tr>
   {% else %}
-    <tr><td colspan="8">Каналов пока нет. Добавьте первый ниже.</td></tr>
+    <tr><td colspan="9">Каналов пока нет. Добавьте первый ниже.</td></tr>
   {% endfor %}
   </tbody>
 </table>

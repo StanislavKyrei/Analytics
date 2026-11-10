@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from core.config import get_settings
 from core.db.models import LlmUsage
 from core.db.settings import get_setting
-from core.llm_gateway.errors import LLMBadResponse, LLMError
+from core.llm_gateway.errors import LLMAuthError, LLMBadResponse, LLMError, LLMRejected
 from core.llm_gateway.pricing import call_cost, check_budget, is_peak
 from core.llm_gateway.stats import month_spent
 
@@ -138,7 +138,8 @@ def call_llm(
 
     Raises BudgetExceeded / PeakHoursDeferred (nothing is called or recorded),
     LLMBadResponse (answer is unusable; usage is recorded), LLMError (no key,
-    retries exhausted or non-retryable API error; a failed row is recorded).
+    retries exhausted or other API error; a failed row is recorded), and its subclasses
+    LLMRejected (HTTP 4xx except 401/403/429) and LLMAuthError (401/403); neither is retried.
     The thinking mode of the model is ON by default, so it is always set explicitly.
     """
     now = now or datetime.now(UTC)
@@ -198,6 +199,28 @@ def call_llm(
             pause = pauses.pop(0)
             log.warning("LLM call failed (%s), retry in %s s: %s", purpose, pause, exc)
             sleep(pause)
+        except openai.APIStatusError as exc:
+            code = exc.status_code
+            if code in (401, 403):
+                # The API text may contain a part of the key: keep it out of logs and records.
+                log.error("LLM key rejected (%s): HTTP %s", purpose, code)
+                _record(
+                    session,
+                    tokens=empty,
+                    cost=0.0,
+                    ok=False,
+                    error=f"LLMAuthError: HTTP {code}",
+                    **record,
+                )
+                raise LLMAuthError(f"Ключ DeepSeek не принят (HTTP {code})") from exc
+            if 400 <= code < 500:
+                text = str(exc.message or exc.body or "")[:500]
+                log.error("LLM request rejected (%s): HTTP %s: %s", purpose, code, text)
+                _record_failure(exc)
+                raise LLMRejected(f"Запрос отклонён DeepSeek (HTTP {code}): {text}") from exc
+            log.error("LLM call failed (%s): %s", purpose, exc)
+            _record_failure(exc)
+            raise LLMError(f"Ошибка LLM: {exc}") from exc
         except openai.OpenAIError as exc:
             log.error("LLM call failed (%s): %s", purpose, exc)
             _record_failure(exc)

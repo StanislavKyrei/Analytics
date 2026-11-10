@@ -15,7 +15,7 @@ from core.db.settings import set_setting
 from core.llm_gateway import BudgetExceeded, LLMError, LLMResult, PeakHoursDeferred
 from web.app import app
 from web.deps import get_app_settings, get_llm, get_session
-from web.routes.channels import progress_percent
+from web.routes.channels import channel_costs, progress_percent
 from web.templating import budget_banner, clip, local_dt, status_label, usd
 
 SETTINGS = Settings(
@@ -168,6 +168,82 @@ def test_list_shows_channels_counts_progress_and_local_time(client, db):
     }
     assert '<td class="num">3</td>' in rows["Канал 1"]
     assert '<td class="num">1</td>' in rows["Канал 2"]
+
+
+def test_channel_costs_month_and_total_per_channel(db):
+    now = datetime(2026, 5, 15, 12, tzinfo=UTC)
+    a, b, c = make_channel(db, 1), make_channel(db, 2), make_channel(db, 3)
+    add_extraction(
+        db, make_post(db, a, 1), cost_usd=0.5, created_at=datetime(2026, 4, 30, 23, tzinfo=UTC)
+    )
+    add_extraction(
+        db, make_post(db, a, 2), cost_usd=0.25, created_at=datetime(2026, 5, 1, tzinfo=UTC)
+    )
+    add_extraction(
+        db, make_post(db, a, 3), cost_usd=0.125, created_at=datetime(2026, 5, 10, tzinfo=UTC)
+    )
+    add_extraction(
+        db, make_post(db, b, 1), cost_usd=2.0, created_at=datetime(2026, 3, 1, tzinfo=UTC)
+    )
+    add_extraction(
+        db, make_post(db, b, 2), cost_usd=1.0, created_at=datetime(2026, 5, 2, tzinfo=UTC)
+    )
+    make_post(db, c, 1)
+
+    costs = channel_costs(db, now)
+
+    assert costs[a.id] == (0.375, 0.875)
+    assert costs[b.id] == (1.0, 3.0)
+    assert c.id not in costs
+
+
+def test_channel_costs_month_is_zero_when_only_old_extractions(db):
+    ch = make_channel(db, 1)
+    old = datetime(2026, 1, 5, tzinfo=UTC)
+    add_extraction(db, make_post(db, ch, 1), cost_usd=0.4, created_at=old)
+
+    assert channel_costs(db, datetime(2026, 5, 15, tzinfo=UTC)) == {ch.id: (0.0, 0.4)}
+
+
+def test_list_shows_cost_month_with_total_in_hint(client, db):
+    now = datetime.now(UTC)
+    a, b = make_channel(db, 1), make_channel(db, 2)
+    make_channel(db, 3)  # no extractions
+    long_ago = now - timedelta(days=100)
+    add_extraction(db, make_post(db, a, 1), cost_usd=0.25, created_at=long_ago)
+    add_extraction(db, make_post(db, a, 2), cost_usd=0.5, created_at=now)
+    add_extraction(db, make_post(db, b, 1), cost_usd=3.0, created_at=long_ago)
+    add_extraction(db, make_post(db, b, 2), cost_usd=0.001, created_at=now)
+
+    html = client.get("/channels").text
+
+    rows = {
+        row.split("</a>")[0].split(">")[-1]: row for row in html.split("<tr>")[1:] if "<a " in row
+    }
+    assert '<th class="num">Расход</th>' in html
+    assert '<td class="num" title="Всего: $0.7500">$0.5000</td>' in rows["Канал 1"]
+    assert '<td class="num" title="Всего: $3.00">$0.0010</td>' in rows["Канал 2"]
+    assert '<td class="num" title="Всего: $0.0000">$0.0000</td>' in rows["Канал 3"]
+
+
+def test_list_costs_use_one_query_for_all_channels(client, db):
+    from sqlalchemy import event
+
+    for n in range(1, 5):
+        add_extraction(db, make_post(db, make_channel(db, n), 1), cost_usd=0.1)
+    statements: list[str] = []
+
+    def record(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    engine = db.get_bind()
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        assert client.get("/channels").status_code == 200
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+    assert sum("sum(extractions.cost_usd)" in s for s in statements) == 1
 
 
 def test_list_empty_and_role_options(client):
@@ -677,6 +753,63 @@ def test_review_author_input_wins_over_suggestion(client, db):
     assert '<option value="Новости" selected>' in html and "Мой интерес" in html
 
 
+ERROR_MARK = {
+    "error": "Модель ответила неверно дважды: не JSON",
+    "failed_at": "2026-11-01T10:00:00+00:00",
+}
+
+
+def test_review_page_shows_error_time_and_retry_button(client, db):
+    ch = make_review(db, suggestion=ERROR_MARK)
+
+    page = client.get(f"/channels/{ch.id}").text
+    fragment = client.get(f"/channels/{ch.id}/review").text
+
+    for html in (page, fragment):
+        assert "Модель ответила неверно дважды: не JSON" in html
+        assert "01.11.2026 14:00" in html  # Asia/Tbilisi
+        assert f'hx-post="/channels/{ch.id}/quick/retry"' in html and "Повторить анализ" in html
+        assert "every 5s" not in html and "Анализ…" not in html
+        assert 'name="months"' in html  # the author can still decide without advice
+        assert "Темы (по мнению модели)" not in html
+
+
+def test_quick_retry_clears_mark_and_keeps_rest(client, db):
+    ch = make_review(db, suggestion=ERROR_MARK)
+
+    response = client.post(f"/channels/{ch.id}/quick/retry")
+
+    assert response.status_code == 200
+    assert "Анализ…" in response.text and "Повторить анализ" not in response.text
+    db.expire_all()
+    ch = db.get(Channel, ch.id)
+    assert ch.quick["suggestion"] is None
+    assert ch.quick["counts"] == COUNTS and ch.quick["sample"] == ["пост"]
+
+
+def test_quick_retry_not_in_review_is_400(client, db):
+    ch = make_channel(db, 1, status="active", quick={"suggestion": ERROR_MARK})
+
+    response = client.post(f"/channels/{ch.id}/quick/retry")
+
+    assert response.status_code == 400
+    db.expire_all()
+    assert db.get(Channel, ch.id).quick["suggestion"] == ERROR_MARK
+    assert client.post("/channels/99999/quick/retry").status_code == 404
+
+
+def test_approve_and_reject_work_with_error_mark(client, db):
+    ch = make_review(db, suggestion=ERROR_MARK)
+
+    approve = client.post(f"/channels/{ch.id}/approve", data={"months": "3", "role": ""})
+
+    assert approve.status_code == 303
+    db.expire_all()
+    assert db.get(Channel, ch.id).status == "backfill"
+    other = make_channel(db, 2, status="review", quick={"counts": COUNTS, "suggestion": ERROR_MARK})
+    assert client.post(f"/channels/{other.id}/reject").status_code == 303
+
+
 def test_period_options_estimate_uses_average_price(db):
     from web.routes.channels import period_options
 
@@ -1170,3 +1303,183 @@ def test_set_role_outside_list_is_400(client, profile_ready, role):
 def test_profile_actions_404(client, profile_ready, action):
     use_llm(FakeLLM())
     assert client.post(f"/channels/9999/profile/{action}").status_code == 404
+
+
+# --- posts with error: reason in the feed and the retry button ---
+
+
+def make_error_posts(db: Session, ch: Channel, count: int) -> None:
+    for n in range(1, count + 1):
+        make_post(db, ch, n, status="error", error=f"Причина сбоя {n}")
+
+
+def test_channel_page_shows_retry_button_with_count(client, db):
+    ch = make_channel(db, 1)
+    make_error_posts(db, ch, 3)
+    make_post(db, ch, 10, status="done")
+
+    text = client.get(f"/channels/{ch.id}").text
+
+    assert "Повторить посты с ошибкой (3)" in text
+    assert f'hx-post="/channels/{ch.id}/retry-errors"' in text
+
+
+def test_channel_page_without_errors_has_no_retry_button(client, db):
+    ch = make_channel(db, 1)
+    make_post(db, ch, 1, status="done")
+
+    assert "Повторить посты с ошибкой" not in client.get(f"/channels/{ch.id}").text
+
+
+def test_retry_errors_counts_only_own_channel(client, db):
+    ch = make_channel(db, 1)
+    other = make_channel(db, 2)
+    make_error_posts(db, ch, 1)
+    make_error_posts(db, other, 5)
+
+    assert "Повторить посты с ошибкой (1)" in client.get(f"/channels/{ch.id}").text
+
+
+def test_post_in_feed_shows_error_reason(client, db):
+    ch = make_channel(db, 1)
+    make_post(db, ch, 1, status="error", error="Запрос отклонён DeepSeek (HTTP 400): плохо")
+    make_post(db, ch, 2, status="done")
+
+    for url in (f"/channels/{ch.id}", f"/channels/{ch.id}/posts"):
+        text = client.get(url).text
+        assert "ошибка" in text
+        assert "Запрос отклонён DeepSeek (HTTP 400): плохо" in text
+
+
+def test_retry_errors_requeues_posts_and_clears_reason(client, db):
+    ch = make_channel(db, 1)
+    other = make_channel(db, 2)
+    make_error_posts(db, ch, 2)
+    foreign = make_post(db, other, 1, status="error", error="чужая")
+    done = make_post(db, ch, 10, status="done")
+
+    response = client.post(f"/channels/{ch.id}/retry-errors")
+
+    assert response.status_code == 200
+    assert "2 поста поставлены в очередь" in response.text
+    assert "Повторить посты с ошибкой" not in response.text
+    db.expire_all()
+    mine = db.scalars(select(Post).where(Post.channel_id == ch.id, Post.id != done.id)).all()
+    assert {p.status for p in mine} == {"new"} and {p.error for p in mine} == {None}
+    assert db.get(Post, done.id).status == "done"
+    assert db.get(Post, foreign.id).status == "error" and db.get(Post, foreign.id).error == "чужая"
+
+
+@pytest.mark.parametrize(
+    ("count", "phrase"),
+    [(1, "1 пост поставлен"), (5, "5 постов поставлены"), (21, "21 пост поставлен")],
+)
+def test_retry_errors_message_plural(client, db, count, phrase):
+    ch = make_channel(db, 1)
+    make_error_posts(db, ch, count)
+
+    assert phrase in client.post(f"/channels/{ch.id}/retry-errors").text
+
+
+def test_retry_errors_without_errors_says_so(client, db):
+    ch = make_channel(db, 1)
+
+    response = client.post(f"/channels/{ch.id}/retry-errors")
+
+    assert response.status_code == 200 and "Постов с ошибкой нет." in response.text
+
+
+def test_retry_errors_unknown_channel_404(client):
+    assert client.post("/channels/9999/retry-errors").status_code == 404
+
+
+# --- channel card ---
+
+
+def card_setup(db: Session) -> Channel:
+    set_setting(db, "roles", ["Аналитик", "Новости"])
+    set_setting(db, "schools", ["Реалисты"])
+    db.commit()
+    return make_channel(db, role_main="Новости", purpose="old")
+
+
+def card_form(**kw) -> dict:
+    return {
+        "role_main": "Аналитик",
+        "role_extra": "Новости",
+        "purpose": " цель ",
+        "side": "запад",
+        "school": "Реалисты",
+    } | kw
+
+
+def test_channel_page_shows_card_form(client, db):
+    ch = card_setup(db)
+
+    html = client.get(f"/channels/{ch.id}").text
+
+    assert f'hx-post="/channels/{ch.id}/card"' in html
+    assert '<option value="Новости" selected>' in html
+    assert '<option value="Реалисты"' in html and 'value="old"' in html
+
+
+def test_card_save_stores_values_and_answers_with_card(client, db):
+    ch = card_setup(db)
+
+    response = client.post(f"/channels/{ch.id}/card", data=card_form())
+
+    assert response.status_code == 200
+    assert "Сохранено" in response.text and 'id="channel-card"' in response.text
+    db.refresh(ch)
+    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school) == (
+        "Аналитик",
+        "Новости",
+        "цель",
+        "запад",
+        "Реалисты",
+    )
+
+
+def test_card_save_empty_fields_become_null(client, db):
+    ch = card_setup(db)
+    ch.side = "x"
+    db.commit()
+
+    response = client.post(
+        f"/channels/{ch.id}/card",
+        data=card_form(role_main="", role_extra="", purpose="", side="", school=""),
+    )
+
+    assert response.status_code == 200
+    db.refresh(ch)
+    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school) == (None,) * 5
+
+
+@pytest.mark.parametrize(
+    ("field", "text"),
+    [
+        ("role_main", "Основной роли нет в настройках"),
+        ("role_extra", "Дополнительной роли нет в настройках"),
+        ("school", "Такой школы нет в настройках"),
+    ],
+)
+def test_card_save_unknown_value_is_400_and_changes_nothing(client, db, field, text):
+    ch = card_setup(db)
+
+    response = client.post(f"/channels/{ch.id}/card", data=card_form(**{field: "Чужая"}))
+
+    assert response.status_code == 400
+    assert text in response.text and "Сохранено" not in response.text
+    assert 'value=" цель "' in response.text  # the typed values stay in the form
+    db.refresh(ch)
+    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school) == (
+        "Новости",
+        None,
+        "old",
+        None,
+        None,
+    )
+
+
+def test_card_save_unknown_channel_is_404(client):
+    assert client.post("/channels/9999/card", data=card_form()).status_code == 404

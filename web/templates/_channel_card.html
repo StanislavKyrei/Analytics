@@ -1,0 +1,40 @@
+<div id="channel-card">
+{% if message %}<p class="status ok">{{ message }}</p>{% endif %}
+{% if error %}<p class="status error">{{ error }}</p>{% endif %}
+<form hx-post="/channels/{{ ch.id }}/card" hx-target="#channel-card" hx-swap="outerHTML">
+  <dl class="info">
+    <dt><label for="card-role-main">Основная роль</label></dt>
+    <dd>
+      <select id="card-role-main" name="role_main">
+        <option value="">—</option>
+        {% for value, label in options.role_main %}
+        <option value="{{ value }}"{% if value == form.role_main %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </dd>
+    <dt><label for="card-role-extra">Дополнительная роль</label></dt>
+    <dd>
+      <select id="card-role-extra" name="role_extra">
+        <option value="">—</option>
+        {% for value, label in options.role_extra %}
+        <option value="{{ value }}"{% if value == form.role_extra %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </dd>
+    <dt><label for="card-purpose">Цель</label></dt>
+    <dd><input type="text" id="card-purpose" name="purpose" value="{{ form.purpose }}" maxlength="{{ text_max }}"></dd>
+    <dt><label for="card-side">Сторона</label></dt>
+    <dd><input type="text" id="card-side" name="side" value="{{ form.side }}" maxlength="{{ text_max }}"></dd>
+    <dt><label for="card-school">Школа</label></dt>
+    <dd>
+      <select id="card-school" name="school">
+        <option value="">—</option>
+        {% for value, label in options.school %}
+        <option value="{{ value }}"{% if value == form.school %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </dd>
+  </dl>
+  <button type="submit">Сохранить</button>
+</form>
+</div>

@@ -1,0 +1,69 @@
+{# Trial run of a profile version. view: "form" (whole block) or "result". #}
+{% macro profile_column(v) %}
+{% if v is none %}
+<p class="meta">Профиля ещё нет.</p>
+{% else %}
+{% if v.error %}<p class="status fail">Вывод модели не получен: {{ v.error }}</p>{% endif %}
+{% if v.has_answer %}
+<p>
+  {% if v.verdict_label %}<b>{{ v.verdict_label }}</b>{% endif %}
+  {% if v.suggested_role %}· предложенная роль: {{ v.suggested_role }}{% endif %}
+</p>
+{% if v.actual_role %}<p>Фактическая роль: {{ v.actual_role }}</p>{% endif %}
+{% if v.text %}<p class="text">{{ v.text }}</p>{% endif %}
+{% if v.strengths %}
+<p>Сильные стороны:</p>
+<ul>{% for s in v.strengths %}<li>{{ s }}</li>{% endfor %}</ul>
+{% endif %}
+{% if v.weaknesses %}
+<p>Слабые стороны:</p>
+<ul>{% for s in v.weaknesses %}<li>{{ s }}</li>{% endfor %}</ul>
+{% endif %}
+{% elif not v.error %}
+<p class="meta">Вывода модели нет (нет разобранных постов), только статистика.</p>
+{% endif %}
+{% endif %}
+{% endmacro %}
+
+{% if view == "form" %}
+<div id="profile-trial">
+  <p class="meta">Версия строит профиль выбранного канала без сохранения: профиль канала не
+    меняется, в базу ничего не пишется (кроме учёта расхода), это платный вызов DeepSeek.</p>
+  {% if not channels %}
+  <p class="meta">Нет каналов с профилем или активных.</p>
+  {% else %}
+  <form hx-post="/prompts/{{ prompt.id }}/trial/profile" hx-target="#profile-trial-result" hx-swap="innerHTML"
+        hx-indicator="#profile-trial-wait" hx-disabled-elt="find button">
+    <label>Канал
+      <select name="channel_id">
+        {% for c in channels %}
+        <option value="{{ c.id }}"{% if c.id == channel_id %} selected{% endif %}>{{ c.title or c.username or c.id }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button type="submit">Запустить (≈ {{ estimate|usd }})</button>
+    <span id="profile-trial-wait" class="htmx-indicator">идёт прогон…</span>
+  </form>
+  {% endif %}
+  <div id="profile-trial-result"></div>
+</div>
+{% else %}
+{% if error %}
+<p class="status fail">{{ error }}</p>
+{% else %}
+<p class="meta">Канал: {{ channel_name }} · цена прогона: <b>{{ cost|usd }}</b>
+  · профиль канала не изменён</p>
+<table>
+  <thead><tr>
+    <th>Текущий профиль</th>
+    <th>Новая версия</th>
+  </tr></thead>
+  <tbody>
+    <tr>
+      <td>{{ profile_column(old) }}</td>
+      <td>{{ profile_column(new) }}</td>
+    </tr>
+  </tbody>
+</table>
+{% endif %}
+{% endif %}

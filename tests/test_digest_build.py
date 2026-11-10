@@ -2,9 +2,18 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
-from core.db.models import Channel, Digest, Extraction, Post, Prompt, PromptSnapshot
+from core.db.base import Base
+from core.db.models import (
+    Channel,
+    Digest,
+    Extraction,
+    LlmUsage,
+    Post,
+    Prompt,
+    PromptSnapshot,
+)
 from core.digest.build import (
     DigestFailed,
     DigestResponse,
@@ -12,7 +21,9 @@ from core.digest.build import (
     build_digest,
     estimate_input_posts,
     parse_digest,
+    trial_digest,
 )
+from core.digest.input import MAX_POSTS
 from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMResult, PeakHoursDeferred
 
 NOW = datetime(2026, 11, 2, 8, 0, tzinfo=UTC)
@@ -49,16 +60,16 @@ def _channel(db):
     return channel
 
 
-def _post(db, channel, hours_ago, status="done"):
-    """A post with a current extraction, published `hours_ago` hours before NOW."""
+def _post(db, channel, hours_ago, status="done", **kwargs):
+    """A post with a current extraction, published and collected `hours_ago` hours before NOW.
+
+    `created_at=...` (and other Post fields) can be overridden by keyword.
+    """
     _counter["n"] += 1
-    post = Post(
-        channel_id=channel.id,
-        tg_msg_id=_counter["n"],
-        date=NOW - timedelta(hours=hours_ago),
-        text="text",
-        status=status,
-    )
+    when = NOW - timedelta(hours=hours_ago)
+    fields = {"date": when, "created_at": when, "status": status}
+    fields.update(kwargs)
+    post = Post(channel_id=channel.id, tg_msg_id=_counter["n"], text="text", **fields)
     db.add(post)
     db.flush()
     if db.get(PromptSnapshot, "digest-build-test") is None:
@@ -90,8 +101,9 @@ def _pos(channel, posts, text="текст"):
 def test_empty_period_makes_no_call(db):
     _prompt(db)
     channel = _channel(db)
-    _post(db, channel, hours_ago=30)  # before the default 24 h period
+    _post(db, channel, hours_ago=80)  # collected more than 72 h ago
     _post(db, channel, hours_ago=2, status="new")  # not extracted
+    _post(db, channel, hours_ago=2, is_backfill=True)  # history, not news
     llm = FakeLLM()
 
     assert build_digest(db, NOW, llm=llm) is None
@@ -103,7 +115,7 @@ def test_foreign_post_ids_and_empty_positions_dropped(db):
     _prompt(db)
     c1, c2 = _channel(db), _channel(db)
     p1, p2 = _post(db, c1, 3), _post(db, c2, 2)
-    foreign = _post(db, c1, 40)  # outside of the period: not in the input
+    foreign = _post(db, c1, 80)  # too old: not in the input
     answer = {
         "stories": [
             _story(
@@ -161,6 +173,7 @@ def test_call_arguments_and_saved_fields(db):
 
     digest = build_digest(db, NOW, llm=llm)
 
+    assert db.get(Post, post.id).digest_id == digest.id
     call = llm.calls[0]
     assert call["purpose"] == "digest"
     assert call["priority"] == "daily"
@@ -175,7 +188,7 @@ def test_call_arguments_and_saved_fields(db):
     assert digest.cost_usd == pytest.approx(0.05)
 
 
-def test_period_starts_at_previous_digest(db):
+def test_period_is_for_display_and_waiting_posts_are_selected_by_mark(db):
     _prompt(db)
     channel = _channel(db)
     last_to = NOW - timedelta(hours=6)
@@ -187,25 +200,101 @@ def test_period_starts_at_previous_digest(db):
             content={"stories": []},
         )
     )
-    db.add(
-        Digest(
-            created_at=last_to,
-            period_from=NOW - timedelta(hours=12),
-            period_to=last_to,
-            content={"stories": [{"key": "old-story", "title": "Старый"}]},
-        )
+    last = Digest(
+        created_at=last_to,
+        period_from=NOW - timedelta(hours=12),
+        period_to=last_to,
+        content={"stories": [{"key": "old-story", "title": "Старый"}]},
     )
-    _post(db, channel, 8)  # before the previous digest: not in the period
+    db.add(last)
+    db.flush()
+    already = _post(db, channel, 8, digest_id=last.id)  # taken by the previous digest
+    # Published before the previous digest, collected after it: waits for this one.
+    late = _post(db, channel, 8, created_at=NOW - timedelta(hours=3))
     inside = _post(db, channel, 3)
     llm = FakeLLM({"stories": [_story("s", [_pos(channel, [inside])])]})
 
-    assert estimate_input_posts(db, NOW) == 1
+    assert estimate_input_posts(db, NOW) == 2
     digest = build_digest(db, NOW, llm=llm)
 
     assert digest.period_from == last_to
     sent = json.loads(llm.calls[0]["user"])
-    assert [p["id"] for p in sent["posts"]] == [inside.id]
+    assert sorted(p["id"] for p in sent["posts"]) == sorted([late.id, inside.id])
+    assert already.id not in [p["id"] for p in sent["posts"]]
     assert sent["previous_stories"] == [{"key": "old-story", "title": "Старый"}]
+    assert db.get(Post, already.id).digest_id == last.id
+
+
+def test_selected_posts_are_marked_and_not_taken_twice(db):
+    _prompt(db)
+    channel = _channel(db)
+    p1, p2 = _post(db, channel, 3), _post(db, channel, 2)
+    not_extracted = _post(db, channel, 2, status="new")
+    llm = FakeLLM({"stories": [_story("s", [_pos(channel, [p1])])]})
+
+    digest = build_digest(db, NOW, llm=llm)
+
+    assert db.get(Post, p1.id).digest_id == digest.id
+    assert db.get(Post, p2.id).digest_id == digest.id
+    assert db.get(Post, not_extracted.id).digest_id is None
+    assert estimate_input_posts(db, NOW) == 0
+    assert build_digest(db, NOW + timedelta(hours=1), llm=FakeLLM()) is None
+
+
+def test_posts_cut_by_the_limit_are_marked_too(db):
+    _prompt(db)
+    channel = _channel(db)
+    posts = [_post(db, channel, 40 - i / 100) for i in range(MAX_POSTS + 1)]
+    llm = FakeLLM({"stories": []})
+
+    digest = build_digest(db, NOW, llm=llm)
+
+    sent = json.loads(llm.calls[0]["user"])
+    assert len(sent["posts"]) == MAX_POSTS
+    assert posts[0].id not in [p["id"] for p in sent["posts"]]  # the oldest is cut
+    assert digest.content["input_posts"] == MAX_POSTS
+    marked = db.scalars(select(Post.id).where(Post.digest_id == digest.id)).all()
+    assert sorted(marked) == sorted(p.id for p in posts)  # all 401, the cut one included
+    assert build_digest(db, NOW, llm=FakeLLM()) is None
+
+
+def test_failed_build_does_not_mark_posts(db):
+    _prompt(db)
+    channel = _channel(db)
+    post = _post(db, channel, 3)
+
+    with pytest.raises(DigestFailed):
+        build_digest(db, NOW, llm=FakeLLM({"stories": "x"}, LLMBadResponse("не JSON")))
+
+    assert db.get(Post, post.id).digest_id is None
+    assert estimate_input_posts(db, NOW) == 1
+
+
+def test_save_results_keeps_digest_id_of_a_reextracted_post(db):
+    from core.extraction.run import ExtractionBatch, ExtractionItem, save_results
+
+    _prompt(db)
+    channel = _channel(db)
+    post = _post(db, channel, 3)
+    digest = build_digest(db, NOW, llm=FakeLLM({"stories": [_story("s", [_pos(channel, [post])])]}))
+    assert db.get(Post, post.id).digest_id == digest.id
+
+    item = ExtractionItem(
+        post_id=post.id,
+        data={"summary": "Новый", "claims": []},
+        quote_ok_share=None,
+        skip=False,
+        cost_usd=0.0,
+    )
+    batch = ExtractionBatch(
+        prompt_id=None, prefix="p", snapshot_hash="digest-build-test", model="m", cost_usd=0.0
+    )
+    batch.items.append(item)
+    save_results(db, batch)
+
+    db.expire_all()
+    assert db.get(Post, post.id).digest_id == digest.id
+    assert estimate_input_posts(db, NOW) == 0  # not waiting again
 
 
 def test_retry_after_bad_answer_sums_cost(db):
@@ -306,9 +395,115 @@ def test_parse_digest_rejects_bad_schema(data):
     assert str(info.value)
 
 
-def test_estimate_input_posts_counts_period_without_llm(db):
+def test_estimate_input_posts_equals_posts_of_the_input_without_llm(db):
+    _prompt(db)
     channel = _channel(db)
     _post(db, channel, 3)
     _post(db, channel, 30)
+    _post(db, channel, 80)  # too old
 
-    assert estimate_input_posts(db, NOW) == 1
+    estimate = estimate_input_posts(db, NOW)
+    llm = FakeLLM({"stories": []})
+    build_digest(db, NOW, llm=llm)
+
+    assert estimate == 2
+    assert estimate == len(json.loads(llm.calls[0]["user"])["posts"])
+
+
+class UsageLLM(FakeLLM):
+    """Like FakeLLM, but writes an `llm_usage` row per call, as the gateway does."""
+
+    def __call__(self, session, **kwargs):
+        session.add(
+            LlmUsage(
+                purpose=kwargs["purpose"],
+                priority=kwargs["priority"],
+                model="fake",
+                input_tokens=1,
+                cached_tokens=0,
+                output_tokens=1,
+                cost_usd=self.cost,
+                ok=True,
+                items=kwargs.get("items"),
+            )
+        )
+        session.flush()
+        return super().__call__(session, **kwargs)
+
+
+def _row_counts(db, *, skip=("llm_usage",)):
+    return {
+        name: db.scalar(select(func.count()).select_from(table))
+        for name, table in Base.metadata.tables.items()
+        if name not in skip
+    }
+
+
+def test_trial_digest_without_digests_raises(db):
+    _prompt(db)
+    llm = FakeLLM()
+    with pytest.raises(LookupError, match="Сводок ещё нет"):
+        trial_digest(db, db.scalar(select(Prompt)), llm)
+    assert llm.calls == []
+
+
+def test_trial_digest_uses_posts_of_the_last_digest_and_saves_nothing(db):
+    _prompt(db)
+    channel = _channel(db)
+    p1, p2 = _post(db, channel, 3), _post(db, channel, 2)
+    older = Digest(
+        created_at=NOW - timedelta(hours=5),
+        period_from=NOW - timedelta(hours=29),
+        period_to=NOW - timedelta(hours=5),
+        content={"stories": [{"key": "older", "title": "Прежний"}]},
+    )
+    db.add(older)
+    db.flush()
+    last_digest = build_digest(
+        db, NOW, llm=FakeLLM({"stories": [_story("old", [_pos(channel, [p1, p2])])]})
+    )
+    waiting = _post(db, channel, 1)  # waits for the next digest, must not enter the trial
+    other_prompt = Prompt(kind="digest", version=9002, text="НОВЫЙ ПРОМПТ", is_active=False)
+    db.add(other_prompt)
+    db.flush()
+    before = _row_counts(db)
+    usage_before = db.scalar(select(func.count()).select_from(LlmUsage))
+    llm = UsageLLM(
+        {"stories": [_story("new", [_pos(channel, [p1, waiting]), _pos(channel, [p2])])]}
+    )
+
+    result = trial_digest(db, other_prompt, llm)
+
+    assert [s["key"] for s in result["old"]] == ["old"]
+    assert [s["key"] for s in result["new"]] == ["new"]
+    assert result["new"][0]["positions"][0]["post_ids"] == [p1.id]  # `waiting` is foreign
+    assert result["cost_usd"] == pytest.approx(0.01)
+    assert result["input_posts"] == 2
+    call = llm.calls[0]
+    assert call["purpose"] == "digest_trial"
+    assert call["priority"] == "daily"
+    assert call["system"] == "НОВЫЙ ПРОМПТ"
+    sent = json.loads(call["user"])
+    assert sorted(p["id"] for p in sent["posts"]) == sorted([p1.id, p2.id])
+    assert sent["previous_stories"] == [{"key": "older", "title": "Прежний"}]
+    assert _row_counts(db) == before
+    assert db.get(Post, waiting.id).digest_id is None
+    assert db.get(Post, p1.id).digest_id == last_digest.id
+    assert db.scalar(select(func.count()).select_from(LlmUsage)) == usage_before + 1
+
+
+def test_trial_digest_retries_once_and_fails_like_build(db):
+    _prompt(db)
+    channel = _channel(db)
+    post = _post(db, channel, 3)
+    build_digest(db, NOW, llm=FakeLLM({"stories": [_story("s", [_pos(channel, [post])])]}))
+    prompt = db.scalar(select(Prompt).where(Prompt.kind == "digest"))
+
+    llm = FakeLLM(LLMBadResponse("bad"), {"stories": []}, cost=0.02)
+    assert trial_digest(db, prompt, llm)["new"] == []
+    assert len(llm.calls) == 2
+
+    llm = FakeLLM(LLMBadResponse("bad"), {"nope": 1})
+    with pytest.raises(DigestFailed):
+        trial_digest(db, prompt, llm)
+    assert db.scalar(select(func.count()).select_from(Digest)) == 1

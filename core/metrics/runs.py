@@ -5,14 +5,16 @@
 All state lives in the database, so a restarted worker simply continues: the set of posts still to
 do is "posts of the run without a value of this metric version".
 
-Posts for a run: posts of the run's channels (empty `channel_ids` = all channels that are not
-rejected), `status = 'done'`, with a current extraction, dated not earlier than `since` (`None` =
-the whole history), newest first.
+Posts for a run: posts of the run's channels that the metric applies to (`applicable_channel_ids`;
+empty `channel_ids` = all channels that are not rejected), `status = 'done'`, with a current
+extraction, dated not earlier than `since` (`None` = the whole history), without a value of this
+metric version, newest first: order `(Post.date desc, Post.id desc)`.
 
-Simplification (there is no cursor column): a post for which the model returned no value stays
-"without value" and may be sent again on a later tick. Within one step call such posts are not
-re-sent. A run is finished (`done`) when no posts without a value are left, or when a batch
-brought no new value at all (this is what prevents an endless loop on posts the model skips).
+Cursor: `metric_runs.cursor_date` / `cursor_post_id` hold the last post sent to the model. The next
+batch is taken strictly after the cursor in that order, so a post is sent at most once per run, even
+if the model gave it no value. The cursor moves after every saved part of a batch, `done` counts
+posts sent, `values_saved` counts values saved. A run is `done` when there are no posts after the
+cursor; an empty answer of the model does not finish it.
 """
 
 from __future__ import annotations
@@ -21,38 +23,55 @@ import logging
 from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime, time
 
-from sqlalchemy import exists, func, select
+from sqlalchemy import exists, func, select, tuple_
 from sqlalchemy.orm import Session
 
 from core.db.models import Channel, Extraction, Metric, MetricRun, MetricValue, Post
-from core.llm_gateway import BudgetExceeded, LLMError, LLMResult, PeakHoursDeferred, call_llm
+from core.llm_gateway import (
+    BudgetExceeded,
+    LLMAuthError,
+    LLMError,
+    LLMResult,
+    PeakHoursDeferred,
+    call_llm,
+    split_on_reject,
+)
 from core.metrics.only import METRIC_ONLY_BATCH, run_metric_only
 from core.metrics.store import save_values
+from core.metrics.types import applies
 
 log = logging.getLogger(__name__)
 
 DEFAULT_MAX_BATCHES = 10
 
 
-def _remaining_posts(metric_id: int, version: int, channel_ids: Sequence[int], since: date | None):
-    """Select of posts that still need a value of (metric, version), newest first."""
-    stmt = (
-        select(Post)
-        .join(Channel, Channel.id == Post.channel_id)
-        .where(
-            Post.status == "done",
-            exists().where(Extraction.post_id == Post.id, Extraction.is_current),
-            ~exists().where(
-                MetricValue.post_id == Post.id,
-                MetricValue.metric_id == metric_id,
-                MetricValue.metric_version == version,
-            ),
-        )
-    )
+def applicable_channel_ids(
+    session: Session, metric: Metric, channel_ids: Sequence[int]
+) -> list[int]:
+    """Channels of a run that the metric applies to (`core.metrics.types.applies`), sorted by id.
+
+    `channel_ids` empty = all channels that are not rejected.
+    """
+    stmt = select(Channel).order_by(Channel.id)
     if channel_ids:
-        stmt = stmt.where(Post.channel_id.in_(list(channel_ids)))
+        stmt = stmt.where(Channel.id.in_([int(i) for i in channel_ids]))
     else:
         stmt = stmt.where(Channel.status != "rejected")
+    return [ch.id for ch in session.scalars(stmt) if applies(metric, ch)]
+
+
+def _remaining_posts(metric_id: int, version: int, channel_ids: Sequence[int], since: date | None):
+    """Select of posts of the given channels that still need a value of (metric, version)."""
+    stmt = select(Post).where(
+        Post.channel_id.in_(list(channel_ids)),
+        Post.status == "done",
+        exists().where(Extraction.post_id == Post.id, Extraction.is_current),
+        ~exists().where(
+            MetricValue.post_id == Post.id,
+            MetricValue.metric_id == metric_id,
+            MetricValue.metric_version == version,
+        ),
+    )
     if since is not None:
         stmt = stmt.where(Post.date >= datetime.combine(since, time.min, tzinfo=UTC))
     return stmt
@@ -61,8 +80,14 @@ def _remaining_posts(metric_id: int, version: int, channel_ids: Sequence[int], s
 def count_pending(
     session: Session, metric: Metric, channel_ids: Sequence[int], since: date | None
 ) -> int:
-    """Posts that still have no value of the current version of `metric` (the future `total`)."""
-    stmt = _remaining_posts(metric.id, metric.version, channel_ids, since)
+    """Posts that still have no value of the current version of `metric` (the future `total`).
+
+    Only channels the metric applies to are counted.
+    """
+    ids = applicable_channel_ids(session, metric, channel_ids)
+    if not ids:
+        return 0
+    stmt = _remaining_posts(metric.id, metric.version, ids, since)
     return session.scalar(select(func.count()).select_from(stmt.subquery())) or 0
 
 
@@ -98,10 +123,19 @@ def create_run(
     return run
 
 
-def _next_batch(session: Session, run: MetricRun, tried: set[int]) -> list[Post]:
-    stmt = _remaining_posts(run.metric_id, run.metric_version, run.channel_ids or [], run.since)
-    if tried:
-        stmt = stmt.where(Post.id.not_in(tried))
+def _next_batch(session: Session, run: MetricRun, metric: Metric) -> list[Post]:
+    """Next posts strictly after the run cursor (newest first); none = the run is finished.
+
+    Applicable channels are read on every batch, so a changed role or scope acts from the next one.
+    """
+    ids = applicable_channel_ids(session, metric, run.channel_ids or [])
+    if not ids:
+        return []
+    stmt = _remaining_posts(run.metric_id, run.metric_version, ids, run.since)
+    if run.cursor_date is not None and run.cursor_post_id is not None:
+        stmt = stmt.where(
+            tuple_(Post.date, Post.id) < tuple_(run.cursor_date, run.cursor_post_id),
+        )
     stmt = stmt.order_by(Post.date.desc(), Post.id.desc()).limit(METRIC_ONLY_BATCH)
     return list(session.scalars(stmt))
 
@@ -143,8 +177,13 @@ def metric_runs_step(
 
     Returns the number of posts that received a value. `stopped` runs are not touched. The status
     is re-read from the database before every batch, so a stop from the admin panel takes effect
-    at the next batch. `BudgetExceeded`, `PeakHoursDeferred` (all work here is backfill) and any
-    other `LLMError` end the step; the run stays `running` and continues on a later tick.
+    at the next batch. Batches go after the run cursor; the run is `done` when no posts are left
+    after it (a batch without values does not finish it). `BudgetExceeded`, `PeakHoursDeferred`
+    (all work here is backfill) and any other `LLMError` end the step; the run stays `running` and
+    continues on a later tick.
+    `LLMAuthError` (key not accepted) propagates to the worker. A batch rejected by the API
+    (`LLMRejected`) is halved (`split_on_reject`): a rejected post is skipped, the values of the
+    other posts are saved part by part.
     """
     processed = 0
     batches = 0
@@ -157,7 +196,6 @@ def metric_runs_step(
     )
     for run_id in run_ids:
         run = session.get(MetricRun, run_id)
-        tried: set[int] = set()
         while batches < max_batches:
             session.refresh(run)
             if run.status not in ("pending", "running"):
@@ -168,43 +206,64 @@ def metric_runs_step(
             if run.status == "pending":
                 run.status = "running"
                 session.commit()
-            posts = _next_batch(session, run, tried)
+            posts = _next_batch(session, run, metric)
             if not posts:
                 run.status = "done"
                 session.commit()
-                log.info("metric run %s done: no posts without a value", run.id)
+                log.info("metric run %s done: no posts after the cursor", run.id)
                 break
             batches += 1
-            try:
+
+            def call(part: list[Post], metric: Metric = metric):
                 # The LLM call goes first: the gateway commits the session after llm_usage.
-                result = run_metric_only(session, metric, posts, "backfill", "metric_run", llm=llm)
+                return run_metric_only(session, metric, part, "backfill", "metric_run", llm=llm)
+
+            def on_result(part: list[Post], result, metric: Metric = metric, run: MetricRun = run):
+                """Save the values of a finished part, move the cursor, commit (a later failure
+                keeps it). Parts come in batch order, so the cursor only moves forward."""
+                nonlocal processed
+                part_saved = 0
+                for post in part:
+                    if post.id in result.values:
+                        part_saved += save_values(
+                            session,
+                            post,
+                            {metric.code: result.values[post.id]},
+                            None,
+                            metrics=[metric],
+                        )
+                processed += part_saved
+                run.done = (run.done or 0) + len(part)
+                run.values_saved = (run.values_saved or 0) + part_saved
+                run.cost_usd = (run.cost_usd or 0.0) + result.cost_usd
+                run.cursor_date, run.cursor_post_id = part[-1].date, part[-1].id
+                session.commit()
+
+            def on_reject(
+                post: Post, reason: str, metric: Metric = metric, run: MetricRun = run
+            ) -> None:
+                """A post rejected by the API counts as sent and is skipped (its status stays)."""
+                log.warning(
+                    "metric %s: post %s rejected by the API, skipped: %s",
+                    metric.code,
+                    post.id,
+                    reason,
+                )
+                run.done = (run.done or 0) + 1
+                run.cursor_date, run.cursor_post_id = post.date, post.id
+                session.commit()
+
+            try:
+                split_on_reject(posts, call, on_result, on_reject)
             except PeakHoursDeferred:
                 log.info("metric runs: deferred (peak hours)")
                 return processed
             except BudgetExceeded as exc:
                 log.warning("metric runs stopped: %s", exc)
                 return processed
+            except LLMAuthError:
+                raise  # the worker stops all LLM steps of the tick
             except LLMError as exc:
                 log.error("metric runs stopped by an LLM error: %s", exc)
                 return processed
-            tried.update(p.id for p in posts)
-            saved = 0
-            for post in posts:
-                if post.id in result.values:
-                    saved += save_values(
-                        session, post, {metric.code: result.values[post.id]}, None, metrics=[metric]
-                    )
-            run.done = min(run.total, run.done + saved)
-            run.cost_usd = (run.cost_usd or 0.0) + result.cost_usd
-            processed += saved
-            if saved == 0:
-                run.status = "done"
-                log.warning(
-                    "metric run %s finished: a batch of %s posts brought no values",
-                    run.id,
-                    len(posts),
-                )
-            session.commit()
-            if run.status == "done":
-                break
     return processed

@@ -2,12 +2,13 @@ import json
 import logging
 from datetime import UTC, datetime, timedelta
 
+from sqlalchemy import select
+
 from core.db.models import Channel, Digest, Extraction, Post, PromptSnapshot
-from core.digest.input import MAX_POSTS, collect_input
+from core.digest.input import MAX_AGE, MAX_POSTS, collect_input
 
 T0 = datetime(2026, 11, 1, 8, 0, tzinfo=UTC)
-FROM = T0
-TO = T0 + timedelta(hours=12)
+NOW = T0 + timedelta(hours=12)
 
 _counter = {"n": 0}
 
@@ -28,15 +29,32 @@ def _snapshot(db) -> None:
         db.flush()
 
 
-def _post(db, channel, *, date=None, status="done", data=None, current=True, msg_id=None):
-    """A post with an extraction (data=None: no extraction at all)."""
+def _post(
+    db,
+    channel,
+    *,
+    date=None,
+    created_at=None,
+    status="done",
+    data=None,
+    current=True,
+    is_backfill=False,
+    digest_id=None,
+):
+    """A post with an extraction (data=None: no extraction at all).
+
+    `created_at` defaults to one hour before NOW (collected recently).
+    """
     _counter["n"] += 1
     post = Post(
         channel_id=channel.id,
-        tg_msg_id=msg_id or _counter["n"],
+        tg_msg_id=_counter["n"],
         date=date or T0 + timedelta(hours=1),
+        created_at=created_at or NOW - timedelta(hours=1),
         text="text",
         status=status,
+        is_backfill=is_backfill,
+        digest_id=digest_id,
     )
     db.add(post)
     db.flush()
@@ -61,13 +79,37 @@ def _data(**kwargs) -> dict:
     return base
 
 
-def test_empty_period(db):
-    result = collect_input(db, FROM, TO)
+def _digest(db, created_at, stories, **kwargs) -> Digest:
+    kwargs.setdefault("period_from", created_at - timedelta(hours=12))
+    kwargs.setdefault("period_to", created_at)
+    row = Digest(created_at=created_at, content={"stories": stories}, **kwargs)
+    db.add(row)
+    db.flush()
+    return row
 
-    assert result["posts"] == []
-    assert result["channels"] == {}
-    assert result["previous_stories"] == []
-    assert result["period"] == {"from": FROM.isoformat(), "to": TO.isoformat()}
+
+def _ids(db, now=NOW, **kwargs) -> list[int]:
+    return [p["id"] for p in collect_input(db, now, **kwargs)[0]["posts"]]
+
+
+def test_empty_input(db):
+    data, ids = collect_input(db, NOW)
+
+    assert data["posts"] == []
+    assert ids == []
+    assert data["channels"] == {}
+    assert data["previous_stories"] == []
+    assert data["period"]["from"] == (NOW - timedelta(hours=24)).isoformat()
+    assert data["period"]["to"] == NOW.isoformat()
+
+
+def test_period_starts_at_the_latest_digest(db):
+    _digest(db, NOW - timedelta(hours=6), [])
+
+    data, _ = collect_input(db, NOW)
+
+    assert data["period"]["from"] == (NOW - timedelta(hours=6)).isoformat()
+    assert data["period"]["to"] == NOW.isoformat()
 
 
 def test_post_format_and_channel_roles(db):
@@ -86,7 +128,7 @@ def test_post_format_and_channel_roles(db):
     post = _post(db, channel, data=_data(claims=claims, numbers=[{"quote_ok": True}]))
     _post(db, other, data=_data())
 
-    result = collect_input(db, FROM, TO)
+    result, ids = collect_input(db, NOW)
 
     assert result["channels"] == {
         str(channel.id): {"title": "Аналитик РФ", "role": "Аналитик, Инсайдер"},
@@ -102,6 +144,7 @@ def test_post_format_and_channel_roles(db):
         "countries": ["RU"],
         "claims": [{"text": "Факт", "kind": "fact", "confidence": 4}],
     }
+    assert sorted(ids) == sorted(p["id"] for p in result["posts"])
     # The result is JSON-serialisable as is.
     json.dumps(result, ensure_ascii=False)
 
@@ -119,7 +162,7 @@ def test_unconfirmed_quotes_are_dropped(db):
     ]
     _post(db, channel, data=_data(claims=claims, events=events))
 
-    post = collect_input(db, FROM, TO)["posts"][0]
+    post = collect_input(db, NOW)[0]["posts"][0]
 
     assert [c["text"] for c in post["claims"]] == ["верно"]
     assert post["events"] == [
@@ -131,7 +174,7 @@ def test_post_without_confirmed_events_has_no_events_key(db):
     channel = _channel(db)
     _post(db, channel, data=_data(events=[{"who": "B", "quote_ok": False}]))
 
-    assert "events" not in collect_input(db, FROM, TO)["posts"][0]
+    assert "events" not in collect_input(db, NOW)[0]["posts"][0]
 
 
 def test_post_selection(db):
@@ -143,22 +186,56 @@ def test_post_selection(db):
     _post(db, channel, data=_data(skip=True, skip_reason="ad"))  # skipped by the model
     explicit_false = _post(db, channel, data=_data(skip=False))
 
-    ids = [p["id"] for p in collect_input(db, FROM, TO)["posts"]]
-
-    assert ids == [good.id, explicit_false.id]
+    assert _ids(db) == [good.id, explicit_false.id]
 
 
-def test_period_is_half_open(db):
+def test_late_collected_post_with_old_date_goes_to_the_next_digest(db):
     channel = _channel(db)
-    before = _post(db, channel, date=FROM - timedelta(seconds=1), data=_data())
-    at_from = _post(db, channel, date=FROM, data=_data())
-    inside = _post(db, channel, date=TO - timedelta(seconds=1), data=_data())
-    at_to = _post(db, channel, date=TO, data=_data())
+    previous = _digest(db, NOW - timedelta(hours=6), [])
+    # Published before the previous digest, but collected after it.
+    late = _post(
+        db,
+        channel,
+        date=previous.period_to - timedelta(days=1),
+        created_at=previous.created_at + timedelta(hours=1),
+        data=_data(),
+    )
 
-    ids = [p["id"] for p in collect_input(db, FROM, TO)["posts"]]
+    assert _ids(db) == [late.id]
 
-    assert ids == [at_from.id, inside.id]
-    assert before.id not in ids and at_to.id not in ids
+
+def test_post_with_digest_id_is_not_waiting(db):
+    channel = _channel(db)
+    digest = _digest(db, NOW - timedelta(hours=6), [])
+    _post(db, channel, data=_data(), digest_id=digest.id)
+    waiting = _post(db, channel, data=_data())
+
+    assert _ids(db) == [waiting.id]
+
+
+def test_backfill_post_is_not_waiting(db):
+    channel = _channel(db)
+    _post(db, channel, data=_data(), is_backfill=True)
+    waiting = _post(db, channel, data=_data())
+
+    assert _ids(db) == [waiting.id]
+
+
+def test_post_older_than_72_hours_is_not_waiting(db):
+    channel = _channel(db)
+    _post(db, channel, created_at=NOW - MAX_AGE - timedelta(seconds=1), data=_data())
+    edge = _post(db, channel, created_at=NOW - MAX_AGE, data=_data())
+
+    assert MAX_AGE == timedelta(hours=72)
+    assert _ids(db) == [edge.id]
+
+
+def test_publication_date_does_not_matter(db):
+    channel = _channel(db)
+    old = _post(db, channel, date=NOW - timedelta(days=30), data=_data())
+    future = _post(db, channel, date=NOW + timedelta(days=1), data=_data())
+
+    assert sorted(_ids(db)) == sorted([old.id, future.id])
 
 
 def test_posts_sorted_by_date_ascending(db):
@@ -166,12 +243,10 @@ def test_posts_sorted_by_date_ascending(db):
     late = _post(db, channel, date=T0 + timedelta(hours=5), data=_data())
     early = _post(db, channel, date=T0 + timedelta(hours=2), data=_data())
 
-    ids = [p["id"] for p in collect_input(db, FROM, TO)["posts"]]
-
-    assert ids == [early.id, late.id]
+    assert _ids(db) == [early.id, late.id]
 
 
-def test_only_the_newest_posts_are_kept_with_warning(db, caplog):
+def test_only_the_newest_posts_go_to_the_model_but_all_ids_are_returned(db, caplog):
     channel = _channel(db)
     posts = [
         _post(db, channel, date=T0 + timedelta(seconds=i), data=_data())
@@ -179,11 +254,12 @@ def test_only_the_newest_posts_are_kept_with_warning(db, caplog):
     ]
 
     with caplog.at_level(logging.WARNING, logger="core.digest.input"):
-        result = collect_input(db, FROM, TO)
+        result, ids = collect_input(db, NOW)
 
-    ids = [p["id"] for p in result["posts"]]
-    assert len(ids) == MAX_POSTS
-    assert ids == [p.id for p in posts[3:]]  # the 3 oldest are cut, order is ascending
+    sent = [p["id"] for p in result["posts"]]
+    assert len(sent) == MAX_POSTS
+    assert sent == [p.id for p in posts[3:]]  # the 3 oldest are cut, order is ascending
+    assert sorted(ids) == sorted(p.id for p in posts)  # cut posts are selected too
     assert any("cut" in r.getMessage() for r in caplog.records)
 
 
@@ -192,21 +268,9 @@ def test_no_warning_up_to_the_limit(db, caplog):
     _post(db, channel, data=_data())
 
     with caplog.at_level(logging.WARNING, logger="core.digest.input"):
-        collect_input(db, FROM, TO)
+        collect_input(db, NOW)
 
     assert not caplog.records
-
-
-def _digest(db, created_at, stories) -> Digest:
-    row = Digest(
-        created_at=created_at,
-        period_from=FROM - timedelta(days=1),
-        period_to=FROM,
-        content={"stories": stories},
-    )
-    db.add(row)
-    db.flush()
-    return row
 
 
 def test_previous_stories_come_from_the_latest_digest(db):
@@ -221,7 +285,7 @@ def test_previous_stories_come_from_the_latest_digest(db):
         ],
     )
 
-    result = collect_input(db, FROM, TO)
+    result = collect_input(db, NOW)[0]
 
     assert result["previous_stories"] == [
         {"key": "oil", "title": "Нефть"},
@@ -229,16 +293,37 @@ def test_previous_stories_come_from_the_latest_digest(db):
     ]
 
 
-def test_previous_before_limits_the_previous_digest(db):
-    _digest(db, T0 - timedelta(days=2), [{"key": "old", "title": "Старый"}])
-    _digest(db, T0 - timedelta(days=1), [{"key": "new", "title": "Новый"}])
-
-    result = collect_input(db, FROM, TO, previous_before=T0 - timedelta(days=1))
-
-    assert result["previous_stories"] == [{"key": "old", "title": "Старый"}]
-
-
 def test_previous_digest_without_stories(db):
     _digest(db, T0 - timedelta(days=1), [])
 
-    assert collect_input(db, FROM, TO)["previous_stories"] == []
+    assert collect_input(db, NOW)[0]["previous_stories"] == []
+
+
+def test_with_digest_takes_its_posts_and_the_digest_before_it(db):
+    channel = _channel(db)
+    _digest(db, T0 - timedelta(days=2), [{"key": "old", "title": "Старый"}])
+    last = _digest(db, T0 - timedelta(days=1), [{"key": "new", "title": "Новый"}])
+    other = _digest(db, T0 - timedelta(hours=1), [])
+    mine = _post(db, channel, data=_data(), digest_id=last.id)
+    _post(db, channel, data=_data(), digest_id=other.id)  # marked by another digest
+    _post(db, channel, data=_data())  # still waiting
+    _post(db, channel, data=_data(skip=True), digest_id=last.id)  # skipped after re-extraction
+
+    result, ids = collect_input(db, NOW, digest=last)
+
+    assert [p["id"] for p in result["posts"]] == [mine.id]
+    assert ids == [mine.id]
+    assert result["previous_stories"] == [{"key": "old", "title": "Старый"}]
+    assert result["period"] == {
+        "from": last.period_from.isoformat(),
+        "to": last.period_to.isoformat(),
+    }
+
+
+def test_with_digest_ignores_age_and_is_not_limited_by_waiting_rules(db):
+    channel = _channel(db)
+    digest = _digest(db, T0, [])
+    old = _post(db, channel, created_at=T0 - timedelta(days=10), data=_data(), digest_id=digest.id)
+
+    assert _ids(db, digest=digest) == [old.id]
+    assert db.scalar(select(Post.digest_id).where(Post.id == old.id)) == digest.id

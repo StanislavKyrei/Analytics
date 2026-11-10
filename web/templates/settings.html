@@ -7,6 +7,26 @@
 {% if message %}<p class="status ok">{{ message }}</p>{% endif %}
 {% if error %}<p class="status fail">{{ error }}</p>{% endif %}
 
+{# Section: system state, written by the worker at the end of every tick. #}
+<section id="system-state">
+  <h2>Состояние системы</h2>
+  {% if system.ts is none %}
+  <p class="hint">Воркер ещё не записал состояние.</p>
+  {% else %}
+  <dl class="info">
+    <dt>Последний тик воркера</dt><dd>{{ system.ts|local_dt }}</dd>
+    {% for row in system.rows %}
+    <dt>{{ row.label }}</dt>
+    <dd>{% if row.ok %}{{ row.value }}{% else %}<span class="status fail">{{ row.value }}</span>{% if row.hint %}<br><span class="hint">{{ row.hint }}</span>{% endif %}{% endif %}</dd>
+    {% endfor %}
+    <dt>Постов в очереди</dt><dd>{{ system.posts_new if system.posts_new is not none else "—" }}</dd>
+    <dt>Постов с ошибкой</dt><dd>{{ system.posts_error if system.posts_error is not none else "—" }}</dd>
+    <dt>Последняя ошибка шага</dt>
+    <dd>{% if system.last_error %}{{ system.last_error.step }} ({{ system.last_error.at|local_dt }}): {{ system.last_error.text }}{% else %}нет{% endif %}</dd>
+  </dl>
+  {% endif %}
+</section>
+
 {# Section: spending (view only). #}
 <section id="spending">
   <h2>Расход за месяц</h2>

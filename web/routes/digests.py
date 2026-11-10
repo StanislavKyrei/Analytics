@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from core.db.models import Channel, Digest, Post
 from core.db.settings import get_setting
 from core.digest.build import DigestFailed, build_digest, estimate_input_posts
+from core.digest.schedule import last_digest_error
 from core.llm_gateway import BudgetExceeded, LLMError, PeakHoursDeferred
 from core.llm_gateway.stats import estimate_cost
 from web.deps import LlmDep, SessionDep
@@ -133,6 +134,7 @@ def _render_page(
         "estimate": estimate_cost(session, "digest", n_posts),
         "draft_estimate": estimate_cost(session, "draft", 1),
         "digest_times": get_setting(session, "digest_times", []),
+        "last_error": last_digest_error(session, now),
     }
     return templates.TemplateResponse(request, "digest.html", context)
 
@@ -169,7 +171,7 @@ def digests_build(request: Request, session: SessionDep, llm: LlmDep):
     except LookupError:
         return fail("Нет активного промпта сводки.")
     if digest is None:
-        return fail("Нет новых постов за период — строить нечего")
+        return fail("Нет новых постов для сводки")
     session.commit()
     url = f"/digests/{digest.id}"
     if request.headers.get("HX-Request"):

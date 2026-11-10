@@ -4,9 +4,11 @@ from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace as NS
 
+import pytest
 from sqlalchemy import func, select
 from telethon.errors import UsernameInvalidError, UsernameNotOccupiedError
 
+from core.collector import worker_tasks
 from core.collector.telegram import TelegramCollector
 from core.collector.worker_tasks import (
     poll_interval,
@@ -19,6 +21,11 @@ from core.db.models import Channel, Post
 from tests.test_telegram import FakeClient, msg
 
 NOW = datetime(2025, 6, 1, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def _reset_telegram_warnings():
+    worker_tasks._warned_telegram.clear()
 
 
 async def _no_sleep(_):
@@ -36,7 +43,12 @@ class Env:
     def __init__(self, tmp_path, client):
         session_file = tmp_path / "collector.session"
         session_file.write_text("x")
-        self.settings = Settings(database_url="postgresql://x", tg_session_path=str(session_file))
+        self.settings = Settings(
+            database_url="postgresql://x",
+            tg_api_id=1,
+            tg_api_hash="h",
+            tg_session_path=str(session_file),
+        )
         self.client = client
         self.connects = 0
 
@@ -45,10 +57,15 @@ class Env:
         return TelegramCollector(self.client, pause=0, sleep=_no_sleep)
 
 
-def tick(db, env, now=NOW, **kw):
+def tick_result(db, env, now=NOW, **kw):
     return asyncio.run(
         run_tick(lambda: nullcontext(db), env.collector_factory, env.settings, now, **kw)
     )
+
+
+def tick(db, env, now=NOW, **kw):
+    """The four counters as a plain tuple (the Telegram status is checked separately)."""
+    return tuple(tick_result(db, env, now, **kw)[:4])
 
 
 def add_channel(db, tg_id=1, username="chan", status="backfill", since=None, **kw):
@@ -194,7 +211,10 @@ def test_poll_error_in_one_channel_does_not_stop_the_others(db, tmp_path):
 def test_no_session_file_skips_telegram_with_warning(db, tmp_path, caplog):
     env = Env(tmp_path, FakeClient([]))
     env.settings = Settings(
-        database_url="postgresql://x", tg_session_path=str(tmp_path / "missing.session")
+        database_url="postgresql://x",
+        tg_api_id=1,
+        tg_api_hash="h",
+        tg_session_path=str(tmp_path / "missing.session"),
     )
     ch = add_channel(db)
 
@@ -220,6 +240,92 @@ def test_not_authorized_session_is_skipped_without_error(db, tmp_path, caplog):
     with caplog.at_level(logging.WARNING):
         assert tick(db, env) == (0, 0, 0, 0)
     assert "not authorized" in caplog.text
+
+
+# --- Telegram status in the tick result ----------------------------------------------------
+
+
+def _settings(tmp_path, **kw):
+    return Settings(database_url="postgresql://x", **kw)
+
+
+def test_status_no_credentials_does_not_build_the_collector(db, tmp_path, caplog):
+    env = Env(tmp_path, FakeClient(messages([1])))
+    env.settings = _settings(tmp_path, tg_session_path=str(tmp_path / "collector.session"))
+    add_channel(db)
+
+    with caplog.at_level(logging.WARNING):
+        result = tick_result(db, env)
+    assert result == (0, 0, 0, 0, "no_credentials")
+    assert result.telegram == "no_credentials"
+    assert env.connects == 0
+    assert "TG_API_ID" in caplog.text
+
+
+def test_status_no_credentials_when_only_the_hash_is_missing(db, tmp_path):
+    env = Env(tmp_path, FakeClient([]))
+    env.settings = _settings(
+        tmp_path, tg_api_id=1, tg_session_path=str(tmp_path / "collector.session")
+    )
+    assert tick_result(db, env).telegram == "no_credentials"
+    assert env.connects == 0
+
+
+def test_status_no_credentials_is_checked_before_the_session_file(db, tmp_path):
+    env = Env(tmp_path, FakeClient([]))
+    env.settings = _settings(tmp_path, tg_session_path=str(tmp_path / "missing.session"))
+    assert tick_result(db, env).telegram == "no_credentials"
+
+
+def test_status_no_session(db, tmp_path):
+    env = Env(tmp_path, FakeClient(messages([1])))
+    env.settings = _settings(
+        tmp_path, tg_api_id=1, tg_api_hash="h", tg_session_path=str(tmp_path / "missing.session")
+    )
+    add_channel(db)
+    assert tick_result(db, env) == (0, 0, 0, 0, "no_session")
+    assert env.connects == 0
+
+
+def test_status_not_authorized(db, tmp_path):
+    client = FakeClient(messages([1]))
+    client.authorized = False
+    env = Env(tmp_path, client)
+    add_channel(db)
+    assert tick_result(db, env) == (0, 0, 0, 0, "not_authorized")
+
+
+def test_status_ok_with_work(db, tmp_path):
+    env = Env(tmp_path, FakeClient(messages([1, 2])))
+    add_channel(db)
+    result = tick_result(db, env)
+    assert result.telegram == "ok" and result.backfilled == 1
+
+
+def test_status_ok_without_work_does_not_connect(db, tmp_path):
+    env = Env(tmp_path, FakeClient([]))
+    assert tick_result(db, env) == (0, 0, 0, 0, "ok")
+    assert env.connects == 0
+
+
+@pytest.mark.parametrize("code", ["no_credentials", "no_session", "not_authorized"])
+def test_each_telegram_warning_is_logged_once_per_process(db, tmp_path, caplog, code):
+    client = FakeClient(messages([1]))
+    env = Env(tmp_path, client)
+    if code == "no_credentials":
+        env.settings = _settings(tmp_path, tg_session_path=env.settings.tg_session_path)
+    elif code == "no_session":
+        env.settings = _settings(
+            tmp_path, tg_api_id=1, tg_api_hash="h", tg_session_path=str(tmp_path / "none")
+        )
+    else:
+        client.authorized = False
+    add_channel(db)
+
+    with caplog.at_level(logging.WARNING):
+        assert tick_result(db, env).telegram == code
+        assert tick_result(db, env).telegram == code
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
 
 
 def test_session_file_exists_accepts_path_without_suffix(tmp_path):
@@ -345,7 +451,7 @@ def test_network_error_keeps_channel_new_and_does_not_stop_the_others(db, tmp_pa
     # The next tick retries the failed channel (the fake client gives every name tg_id 777,
     # which `good` already holds, so it ends up rejected as a duplicate).
     client.errors.clear()
-    assert tick(db, env).resolved == 1
+    assert tick(db, env)[0] == 1
     db.refresh(flaky)
     assert (flaky.status, flaky.error) == ("rejected", "Уже добавлен как @Chan")
 

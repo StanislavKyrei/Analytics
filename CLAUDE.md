@@ -15,6 +15,7 @@
 - Python 3.12, FastAPI, Jinja2, HTMX (подключается тегом `<script>`), SQLAlchemy 2 + Alembic, psycopg 3, pydantic v2, pydantic-settings, httpx, pytest, ruff
 - PostgreSQL 16 (образ `postgres:16`). Поиск — встроенный полнотекстовый (tsvector). Без pgvector, TimescaleDB, Redis
 - Telethon (версия закреплена) — только в `core/collector`
+- `cryptography` (Fernet) — только в `core/secrets_box.py`: шифрование секретов в базе
 - LLM: DeepSeek через OpenAI-совместимый SDK — только через `core/llm_gateway`
 - Telegram Bot API — обычные HTTP-запросы через httpx, без библиотек ботов
 - Графики — ECharts тегом `<script>` (`web/static/echarts.min.js`)
@@ -33,6 +34,8 @@ core/                     общий Python-пакет
   metrics/                метрики: типы, версии, пробный прогон, пересчёт → свой CLAUDE.md
   digest/                 сводки по расписанию и сюжеты → свой CLAUDE.md
   profile/                быстрый анализ канала и профиль → свой CLAUDE.md
+  secrets_box.py          шифрование секретов в базе (Fernet; ключ — SECRETS_KEY или из POSTGRES_PASSWORD)
+  telegram_setup.py       аккаунты, боты, каналы публикации и уведомлений в базе; секреты зашифрованы (secrets_box.py); без Telethon и сети
   prompts.py              загрузка промптов из файлов, активная версия, снимки
   forecasts.py            прогнозы: вероятности, исходы, рейтинг каналов
   drafts.py               черновики постов для канала автора, одобрение, публикация
@@ -77,7 +80,7 @@ make на хосте нет (Python тоже); `Makefile` — справка д�
 
 ## Жёсткие правила
 1. Вызовы LLM — только через `core/llm_gateway`. Режим размышления DeepSeek выключен по умолчанию и включается только явным параметром.
-2. Никогда не читать и не выводить `.env`, `*.session` и содержимое папки `secrets/`. Секреты приходят только через переменные окружения.
+2. Никогда не читать и не выводить `.env`, `*.session` и содержимое папки `secrets/`. Из окружения приходят только `DATABASE_URL`/`POSTGRES_*`, `DEEPSEEK_API_KEY`, `SECRETS_KEY`, `APP_TZ`, `ADMIN_URL`, `MCP_DB_PASSWORD`. Секреты Telegram (api_hash, строка сессии, токены ботов) хранятся в базе только зашифрованными (`core/secrets_box.py`). Значения секретов никогда не показываются в админке, логах, `worker_status`, ответах MCP и сообщениях об ошибках.
 3. Схема БД меняется только миграцией Alembic.
 4. Новые зависимости — только если промпт это разрешает.
 5. Telegram: только чтение. Пауза между запросами; при FloodWait — ждать указанное время. Аккаунт-коллектор ничего не отправляет.

@@ -35,6 +35,8 @@ METRIC_TYPES = ("number", "scale", "boolean", "choice", "text", "list")
 METRIC_STATUSES = ("draft", "active", "off")
 METRIC_RUN_STATUSES = ("pending", "running", "done", "stopped")
 DRAFT_STATUSES = ("draft", "approved", "published")
+TG_ACCOUNT_STATUSES = ("new", "code_sent", "password_needed", "authorized", "error", "disabled")
+TG_TARGET_KINDS = ("publish", "notify")
 
 # Full-text search over both Russian and English stems (generated column).
 SEARCH_EXPR = (
@@ -369,7 +371,88 @@ class Draft(Base):
     status: Mapped[str] = mapped_column(String, server_default="draft")
     # Id of the message in the author's channel, set on publishing.
     published_msg_id: Mapped[int | None] = mapped_column(BigInteger)
+    # Channel the draft is published to; NULL if not chosen yet or the target was deleted.
+    target_id: Mapped[int | None] = mapped_column(
+        ForeignKey("tg_targets.id", ondelete="SET NULL", name="fk_drafts_target_id")
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+class TgAccount(Base):
+    """A Telegram collector account. Secrets are encrypted (core/secrets_box.py)."""
+
+    __tablename__ = "tg_accounts"
+    __table_args__ = (
+        CheckConstraint(_in_list("status", TG_ACCOUNT_STATUSES), name="ck_tg_accounts_status"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str] = mapped_column(Text)
+    api_id: Mapped[int] = mapped_column(Integer)
+    api_hash_enc: Mapped[str] = mapped_column(Text)
+    # NULL for an account imported from .env.
+    phone: Mapped[str | None] = mapped_column(Text)
+    session_enc: Mapped[str | None] = mapped_column(Text)
+    # Encrypted JSON between the login steps (session, phone_code_hash).
+    login_state_enc: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text, server_default="new")
+    me: Mapped[str | None] = mapped_column(Text)
+    is_active: Mapped[bool] = mapped_column(Boolean, server_default=false())
+    last_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+# One active account; phone is unique (NULL does not conflict).
+Index(
+    "uq_tg_accounts_active",
+    TgAccount.is_active,
+    unique=True,
+    postgresql_where=text("is_active"),
+)
+Index("uq_tg_accounts_phone", TgAccount.phone, unique=True)
+
+
+class TgBot(Base):
+    """A Bot API bot; the token is encrypted."""
+
+    __tablename__ = "tg_bots"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str] = mapped_column(Text)
+    token_enc: Mapped[str] = mapped_column(Text)
+    username: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class TgTarget(Base):
+    """A chat the bot writes to: a publishing channel or a notification chat."""
+
+    __tablename__ = "tg_targets"
+    __table_args__ = (
+        CheckConstraint(_in_list("kind", TG_TARGET_KINDS), name="ck_tg_targets_kind"),
+        CheckConstraint("NOT is_default OR kind = 'publish'", name="ck_tg_targets_default_publish"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(Text)
+    chat_id: Mapped[str] = mapped_column(Text)
+    title: Mapped[str] = mapped_column(Text)
+    bot_id: Mapped[int] = mapped_column(ForeignKey("tg_bots.id", ondelete="RESTRICT"))
+    is_default: Mapped[bool] = mapped_column(Boolean, server_default=false())
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    check_result: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+Index("uq_tg_targets_kind_chat", TgTarget.kind, TgTarget.chat_id, unique=True)
+# One default publishing target.
+Index(
+    "uq_tg_targets_default_publish",
+    TgTarget.kind,
+    unique=True,
+    postgresql_where=text("is_default"),
+)

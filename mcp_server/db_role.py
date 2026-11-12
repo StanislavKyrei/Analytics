@@ -18,6 +18,8 @@ from core.config import Settings, get_settings
 
 READER_ROLE = "mcp_reader"
 _DERIVE_LABEL = b"geo-analytics/mcp_reader"
+# Tables holding encrypted secrets; the role must never read them (REVOKE on every run).
+SECRET_TABLES = ("tg_accounts", "tg_bots")
 
 
 def reader_password(settings: Settings) -> str:
@@ -46,7 +48,8 @@ def ensure_reader_role(conn: psycopg.Connection, role: str, password: str) -> No
     """Create the read-only role or update its password; grant SELECT on everything.
 
     Idempotent. Grants cover existing tables and, via default privileges, tables created
-    later by the current user (so new migrations need no extra step). Commits on success.
+    later by the current user (so new migrations need no extra step). Afterwards SELECT is
+    revoked on `SECRET_TABLES` (those that exist), on every call. Commits on success.
     """
     if not password:
         raise ValueError("password must not be empty")
@@ -65,6 +68,13 @@ def ensure_reader_role(conn: psycopg.Connection, role: str, password: str) -> No
         conn.execute(
             sql.SQL(statement).format(db=sql.Identifier(db_name), role=role_id),
         )
+    # Tables with encrypted Telegram secrets stay closed although everything else is open.
+    for table in SECRET_TABLES:
+        qualified = f"public.{table}"
+        if conn.execute("SELECT to_regclass(%s)", (qualified,)).fetchone()[0] is not None:
+            conn.execute(
+                sql.SQL("REVOKE ALL ON {} FROM {}").format(sql.Identifier("public", table), role_id)
+            )
     conn.commit()
 
 

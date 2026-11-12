@@ -21,6 +21,8 @@ dependencies = [
     "rapidfuzz",
     # MCP server for Claude (read-only): only used in mcp_server. 2.x has a different API.
     "mcp>=1.27,<2",
+    # Encryption of secrets in the DB: only used in core/secrets_box.py (Fernet).
+    "cryptography",
 ]
 
 [project.optional-dependencies]

@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     mcp_db_password: SecretStr | None = None
     # Owner password of the db container; already in .env for docker compose.
     postgres_password: SecretStr | None = None
+    # Optional key for encrypting secrets in the DB (core/secrets_box.py). Without it the key is
+    # derived from postgres_password. Changing it makes stored secrets unreadable.
+    secrets_key: SecretStr | None = None
 
 
 @lru_cache

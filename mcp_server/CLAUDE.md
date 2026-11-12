@@ -11,6 +11,7 @@
 
 ## Инварианты
 - Только чтение, и защищает это роль БД, а не код: `mcp_reader` имеет `SELECT` (выдаётся `ALTER DEFAULT PRIVILEGES`, новые таблицы подхватываются без миграции). Не использовать `core.db.session` (владелец) — `default_session_factory` строит свой движок через `reader_url`: берёт хост, порт и базу из `DATABASE_URL`, пользователя и пароль — свои.
+- Секретные таблицы закрыты: `db_role.SECRET_TABLES` (`tg_accounts`, `tg_bots`) — `ensure_reader_role` делает `REVOKE ALL` на каждую существующую при каждом запуске (после `GRANT`/`ALTER DEFAULT PRIVILEGES`). Новую таблицу с секретами добавлять в `SECRET_TABLES`; `tg_targets` секретов не хранит и открыта.
 - Пароль: `MCP_DB_PASSWORD`, иначе HMAC от `POSTGRES_PASSWORD`; пустой — `ValueError`. `db_role.main` печатает только имя класса ошибки БД, не текст (в тексте мог быть пароль). Пароль не выводить никогда.
 - Новый запрос — только функция в `mcp_server/queries.py` + обёртка в `server.py` + тест. Никаких `INSERT/UPDATE/DELETE`, `commit`, `session.add`.
 - `queries.py` не импортирует пакет `mcp` и `web`; `server.py` и `queries.py` не тянут `core.db.session` (тест `test_server_does_not_import_owner_session`).

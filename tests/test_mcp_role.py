@@ -64,6 +64,30 @@ def test_ensure_reader_role_is_idempotent_and_changes_password(reader_role):
             assert reader.execute("SELECT count(*) FROM t").fetchone() == (0,)
 
 
+def test_secret_tables_are_closed_to_reader(reader_role):
+    assert db_role.SECRET_TABLES == ("tg_accounts", "tg_bots")
+    with temp_database() as url:
+        with psycopg.connect(_dsn(url), autocommit=True) as admin:
+            # tg_bots is missing on purpose: absent secret tables must not break the call.
+            for table in ("posts", "tg_targets", "tg_accounts"):
+                admin.execute(f"CREATE TABLE {table} (id int)")
+                admin.execute(f"INSERT INTO {table} VALUES (1)")
+            db_role.ensure_reader_role(admin, reader_role, "pw-one")
+            # Created later: default privileges grant SELECT, the next call must revoke it.
+            admin.execute("CREATE TABLE tg_bots (id int)")
+            admin.execute("INSERT INTO tg_bots VALUES (1)")
+            db_role.ensure_reader_role(admin, reader_role, "pw-one")
+            db_role.ensure_reader_role(admin, reader_role, "pw-one")  # idempotent
+
+        with psycopg.connect(_dsn(url, username=reader_role, password="pw-one")) as reader:
+            assert reader.execute("SELECT id FROM posts").fetchall() == [(1,)]
+            assert reader.execute("SELECT id FROM tg_targets").fetchall() == [(1,)]
+            for table in db_role.SECRET_TABLES:
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    reader.execute(f"SELECT id FROM {table}")
+                reader.rollback()
+
+
 def test_empty_password_rejected(reader_role):
     with psycopg.connect(_dsn(_admin_url()), autocommit=True) as conn:
         with pytest.raises(ValueError):

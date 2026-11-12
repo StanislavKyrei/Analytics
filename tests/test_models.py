@@ -19,6 +19,9 @@ from core.db.models import (
     Prompt,
     PromptSnapshot,
     Setting,
+    TgAccount,
+    TgBot,
+    TgTarget,
 )
 from tests.dbutil import alembic_config, temp_database
 
@@ -1079,4 +1082,208 @@ def test_migration_0010_downgrades_to_0009():
 
         command.upgrade(config, "head")
         assert "drafts" in set(inspect(engine).get_table_names())
+        engine.dispose()
+
+
+def _account(db, title="acc", phone=None, **kwargs) -> TgAccount:
+    row = TgAccount(title=title, api_id=1, api_hash_enc="x", phone=phone, **kwargs)
+    db.add(row)
+    db.flush()
+    return row
+
+
+def _bot(db, title="bot") -> TgBot:
+    row = TgBot(title=title, token_enc="t")
+    db.add(row)
+    db.flush()
+    return row
+
+
+def _target(db, bot, kind="publish", chat_id="-100", **kwargs) -> TgTarget:
+    row = TgTarget(kind=kind, chat_id=chat_id, title="t", bot_id=bot.id, **kwargs)
+    db.add(row)
+    db.flush()
+    return row
+
+
+def test_tg_account_defaults(db):
+    row = _account(db)
+    db.refresh(row)
+
+    assert (row.status, row.is_active) == ("new", False)
+    assert row.phone is None and row.session_enc is None and row.login_state_enc is None
+    assert row.me is None and row.last_check_at is None and row.last_error is None
+    assert row.created_at.tzinfo is not None
+
+
+@pytest.mark.parametrize(
+    "status", ["new", "code_sent", "password_needed", "authorized", "error", "disabled"]
+)
+def test_tg_account_status_allowed(db, status):
+    assert _account(db, status=status).status == status
+
+
+def test_tg_account_status_check(db):
+    with pytest.raises(IntegrityError):
+        _account(db, status="bogus")
+
+
+def test_tg_account_single_active(db):
+    _account(db, title="a", phone="+1", is_active=True)
+    _account(db, title="b", phone="+2")  # inactive ones are unlimited
+    _account(db, title="c", phone="+3")
+
+    with pytest.raises(IntegrityError):
+        _account(db, title="d", phone="+4", is_active=True)
+
+
+def test_tg_account_phone_unique_but_null_allowed(db):
+    _account(db, title="a")
+    _account(db, title="b")  # NULL phones do not conflict
+    _account(db, title="c", phone="+995")
+
+    with pytest.raises(IntegrityError):
+        _account(db, title="d", phone="+995")
+
+
+def test_tg_bot_defaults(db):
+    row = _bot(db)
+    db.refresh(row)
+
+    assert row.username is None
+    assert row.created_at.tzinfo is not None
+
+
+def test_tg_target_defaults(db):
+    row = _target(db, _bot(db))
+    db.refresh(row)
+
+    assert row.is_default is False
+    assert row.checked_at is None and row.check_result is None
+    assert row.created_at.tzinfo is not None
+
+
+@pytest.mark.parametrize("kind", ["publish", "notify"])
+def test_tg_target_kind_allowed(db, kind):
+    assert _target(db, _bot(db), kind=kind).kind == kind
+
+
+def test_tg_target_kind_check(db):
+    with pytest.raises(IntegrityError):
+        _target(db, _bot(db), kind="other")
+
+
+def test_tg_target_kind_chat_unique(db):
+    bot = _bot(db)
+    _target(db, bot, kind="publish", chat_id="-1")
+    _target(db, bot, kind="notify", chat_id="-1")  # other kind is independent
+    _target(db, bot, kind="publish", chat_id="-2")
+
+    with pytest.raises(IntegrityError):
+        _target(db, bot, kind="publish", chat_id="-1")
+
+
+def test_tg_target_single_default_publish(db):
+    bot = _bot(db)
+    _target(db, bot, chat_id="-1", is_default=True)
+    _target(db, bot, chat_id="-2")  # non-default ones are unlimited
+    _target(db, bot, chat_id="-3")
+
+    with pytest.raises(IntegrityError):
+        _target(db, bot, chat_id="-4", is_default=True)
+
+
+def test_tg_target_default_only_for_publish(db):
+    with pytest.raises(IntegrityError):
+        _target(db, _bot(db), kind="notify", is_default=True)
+
+
+def test_tg_target_requires_existing_bot(db):
+    with pytest.raises(IntegrityError):
+        db.add(TgTarget(kind="publish", chat_id="-1", title="t", bot_id=999999))
+        db.flush()
+
+
+def test_tg_bot_delete_restricted_while_used(db):
+    bot = _bot(db)
+    _target(db, bot)
+
+    with pytest.raises(IntegrityError):
+        db.execute(text("DELETE FROM tg_bots WHERE id = :id"), {"id": bot.id})
+
+
+def test_tg_bot_delete_allowed_without_targets(db):
+    bot = _bot(db)
+    db.execute(text("DELETE FROM tg_bots WHERE id = :id"), {"id": bot.id})
+
+    assert db.scalar(select(func.count()).select_from(TgBot)) == 0
+
+
+def test_draft_target_id_defaults_to_null_and_set_null_on_delete(db):
+    digest = _digest(db)
+    target = _target(db, _bot(db))
+    plain = Draft(digest_id=digest.id, story_key="a", text="x")
+    linked = Draft(digest_id=digest.id, story_key="a", text="y", target_id=target.id)
+    db.add_all([plain, linked])
+    db.flush()
+    assert plain.target_id is None and linked.target_id == target.id
+
+    db.execute(text("DELETE FROM tg_targets WHERE id = :id"), {"id": target.id})
+    db.refresh(linked)
+
+    assert linked.target_id is None  # history stays, the link is cleared
+
+
+def test_draft_target_id_requires_existing_target(db):
+    digest = _digest(db)
+    with pytest.raises(IntegrityError):
+        db.add(Draft(digest_id=digest.id, story_key="a", text="x", target_id=999999))
+        db.flush()
+
+
+def test_tg_indexes_exist(db):
+    inspector = inspect(db.get_bind())
+
+    accounts = {i["name"] for i in inspector.get_indexes("tg_accounts")}
+    targets = {i["name"] for i in inspector.get_indexes("tg_targets")}
+    assert {"uq_tg_accounts_active", "uq_tg_accounts_phone"} <= accounts
+    assert {"uq_tg_targets_kind_chat", "uq_tg_targets_default_publish"} <= targets
+
+
+def test_migration_0014_adds_telegram_tables_and_downgrades_to_0013():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0013")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO digests (period_from, period_to, content) "
+                    "VALUES (now(), now(), '{\"stories\": []}')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO drafts (digest_id, story_key, text) "
+                    "SELECT id, 'a', 'old draft' FROM digests"
+                )
+            )
+        command.upgrade(config, "0014")
+        tables = set(inspect(engine).get_table_names())
+        assert {"tg_accounts", "tg_bots", "tg_targets"} <= tables
+        with engine.connect() as conn:
+            old = conn.execute(text("SELECT text, target_id FROM drafts")).one()
+        assert tuple(old) == ("old draft", None)  # old drafts have no target
+
+        command.downgrade(config, "0013")
+        tables = set(inspect(engine).get_table_names())
+        assert not {"tg_accounts", "tg_bots", "tg_targets"} & tables
+        columns = {c["name"] for c in inspect(engine).get_columns("drafts")}
+        assert "target_id" not in columns
+        assert "old draft" in {
+            r[0] for r in engine.connect().execute(text("SELECT text FROM drafts"))
+        }
+
+        command.upgrade(config, "head")
+        assert "target_id" in {c["name"] for c in inspect(engine).get_columns("drafts")}
         engine.dispose()

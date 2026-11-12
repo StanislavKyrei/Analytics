@@ -192,11 +192,12 @@
 | `request_pause_seconds` | пауза между запросами к Telegram | 1.0 (`DEFAULT_REQUEST_PAUSE_SECONDS`; не число или < 0 — тоже 1.0) | читает `request_pause` в `core/collector/channels.py`; из админки не меняется |
 | `worker_status` | состояние после тика | нет (`None`) | пишет `write_status` (`core/worker_status.py`) из `record_status`; читают `build_status`, `web/routes/settings.py`, `web/templating.py`; поля — «Состояние системы» |
 | `digest_attempts` | попытки сборки сводки текущего слота | нет (`None`) | пишет и сбрасывает `digest_step`, читает `_slot_attempts` (`core/digest/schedule.py`); ключ — `DIGEST_ATTEMPTS_KEY`; «Сводки, профиль, прогнозы, черновики» |
+| `notify_routes` | маршруты уведомлений: `{"urgent": id цели \| null, "digest": id цели \| null}`; цель — только `kind='notify'` | `{"urgent": null, "digest": null}` | читает и пишет `core/telegram_setup.py` (`notify_routes`, `set_notify_route`, `notify_target`); «Telegram: аккаунты, боты, цели» |
 
 - Админка (`web/routes/settings.py`) пишет ключи группами: `apply` проверяет ввод и сохраняет всё одной транзакцией; ошибка ввода ничего не меняет.
 - Новый ключ: читать только через `get_setting` с дефолтом в коде, добавить строку в таблицу. Начальное значение — миграцией.
 - Известное нарушение: `_roles` в `web/routes/channels.py` читает `roles` через модель `Setting`, минуя `get_setting`.
-- Секреты (`DEEPSEEK_API_KEY`, токены) в `settings` не хранятся, только в окружении.
+- Секреты в `settings` не хранятся: `DEEPSEEK_API_KEY` и `SECRETS_KEY` — в окружении, секреты Telegram — в `tg_accounts`/`tg_bots` зашифрованными (`core/secrets_box.py`, доступ — `core/telegram_setup.py`).
 
 ## Сводки, профиль, прогнозы, черновики
 
@@ -226,7 +227,19 @@
 - `create_draft(session, digest, story_key)` — по кнопке в админке (не воркер); `purpose=draft`. В вход — сюжет, позиции и до `MAX_POSTS` = 20 постов с цитатами только при `quote_ok`. Ответ `{"text"}` длиннее `MAX_TEXT` = 4000 отвергается, не режется (иначе потеряются ссылки); 2 попытки, затем `DraftFailed`.
 - Статусы `DRAFT_STATUSES`: `draft` → `approved` → `published`. `update_text` у `approved` возвращает в `draft` (одобрять заново), у `published` — `DraftStateError`. `approve` — только из `draft` с непустым текстом.
 - `publish`: только из `approved`, только по `POST /drafts/{draft_id}/publish`; воркер и сводка не публикуют. Строка блокируется `FOR UPDATE` и перечитывается — двойной клик не отправит дважды. Нет `PUBLISH_CHAT_ID` или `BotError` → `PublishError`, статус остаётся `approved`. Успех пишет `published_msg_id`.
-- `send_message` — Bot API через `httpx`, без библиотек ботов. Токен лежит в URL: ни URL, ни текст исключения `httpx` не логируются и не попадают в `BotError` (только имя класса). Текст режется до 4096 символов. Любая ошибка → `BotError`; тесты подменяют `send`.
+- Bot API — через `httpx`, без библиотек ботов. Общий `_call(method, token, payload, client=None)` возвращает объект `result`. Токен лежит в URL: ни URL, ни текст исключения `httpx` не логируются и не попадают в `BotError` (только имя класса и `description` из ответа Telegram; токен в нём заменяется на `***`). Любая ошибка → `BotError`; тесты подменяют `send` или транспорт `httpx.MockTransport`.
+- Методы: `send_message(chat_id, text, *, token, client=None)` (текст режется до 4096 символов; пока `token` необязателен — запасной из `BOT_TOKEN`, убирается в P5 п. 2.5), `get_me(token)`, `get_chat(token, chat_id)`, `get_chat_member(token, chat_id, user_id)`.
+- `check_publish_target(token, chat_id, *, api=None)` — проверка канала публикации: `getMe` → `getChat` → `getChatMember` бота. Возвращает строку-итог и не бросает `BotError`: `creator` или `administrator` (для каналов — с `can_post_messages`; в группах поля нет, достаточно админа) → «ок: …»; иначе причина (чат не найден, бот не админ, нет права публикации, не состоит в чате).
+
+## Telegram: аккаунты, боты, цели
+
+Всё, что связано с Telegram, лежит в базе (`core/telegram_setup.py` — без Telethon и без сети; ни одна функция не коммитит). Секреты — только шифротекст (`core/secrets_box.py`), расшифровка в момент использования.
+- Таблицы: `tg_accounts` (аккаунт-коллектор: `api_hash_enc`, `session_enc`, `login_state_enc`; не больше одного `is_active`), `tg_bots` (`token_enc`), `tg_targets` (`kind` = `publish` / `notify`, `chat_id`, `bot_id`, `is_default`). Уникальны `(kind, chat_id)` и один default на всю таблицу (только у `publish`).
+- Цель привязана к боту: `send_via_target` шлёт токеном бота цели; токен не читается (сменился ключ) → `BotError` без секрета.
+- Удаление: бота, на которого ссылается цель, удалить нельзя (`SetupError` «Бот используется в канале «…»»); цель из `settings.notify_routes` удалить нельзя; активный аккаунт удалить нельзя. Удаление цели не ломает `drafts` (`target_id` → `NULL`).
+- Default: первая цель `publish` становится default; при удалении default он переходит к самой старой оставшейся `publish`; без `publish` default нет.
+- Маршруты `urgent` / `digest` — в `settings.notify_routes`; выбрать можно только цель `notify`; маршрут не задан → `notify_target` = `None` (уведомление пропускается).
+- `known_secrets(session)` — все читаемые секреты для `redact`; нечитаемые пропускаются.
 
 ## Состояние системы
 
@@ -239,7 +252,7 @@
 
 ## Миграции
 
-Файлы — `core/db/migrations/versions/`, цепочка без ветвлений `0001` → `0013`; у каждой есть `downgrade`. `alembic upgrade head` выполняет web при старте (`make migrate` — ручной запуск). Как писать новую миграцию — в `core/db/CLAUDE.md`.
+Файлы — `core/db/migrations/versions/`, цепочка без ветвлений `0001` → `0014`; у каждой есть `downgrade`. `alembic upgrade head` выполняет web при старте (`make migrate` — ручной запуск). Как писать новую миграцию — в `core/db/CLAUDE.md`.
 
 | № | файл | что меняет |
 |---|---|---|
@@ -256,6 +269,7 @@
 | 0011 | `0011_post_error.py` | `posts.error` — причина статуса `error` |
 | 0012 | `0012_post_digest.py` | `posts.digest_id` (FK `digests.id`, `ix_posts_digest_id`); уже построенным сводкам проставляет посты `done` не из истории по `period_from`/`period_to` |
 | 0013 | `0013_metric_run_cursor.py` | `metric_runs.cursor_date`, `cursor_post_id`, `values_saved` |
+| 0014 | `0014_telegram_setup.py` | `tg_accounts` (CHECK `ck_tg_accounts_status`, `uq_tg_accounts_active`, `uq_tg_accounts_phone`), `tg_bots`, `tg_targets` (CHECK `ck_tg_targets_kind`, `ck_tg_targets_default_publish`, `uq_tg_targets_kind_chat`, `uq_tg_targets_default_publish`; FK на бота `RESTRICT`), `drafts.target_id` (FK `tg_targets.id`, `SET NULL`); секреты в таблицах — только шифротекст |
 
 - Тесты строят схему через `alembic upgrade head` (`tests/conftest.py`, `tests/dbutil.py`), не через `create_all`: частичные индексы и `search` живут только в миграциях.
 

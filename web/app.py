@@ -8,6 +8,7 @@ from core.db.session import SessionLocal
 from core.prompts import sync_prompts_at_startup
 from web.routes import (
     channels,
+    dev,
     digests,
     drafts,
     forecasts,
@@ -37,3 +38,4 @@ app.include_router(metrics.router)
 app.include_router(posts.router)
 app.include_router(prompts.router)
 app.include_router(settings.router)
+app.include_router(dev.router)

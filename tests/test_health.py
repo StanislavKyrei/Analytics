@@ -17,7 +17,15 @@ def test_index_is_the_digest_page_with_menu():
 
     assert response.status_code == 200
     assert "Построить сейчас" in response.text
-    for title in ("Сводка", "Каналы", "Метрики", "Промпты", "Прогнозы", "Расходы и настройки"):
+    for title in (
+        "Сводка",
+        "Каналы",
+        "Метрики",
+        "Промпты",
+        "Прогнозы",
+        "Расходы и настройки",
+        "Разработчик",
+    ):
         assert title in response.text
 
 

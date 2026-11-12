@@ -30,6 +30,7 @@
   - Вызов `call_llm` из кода-потребителя: `FakeLLM` с очередью ответов или исключений — `tests/test_extraction_step.py::test_batch_has_posts_of_one_channel`.
   - Telethon: `FakeClient` с `get_entity` и `get_messages` — `tests/test_telegram.py::test_get_channel_info`.
   - Bot API: `httpx.MockTransport` — `tests/test_bot.py::test_send_message_returns_message_id_and_builds_request`; в вебе `FakeSender` через `app.dependency_overrides[get_sender]` — `tests/test_web_drafts.py::test_publish_approved`.
+- Раздел «Разработчик» в вебе (`tests/test_web_dev.py`): Bot API подменяется через `app.dependency_overrides[get_bot_api]` (`FakeBotApi` на `SimpleNamespace`: `get_me`, `check_publish_target`, `send_message`; при `send_message` и ошибке — `BotError`), вход в Telegram — через `[get_tg_login]` (`FakeTgLogin`: async `send_code`, `sign_in_code`, `sign_in_password`, возвращают `CodeSent`/`LoginResult`, ошибки — `LoginError`/`CodeExpired`/`LoginFloodWait`; список `calls` показывает, что для активного аккаунта фейк не вызывался). Код и пароль 2FA в ответах и на странице не встречаются — проверка `assert_no_secrets`.
 - Тест не должен менять рабочую базу: данные только через `db` или `temp_database()`.
 
 ## Ловушки

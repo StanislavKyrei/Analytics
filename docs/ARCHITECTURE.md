@@ -18,11 +18,12 @@
 | Пересчёт метрики по истории | `core/metrics/runs.py` (`metric_runs_step`; запуск — `create_run`) | шаг воркера `metric_runs`; заявка — действие в админке | `metric_runs`, `metric_values` |
 | Сводка по сюжетам | `core/digest/schedule.py` (`digest_step`), `core/digest/build.py` (`build_digest`) | шаг воркера `digest` по слотам; вручную — `POST /digests/build` | `digests`, `posts.digest_id` |
 | Уведомление автору о сводке | `core/telegram_setup.py` (`notify_target`, `send_via_target`) из `digest_step` | шаг воркера `digest` | `digests.sent_at` |
+| Настройка Telegram — `/dev` | `web/routes/dev.py`, `core/telegram_setup.py`, `core/collector/accounts.py`, `core/bot.py` | админка: раздел «Разработчик» (аккаунты, боты, каналы публикации, чаты уведомлений, маршруты); пока только просмотр | `tg_accounts`, `tg_bots`, `tg_targets`, `settings.notify_routes` |
 | Профиль канала | `core/profile/profile.py` (`profile_step`) | шаг воркера `profile` | `channels.profile` |
 | Черновик поста по сюжету | `core/drafts.py` (`create_draft`) | админка: `POST /digests/{digest_id}/stories/{story_key}/draft` | `drafts` |
 | Одобрение и публикация | `core/drafts.py` (`approve`, `publish`), `core/bot.py` | админка: `POST /drafts/{draft_id}/approve`, `.../publish` | `drafts` |
 
-- Все вызовы LLM идут через `core/llm_gateway`; Telegram читается только коллектором.
+- Все вызовы LLM идут через `core/llm_gateway`; Telegram читается только коллектором. Исключения админки — только по нажатию в `/dev`: вход в аккаунт, который не активный коллектор; Bot API (`getMe`, `getChat` + `getChatMember`, тестовое сообщение); публикация одобренного черновика.
 - Публикация — только из статуса `approved`, действием человека; воркер ничего не публикует.
 - Исход прогноза автор ставит в админке (`POST /forecasts/{forecast_id}/outcome`).
 
@@ -73,6 +74,7 @@
 1. Сбор: `run_tick` (`core/collector/worker_tasks.py`) — на каждом тике читает **активный аккаунт** Telegram из `tg_accounts` (смена аккаунта в админке применяется со следующего тика; нет активного → `no_account`, статус не `authorized` → `not_authorized`, секреты не читаются → `secret_unreadable`, без подключения; подключение при `not_authorized` от сервера переводит аккаунт в `error`; успешное пишет `last_check_at` и `me`). Далее — разбор каналов `new` (в т. ч. `analyze_only`), по одной пачке истории у `backfill` (включая только что разобранные), опрос `active`, у которых `last_polled_at` старше `poll_interval_hours`. Ошибка одного канала откатывается, остальные идут дальше.
 2. Шаги LLM `LLM_STEPS` по порядку: `channel_quick` → `extraction` → `metric_runs` → `digest` → `profile` (каждый в своей сессии и своём `try`).
 3. `record_status` — запись состояния системы.
+4. Срочные уведомления: `_send_alerts(status)` — `core/alerts.check_and_send` по только что записанному статусу, в своей сессии с `commit`; без статуса (запись не удалась) шаг пропускается; любое исключение логируется, тик не падает. В лог попадают только имена отправленных событий.
 
 Лимиты за тик:
 - `EXTRACTION_BATCHES_PER_TICK` = 10 пачек извлечения (в пачке до `BATCH_SIZE` = 8 постов; сначала поток (`is_backfill=false`), затем история).
@@ -88,7 +90,7 @@
 
 `force_poll`: `run_tick` опрашивает все `active` каналы, не дожидаясь `poll_interval_hours`. В режиме цикла флаг действует на каждый тик; compose запускает воркер без него.
 
-`record_status` (`worker/main.py`) в конце тика пишет `settings.worker_status` через `build_status`/`write_status` (`core/worker_status.py`); сбой записи логируется и не пробрасывается. Ошибка шага LLM приоритетнее ошибки сбора; без новой ошибки сохраняется прежняя. Поля — в разделе «Состояние системы».
+`record_status` (`worker/main.py`) в конце тика пишет `settings.worker_status` через `build_status`/`write_status` (`core/worker_status.py`); сбой записи логируется и не пробрасывается (возвращает записанный статус или `None`). Ошибка шага LLM приоритетнее ошибки сбора; без новой ошибки сохраняется прежняя. Поля — в разделе «Состояние системы».
 
 ## Шлюз LLM
 
@@ -196,6 +198,7 @@
 | `digest_attempts` | попытки сборки сводки текущего слота | нет (`None`) | пишет и сбрасывает `digest_step`, читает `_slot_attempts` (`core/digest/schedule.py`); ключ — `DIGEST_ATTEMPTS_KEY`; «Сводки, профиль, прогнозы, черновики» |
 | `env_import` | отметка разового импорта Telegram-переменных из `.env`: `{"done_at": ISO, "imported": [подписи без значений]}` | нет (`None`) | пишет и читает `core/env_import.py` при старте воркера; «Telegram: аккаунты, боты, цели» |
 | `notify_routes` | маршруты уведомлений: `{"urgent": id цели \| null, "digest": id цели \| null}`; цель — только `kind='notify'` | `{"urgent": null, "digest": null}` | читает и пишет `core/telegram_setup.py` (`notify_routes`, `set_notify_route`, `notify_target`); «Telegram: аккаунты, боты, цели» |
+| `alerts_state` | состояние срочных уведомлений: `{event: {"state": "bad"\|"ok", "sig": str, "sent_at": ISO\|null}}` | `{}` | пишет и читает `check_and_send` (`core/alerts.py`); только после успешной отправки; «Срочные уведомления» |
 
 - Админка (`web/routes/settings.py`) пишет ключи группами: `apply` проверяет ввод и сохраняет всё одной транзакцией; ошибка ввода ничего не меняет.
 - Новый ключ: читать только через `get_setting` с дефолтом в коде, добавить строку в таблицу. Начальное значение — миграцией.
@@ -229,7 +232,7 @@
 Черновики и публикация (`core/drafts.py`, `core/bot.py`):
 - `create_draft(session, digest, story_key)` — по кнопке в админке (не воркер); `purpose=draft`. В вход — сюжет, позиции и до `MAX_POSTS` = 20 постов с цитатами только при `quote_ok`. Ответ `{"text"}` длиннее `MAX_TEXT` = 4000 отвергается, не режется (иначе потеряются ссылки); 2 попытки, затем `DraftFailed`.
 - Статусы `DRAFT_STATUSES`: `draft` → `approved` → `published`. `update_text` у `approved` возвращает в `draft` (одобрять заново), у `published` — `DraftStateError`. `approve` — только из `draft` с непустым текстом.
-- `publish`: только из `approved`, только по `POST /drafts/{draft_id}/publish`; воркер и сводка не публикуют. Строка блокируется `FOR UPDATE` и перечитывается — двойной клик не отправит дважды. `publish(session, draft, target, send=send_message)` шлёт через `send_via_target`: цель — строка `tg_targets` (`kind=publish`), токен — её бота из базы (расшифровывается в момент отправки). Админка берёт `default_publish_target`; выбор другого канала — позже. Нет цели → `PublishError` «Не задан канал публикации — добавьте его в разделе «Разработчик»»; `BotError` (в том числе нечитаемый токен) → `PublishError`; статус остаётся `approved`. Успех пишет `published_msg_id` и `target_id` (`drafts.target_id`, `ON DELETE SET NULL`).
+- `publish`: только из `approved`, только по `POST /drafts/{draft_id}/publish`; воркер и сводка не публикуют. Строка блокируется `FOR UPDATE` и перечитывается — двойной клик не отправит дважды. `publish(session, draft, target, send=send_message)` шлёт через `send_via_target`: цель — строка `tg_targets` (`kind=publish`), токен — её бота из базы (расшифровывается в момент отправки). На странице черновика — `<select name="target_id">` из `publish_targets` (выбран default); `POST /drafts/{id}/publish` берёт `target_id` (нет — `default_publish_target`; не найден или `kind` не `publish` — 400). Кнопки нет, пока нет ни одного канала публикации. В ленте и на странице опубликованного — подпись канала (`target_id` NULL — «канал удалён»). Нет цели → `PublishError` «Не задан канал публикации — добавьте его в разделе «Разработчик»»; `BotError` (в том числе нечитаемый токен) → `PublishError`; статус остаётся `approved`. Успех пишет `published_msg_id` и `target_id` (`drafts.target_id`, `ON DELETE SET NULL`).
 - Bot API — через `httpx`, без библиотек ботов. Общий `_call(method, token, payload, client=None)` возвращает объект `result`. Токен лежит в URL: ни URL, ни текст исключения `httpx` не логируются и не попадают в `BotError` (только имя класса и `description` из ответа Telegram; токен в нём заменяется на `***`). Любая ошибка → `BotError`; тесты подменяют `send` или транспорт `httpx.MockTransport`.
 - Методы: `send_message(chat_id, text, *, token, client=None)` (текст режется до 4096 символов; `token` обязателен, запасного из `BOT_TOKEN` нет), `get_me(token)`, `get_chat(token, chat_id)`, `get_chat_member(token, chat_id, user_id)`.
 - `check_publish_target(token, chat_id, *, api=None)` — проверка канала публикации: `getMe` → `getChat` → `getChatMember` бота. Возвращает строку-итог и не бросает `BotError`: `creator` или `administrator` (для каналов — с `can_post_messages`; в группах поля нет, достаточно админа) → «ок: …»; иначе причина (чат не найден, бот не админ, нет права публикации, не состоит в чате).
@@ -254,6 +257,13 @@
 - `telegram` — код из `run_tick`: `ok`, `no_account`, `not_authorized`, `secret_unreadable` (`no_credentials` и `no_session` убраны: учётные данные и сессия — в базе). Подсказки админки для Telegram, бота и чатов ведут в раздел «Разработчик» (`/dev`; `TELEGRAM_HINTS`, `FLAG_ROWS` в `web/routes/settings.py`); `deepseek`: `ok`, `no_key`, `rejected` (`auth_failed` за тик). Подписи — `TELEGRAM_LABELS`, `DEEPSEEK_LABELS`; неизвестный код показывается как есть.
 - `last_error` живёт, пока его не заменит новая ошибка шага: «здоровый» тик его не стирает. Ошибки бюджета и пика сюда не попадают.
 - Баннер «Воркер не работает» — если `parse_ts` не вернул время (статуса нет) или с тика прошло больше `WORKER_STALE` = 5 минут. Сбой чтения статуса баннер не показывает и страницу не ломает.
+
+## Срочные уведомления
+
+`core/alerts.py`: `evaluate(session, status, now)` считает события (`telegram` — код `no_account` / `not_authorized` / `secret_unreadable`; `deepseek` — `rejected`; `budget` — `month_spent >= monthly_limit_usd`; `step_error` — `last_error` из статуса, `sig` = шаг + первые 100 символов текста), `check_and_send(session, status, *, send, now)` сравнивает их с `settings.alerts_state` и шлёт сообщения.
+- Антиспам: `ok → bad` или другой `sig` — сообщение сразу; тот же `bad` — повтор не раньше чем через `ALERT_REPEAT` (6 ч) после `sent_at`; `bad → ok` — одно «восстановлено». `step_error`: одно сообщение на новый `sig`, без повторов и без «восстановлено» (когда ошибка пропала, состояние тихо становится `ok`). Возвращает список отправленного: `event` или `event:recovered`.
+- Маршрут — `notify_target(session, "urgent")`, отправка — `send_via_target` (токен бота цели). Нет маршрута, нечитаемый токен или `BotError` — warning в лог один раз за процесс, исключение не пробрасывается, `alerts_state` не меняется: сообщение уйдёт на следующем тике после исправления.
+- Тексты — 1–3 строки по-русски, без секретов, в конце ссылка `ADMIN_URL` + `/dev` (telegram) или `/settings` (остальное). Коммитит вызывающий (воркер, подзадача 4.3).
 
 ## Миграции
 

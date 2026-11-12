@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Разработчик — geo-analytics{% endblock %}
+{% block content %}
+<h1>Разработчик</h1>
+<p class="hint">Telegram: аккаунт-коллектор, боты, каналы публикации и чаты уведомлений. Секреты хранятся
+  в базе в зашифрованном виде и здесь не показываются.</p>
+{% if notice %}<p class="status ok">{{ notice }}</p>{% endif %}
+
+<p class="hint">
+{% if env_import %}
+  Импорт из .env выполнен {{ env_import.done_at|local_dt }}:
+  перенесено {{ env_import.imported|join(", ") if env_import.imported else "ничего" }};
+  эти переменные можно удалить из .env.
+{% else %}
+  Импорт из .env не выполнялся.
+{% endif %}
+</p>
+
+{% include "_dev_accounts.html" %}
+
+{% include "_dev_bots.html" %}
+
+{% for group in target_groups %}
+{% include "_dev_targets.html" %}
+{% endfor %}
+
+{% include "_dev_routes.html" %}
+{% endblock %}

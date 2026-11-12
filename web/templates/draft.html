@@ -9,7 +9,7 @@
 {% if notice %}<p class="status ok">{{ notice }}</p>{% endif %}
 
 {% if draft.status == "published" %}
-<p>Опубликовано в канал, номер сообщения: <b>{{ draft.published_msg_id }}</b>. Текст нельзя изменить.</p>
+<p>Опубликовано в канал «{{ target_label }}», номер сообщения: <b>{{ draft.published_msg_id }}</b>. Текст нельзя изменить.</p>
 <div class="text">{{ draft.text }}</div>
 {% else %}
 <form class="stack" hx-post="/drafts/{{ draft.id }}/save" hx-target="#action-result" hx-swap="innerHTML"
@@ -32,12 +32,24 @@
   </form>
   <form class="inline" hx-post="/drafts/{{ draft.id }}/publish" hx-target="#action-result"
         hx-swap="innerHTML" hx-disabled-elt="find button" hx-confirm="Опубликовать в канал?">
+    {% if can_publish %}
+    <label>Канал
+      <select name="target_id"{% if draft.status != "approved" %} disabled{% endif %}>
+        {% for t in targets %}
+        <option value="{{ t.id }}"{% if t.id == default_target_id %} selected{% endif %}>{{ t.title }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {% endif %}
     <button type="submit"
       {%- if draft.status != "approved" %} disabled title="Сначала одобрите черновик"
       {%- elif not can_publish %} disabled title="Добавьте канал публикации в разделе «Разработчик»"{% endif %}>Опубликовать</button>
   </form>
   {% if draft.status == "approved" and not can_publish %}
   <span class="hint">Добавьте канал публикации в разделе «Разработчик»</span>
+  {% endif %}
+  {% if draft.status == "approved" and can_publish and default_target_id is none %}
+  <span class="hint">Канал по умолчанию не задан: выберите канал из списка.</span>
   {% endif %}
 </div>
 <p class="hint">Одобряется последний сохранённый текст.</p>

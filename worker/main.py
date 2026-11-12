@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
+from core.alerts import check_and_send
 from core.collector.telegram import TelegramCollector, make_client
 from core.collector.worker_tasks import run_tick
 from core.config import Settings, get_settings
@@ -140,8 +141,10 @@ def record_status(
     llm: LLMStepsResult | None,
     collector_error: str | None,
     now: datetime | None = None,
-) -> None:
+) -> dict | None:
     """Write `worker_status` at the end of a tick; a failure is logged and never raised.
+
+    Returns the written status, or `None` if writing failed.
 
     A step error of the LLM steps wins over the collector error (it happened later in the tick).
     """
@@ -160,8 +163,34 @@ def record_status(
             )
             write_status(session, status)
             session.commit()
+            return status
     except Exception:
         log.exception("writing worker status failed")
+        return None
+
+
+def _send_alerts(
+    session_factory: Callable[[], AbstractContextManager[Session]],
+    status: dict | None,
+    now: datetime | None = None,
+) -> list[str]:
+    """Send urgent notifications for the status just written; never raises.
+
+    Own session, committed here. Without a status (writing failed) nothing is checked. Only the
+    names of the sent events are logged, never the status contents.
+    """
+    if status is None:
+        return []
+    try:
+        with session_factory() as session:
+            sent = check_and_send(session, status, now=now or datetime.now(UTC))
+            session.commit()
+    except Exception:
+        log.exception("sending urgent alerts failed")
+        return []
+    if sent:
+        log.info("urgent alerts sent: %s", ", ".join(sent))
+    return sent
 
 
 def tick(force_poll: bool = False) -> None:
@@ -191,9 +220,10 @@ def tick(force_poll: bool = False) -> None:
     except Exception:
         log.exception("llm steps failed")
 
-    record_status(
+    status = record_status(
         settings, SessionLocal, telegram=telegram, llm=llm, collector_error=collector_error
     )
+    _send_alerts(SessionLocal, status)
 
 
 def main(argv: list[str] | None = None) -> None:

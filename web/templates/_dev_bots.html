@@ -1,0 +1,33 @@
+<h2>Боты</h2>
+{% if bots %}
+<table>
+  <thead><tr><th>Подпись</th><th>Имя бота</th><th>Токен</th><th></th></tr></thead>
+  <tbody>
+  {% for b in bots %}
+    <tr>
+      <td>{{ b.title }}</td>
+      <td>{% if b.username %}@{{ b.username }}{% else %}—{% endif %}</td>
+      <td>{% if b.unreadable %}секрет не читается — введите заново{% else %}задан{% endif %}</td>
+      <td>
+        <form class="inline" hx-post="/dev/bots/{{ b.id }}/delete" hx-target="#bot-result" hx-swap="innerHTML"
+              hx-confirm="Удалить бота «{{ b.title }}»?" method="post" action="/dev/bots/{{ b.id }}/delete">
+          <button type="submit">Удалить</button>
+        </form>
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if bots_more %}<p class="meta">Показаны первые {{ limit }}.</p>{% endif %}
+{% else %}
+<p>Ботов нет.</p>
+{% endif %}
+
+<form class="stack" hx-post="/dev/bots" hx-target="#bot-result" hx-swap="innerHTML"
+      hx-disabled-elt="find button" method="post" action="/dev/bots">
+  <label>Подпись <input type="text" name="title" required maxlength="100"></label>
+  <label>Токен бота <input type="password" name="token" required autocomplete="off"></label>
+  <button type="submit">Добавить бота</button>
+  <span class="hint">Токен проверяется запросом getMe к Bot API и сохраняется зашифрованным; потом он не показывается.</span>
+</form>
+<div id="bot-result"></div>

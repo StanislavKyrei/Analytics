@@ -2,6 +2,7 @@ import json
 import logging
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from pydantic import SecretStr
@@ -281,3 +282,87 @@ def test_record_status_write_failure_is_logged_not_raised(caplog):
             _settings(), broken, telegram="ok", llm=None, collector_error=None, now=NOW
         )
     assert "writing worker status failed" in caplog.text
+
+
+def test_record_status_returns_written_status(db):
+    status = _record(db, telegram="no_account")
+    assert status == worker_main.record_status(
+        _settings(),
+        lambda: nullcontext(db),
+        telegram="no_account",
+        llm=None,
+        collector_error=None,
+        now=NOW,
+    )
+    assert status["telegram"] == "no_account"
+
+
+def test_record_status_returns_none_on_failure():
+    @contextmanager
+    def broken():
+        raise RuntimeError("db is down")
+        yield
+
+    assert (
+        worker_main.record_status(
+            _settings(), broken, telegram="ok", llm=None, collector_error=None, now=NOW
+        )
+        is None
+    )
+
+
+def test_send_alerts_passes_status_and_commits(db, monkeypatch):
+    calls = []
+
+    def fake_check(session, status, **kw):
+        calls.append((session, status, kw))
+        return ["telegram"]
+
+    monkeypatch.setattr(worker_main, "check_and_send", fake_check)
+    status = {"telegram": "no_account"}
+    assert worker_main._send_alerts(lambda: nullcontext(db), status, NOW) == ["telegram"]
+    assert len(calls) == 1
+    assert calls[0][0] is db
+    assert calls[0][1] is status
+    assert calls[0][2]["now"] == NOW
+
+
+def test_send_alerts_without_status_is_skipped(db, monkeypatch):
+    def fail(*a, **kw):
+        raise AssertionError("must not be called")
+
+    monkeypatch.setattr(worker_main, "check_and_send", fail)
+    assert worker_main._send_alerts(lambda: nullcontext(db), None, NOW) == []
+
+
+def test_send_alerts_exception_is_logged_not_raised(db, monkeypatch, caplog):
+    def boom(*a, **kw):
+        raise RuntimeError("send exploded")
+
+    monkeypatch.setattr(worker_main, "check_and_send", boom)
+    with caplog.at_level(logging.ERROR, logger="worker"):
+        assert worker_main._send_alerts(lambda: nullcontext(db), {"telegram": "ok"}, NOW) == []
+    assert "sending urgent alerts failed" in caplog.text
+
+
+def test_tick_sends_alerts_with_recorded_status_and_survives_failure(monkeypatch, caplog):
+    status = {"telegram": "not_authorized"}
+    seen = []
+
+    async def fake_run_tick(*a, **kw):
+        return SimpleNamespace(
+            telegram="not_authorized", resolved=0, backfilled=0, polled=0, errors=0
+        )
+
+    def boom(session, st, **kw):
+        seen.append(st)
+        raise RuntimeError("send exploded")
+
+    monkeypatch.setattr(worker_main, "run_tick", fake_run_tick)
+    monkeypatch.setattr(worker_main, "run_llm_steps", lambda *a, **kw: None)
+    monkeypatch.setattr(worker_main, "record_status", lambda *a, **kw: status)
+    monkeypatch.setattr(worker_main, "check_and_send", boom)
+    with caplog.at_level(logging.ERROR, logger="worker"):
+        worker_main.tick()
+    assert seen == [status]
+    assert "sending urgent alerts failed" in caplog.text

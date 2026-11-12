@@ -42,6 +42,7 @@ core/                     общий Python-пакет
   drafts.py               черновики постов для канала автора, одобрение, публикация
   worker_status.py        блок «Состояние системы» (settings.worker_status)
   bot.py                  отправка сообщений через Bot API
+  alerts.py               срочные уведомления: события (evaluate) и тексты сообщений
 web/                      админка → свой CLAUDE.md
   app.py routes/ templates/ static/   приложение; роуты; шаблоны (_*.html — части для HTMX); CSS, htmx, echarts
   templating.py           единое окружение Jinja2: фильтры, глобалы, баннер бюджета

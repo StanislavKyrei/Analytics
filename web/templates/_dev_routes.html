@@ -1,0 +1,38 @@
+<h2>Маршруты уведомлений</h2>
+{% if notify_options %}
+<form class="stack" hx-post="/dev/routes" hx-target="#route-result" hx-swap="innerHTML"
+      hx-disabled-elt="find button" method="post" action="/dev/routes">
+  {% for r in routes %}
+  <label>{{ r.title }}
+    <select name="{{ r.route }}">
+      <option value=""{% if r.target_id is none %} selected{% endif %}>не отправлять</option>
+      {% for o in notify_options %}<option value="{{ o.id }}"{% if o.id == r.target_id %} selected{% endif %}>{{ o.title }}</option>{% endfor %}
+    </select>
+  </label>
+  {% endfor %}
+  <button type="submit">Сохранить маршруты</button>
+</form>
+{% else %}
+<p class="hint">Чтобы настроить маршруты, сначала добавьте чат уведомлений.</p>
+{% endif %}
+
+<table>
+  <thead><tr><th>Что</th><th>Куда</th><th></th></tr></thead>
+  <tbody>
+  {% for r in routes %}
+    <tr>
+      <td>{{ r.title }}</td>
+      <td>{{ r.target or "не задан" }}</td>
+      <td>
+        {% if r.target_id is not none %}
+        <form class="inline" hx-post="/dev/routes/{{ r.route }}/test" hx-target="#route-result" hx-swap="innerHTML"
+              hx-disabled-elt="find button" method="post" action="/dev/routes/{{ r.route }}/test">
+          <button type="submit">Отправить тестовое сообщение</button>
+        </form>
+        {% endif %}
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+<div id="route-result"></div>

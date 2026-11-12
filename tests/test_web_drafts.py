@@ -286,6 +286,74 @@ def test_publish_approved(client, db, digest):  # noqa: F811
     assert "4242" in page and "<textarea" not in page  # read-only
 
 
+def add_target(db, chat_id, token, title, kind="publish"):
+    bot = create_bot(db, title=f"Бот {title}", token=token, username=None)
+    target = create_target(db, kind=kind, chat_id=chat_id, title=title, bot_id=bot.id)
+    db.commit()
+    return target
+
+
+def test_publish_to_chosen_non_default_target(client, db, digest):  # noqa: F811
+    default = configure_chat(db)
+    other = add_target(db, "-1002", "222:other-token", "Второй канал")
+    draft = make_draft(db, digest, status="approved", text="Пост")
+    sender = FakeSender(result=55)
+    use_sender(sender)
+
+    page = client.get(f"/drafts/{draft.id}").text
+    assert 'name="target_id"' in page and "Второй канал" in page
+    assert f'<option value="{default.id}" selected>' in page
+
+    response = client.post(
+        f"/drafts/{draft.id}/publish", data={"target_id": str(other.id)}, headers=HX
+    )
+
+    assert response.status_code == 200
+    assert sender.calls == [("-1002", "Пост", "222:other-token")]
+    db.refresh(draft)
+    assert (draft.status, draft.target_id) == ("published", other.id)
+    assert "Второй канал" in client.get(f"/drafts/{draft.id}").text
+    assert "Второй канал" in client.get("/drafts").text
+
+
+@pytest.mark.parametrize("kind", ["notify", "missing", "junk"])
+def test_publish_wrong_target_is_400(client, db, digest, kind):  # noqa: F811
+    configure_chat(db)
+    draft = make_draft(db, digest, status="approved")
+    sender = FakeSender()
+    use_sender(sender)
+    if kind == "notify":
+        value = str(add_target(db, "-1003", "333:notify", "Уведомления", kind="notify").id)
+    else:
+        value = "999999" if kind == "missing" else "abc"
+
+    response = client.post(f"/drafts/{draft.id}/publish", data={"target_id": value})
+
+    assert response.status_code == 400 and "Канал публикации не найден" in response.text
+    assert sender.calls == []
+    db.refresh(draft)
+    assert draft.status == "approved"
+
+
+def test_no_select_without_publish_targets(client, db, digest):  # noqa: F811
+    add_target(db, "-1003", "333:notify", "Уведомления", kind="notify")  # not a publish target
+    draft = make_draft(db, digest, status="approved")
+    page = client.get(f"/drafts/{draft.id}").text
+    assert 'name="target_id"' not in page
+    assert "Добавьте канал публикации в разделе «Разработчик»" in page
+
+
+def test_list_and_page_caption_of_deleted_target(client, db, digest):  # noqa: F811
+    draft = make_draft(db, digest, status="published", published_msg_id=7)
+    assert "канал удалён" in client.get("/drafts").text
+    assert "канал удалён" in client.get(f"/drafts/{draft.id}").text
+    target = configure_chat(db)
+    draft.target_id = target.id
+    db.commit()
+    assert "канал удалён" not in client.get("/drafts").text
+    assert "«Канал»" in client.get(f"/drafts/{draft.id}").text
+
+
 @pytest.mark.parametrize("status", ["draft", "published"])
 def test_publish_requires_approved(client, db, digest, status):  # noqa: F811
     draft = make_draft(

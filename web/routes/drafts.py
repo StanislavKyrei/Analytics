@@ -12,7 +12,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from core.db.models import Digest, Draft
+from core.db.models import Digest, Draft, TgTarget
 from core.drafts import (
     MAX_TEXT,
     DraftFailed,
@@ -25,7 +25,7 @@ from core.drafts import (
     update_text,
 )
 from core.llm_gateway import BudgetExceeded, LLMError, PeakHoursDeferred
-from core.telegram_setup import default_publish_target
+from core.telegram_setup import default_publish_target, publish_targets
 from web.deps import LlmDep, SenderDep, SessionDep
 from web.templating import templates
 
@@ -71,12 +71,18 @@ def story_title(digest: Digest | None, story_key: str) -> str:
     return story_key
 
 
+def target_label(target: TgTarget | None) -> str:
+    """Caption of the publishing channel of a published draft; NULL target means it was deleted."""
+    return target.title if target is not None else "канал удалён"
+
+
 def draft_rows(session: Session, page: int) -> tuple[list[dict[str, Any]], int]:
     """One page of drafts (the most recently changed first) and the total number of drafts."""
     total = session.scalar(select(func.count()).select_from(Draft)) or 0
     rows = session.execute(
-        select(Draft, Digest)
+        select(Draft, Digest, TgTarget)
         .outerjoin(Digest, Digest.id == Draft.digest_id)
+        .outerjoin(TgTarget, TgTarget.id == Draft.target_id)
         .order_by(Draft.updated_at.desc(), Draft.id.desc())
         .limit(PAGE_SIZE)
         .offset((page - 1) * PAGE_SIZE)
@@ -86,8 +92,9 @@ def draft_rows(session: Session, page: int) -> tuple[list[dict[str, Any]], int]:
             "draft": draft,
             "title": story_title(digest, draft.story_key),
             "digest_id": draft.digest_id,
+            "target_label": target_label(target),
         }
-        for draft, digest in rows
+        for draft, digest, target in rows
     ], total
 
 
@@ -136,11 +143,17 @@ def draft_create(
 def draft_page(request: Request, draft_id: int, session: SessionDep, notice: str = ""):
     draft = _get_draft(session, draft_id)
     digest = session.get(Digest, draft.digest_id)
+    targets = publish_targets(session)
+    default = default_publish_target(session)
+    target = session.get(TgTarget, draft.target_id) if draft.target_id else None
     context = {
         "draft": draft,
         "title": story_title(digest, draft.story_key),
         "status_label": STATUS_LABELS.get(draft.status, draft.status),
-        "can_publish": default_publish_target(session) is not None,
+        "targets": targets,
+        "default_target_id": default.id if default else None,
+        "can_publish": bool(targets),
+        "target_label": target_label(target),
         "max_text": MAX_TEXT,
         "notice": NOTICES.get(notice),
         "length": len((draft.text or "").strip()),
@@ -186,14 +199,30 @@ def draft_approve(request: Request, draft_id: int, session: SessionDep):
 
 
 @router.post("/drafts/{draft_id}/publish")
-def draft_publish(request: Request, draft_id: int, session: SessionDep, sender: SenderDep):
-    """Send an approved draft to the default publishing channel. Only by this explicit POST.
+def draft_publish(
+    request: Request,
+    draft_id: int,
+    session: SessionDep,
+    sender: SenderDep,
+    target_id: Annotated[str, Form()] = "",
+):
+    """Send an approved draft to the chosen publishing channel. Only by this explicit POST.
 
-    Choosing another channel comes later (P5 step 3.7).
+    No `target_id` means the default channel; a missing target or one of another kind is a 400.
     """
     draft = _get_draft(session, draft_id)
+    target_id = target_id.strip()
+    if target_id:
+        try:
+            target = session.get(TgTarget, int(target_id))
+        except ValueError:
+            target = None
+        if target is None or target.kind != "publish":
+            return _fail(session, "Канал публикации не найден")
+    else:
+        target = default_publish_target(session)
     try:
-        publish(session, draft, default_publish_target(session), send=sender)
+        publish(session, draft, target, send=sender)
     except (DraftStateError, PublishError) as e:
         return _fail(session, str(e))
     session.commit()

@@ -1,0 +1,355 @@
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import text
+
+from core import alerts
+from core.alerts import ALERT_REPEAT, EVENTS, check_and_send, evaluate, recovery_text
+from core.bot import BotError
+from core.db.models import LlmUsage, TgBot
+from core.db.settings import get_setting, set_setting
+from core.telegram_setup import create_bot, create_target, set_notify_route
+
+NOW = datetime(2026, 11, 15, 12, 0, tzinfo=UTC)
+URL = "http://admin.example:8000/"
+
+
+def status(**over):
+    base = {"telegram": "ok", "deepseek": "ok", "last_error": None}
+    base.update(over)
+    return base
+
+
+def usage(db, cost, ts=NOW):
+    db.add(
+        LlmUsage(
+            ts=ts,
+            purpose="extraction",
+            priority="daily",
+            model="m",
+            input_tokens=0,
+            cached_tokens=0,
+            output_tokens=0,
+            cost_usd=cost,
+            ok=True,
+        )
+    )
+    db.flush()
+
+
+def run(db, st, admin_url=URL):
+    return evaluate(db, st, NOW, admin_url=admin_url)
+
+
+def assert_text(text, path):
+    lines = text.split("\n")
+    assert 1 <= len(lines) <= 3
+    assert lines[-1] == "http://admin.example:8000" + path
+
+
+def test_all_ok(db):
+    set_setting(db, "monthly_limit_usd", 20)
+    result = run(db, status())
+    assert set(result) == set(EVENTS)
+    assert not any(c.bad for c in result.values())
+
+
+@pytest.mark.parametrize("code", ["no_account", "not_authorized", "secret_unreadable"])
+def test_telegram_bad(db, code):
+    check = run(db, status(telegram=code))["telegram"]
+    assert check.bad
+    assert check.sig == code
+    assert_text(check.text, "/dev")
+
+
+def test_telegram_ok_and_missing(db):
+    assert not run(db, status(telegram="ok"))["telegram"].bad
+    assert not run(db, {})["telegram"].bad
+
+
+def test_deepseek(db):
+    bad = run(db, status(deepseek="rejected"))["deepseek"]
+    assert bad.bad
+    assert_text(bad.text, "/settings")
+    assert not run(db, status(deepseek="no_key"))["deepseek"].bad
+    assert not run(db, status(deepseek="ok"))["deepseek"].bad
+
+
+def test_budget_over_limit(db):
+    set_setting(db, "monthly_limit_usd", 5)
+    usage(db, 4.99)
+    assert not run(db, status())["budget"].bad
+    usage(db, 0.01)
+    check = run(db, status())["budget"]
+    assert check.bad
+    assert_text(check.text, "/settings")
+    assert "$5.00" in check.text
+
+
+def test_budget_counts_only_current_month(db):
+    set_setting(db, "monthly_limit_usd", 5)
+    usage(db, 100, ts=datetime(2026, 10, 31, 23, 0, tzinfo=UTC))
+    assert not run(db, status())["budget"].bad
+
+
+def test_budget_default_limit(db):
+    db.execute(text("DELETE FROM settings WHERE key = 'monthly_limit_usd'"))
+    usage(db, 19.9)
+    assert not run(db, status())["budget"].bad
+    usage(db, 0.1)
+    assert run(db, status())["budget"].bad
+
+
+def test_step_error_sig_and_text(db):
+    err = {"step": "digest", "text": "boom\nsecond line " + "x" * 300, "at": NOW.isoformat()}
+    check = run(db, status(last_error=err))["step_error"]
+    assert check.bad
+    assert check.sig == ("digest: " + " ".join(err["text"].split())[:100])
+    assert_text(check.text, "/settings")
+    assert "«digest»" in check.text
+
+
+def test_step_error_sig_differs(db):
+    a = run(db, status(last_error={"step": "digest", "text": "one"}))["step_error"]
+    b = run(db, status(last_error={"step": "digest", "text": "two"}))["step_error"]
+    c = run(db, status(last_error={"step": "extraction", "text": "one"}))["step_error"]
+    assert len({a.sig, b.sig, c.sig}) == 3
+    same = run(db, status(last_error={"step": "digest", "text": "one"}))["step_error"]
+    assert same.sig == a.sig
+
+
+def test_step_error_absent(db):
+    assert not run(db, status(last_error=None))["step_error"].bad
+    assert not run(db, status(last_error="broken"))["step_error"].bad
+
+
+def test_default_admin_url_from_settings(db, monkeypatch):
+    monkeypatch.setattr(
+        "core.alerts.get_settings", lambda: type("S", (), {"admin_url": "http://h"})
+    )
+    check = evaluate(db, status(telegram="no_account"), NOW)["telegram"]
+    assert check.text.endswith("http://h/dev")
+
+
+@pytest.mark.parametrize(
+    ("event", "path"), [("telegram", "/dev"), ("deepseek", "/settings"), ("budget", "/settings")]
+)
+def test_recovery_text(event, path):
+    text = recovery_text(event, URL)
+    assert text.startswith("Восстановлено")
+    assert_text(text, path)
+
+
+def test_recovery_text_step_error_has_none():
+    with pytest.raises(ValueError):
+        recovery_text("step_error", URL)
+
+
+def test_texts_have_no_secrets(db):
+    # the step text is already redacted by the worker; the alert adds only fixed words and the link
+    err = {"step": "collector", "text": "bad ***", "at": NOW.isoformat()}
+    set_setting(db, "monthly_limit_usd", 0)
+    result = run(db, status(telegram="not_authorized", deepseek="rejected", last_error=err))
+    assert all(c.bad for c in result.values())
+    for check in result.values():
+        assert "api_hash" not in check.text
+        assert "session" not in check.text.lower()
+        assert len(check.text.split("\n")) <= 3
+    assert "bad ***" in result["step_error"].text
+
+
+# --- check_and_send ---
+
+TOKEN = "123:secret-token"
+H = timedelta(hours=1)
+
+
+class Sender:
+    """Fake `send`: records (chat_id, text, token); `fail` makes it raise BotError."""
+
+    def __init__(self):
+        self.calls = []
+        self.fail = False
+
+    def __call__(self, chat_id, text, *, token, client=None):
+        if self.fail:
+            raise BotError("Bot API: chat not found")
+        self.calls.append((chat_id, text, token))
+        return 1
+
+
+@pytest.fixture(autouse=True)
+def _reset_logged():
+    alerts._logged.clear()
+
+
+def add_route(db, chat_id="-100500", route="urgent"):
+    bot = create_bot(db, title="Бот", token=TOKEN, username="b")
+    target = create_target(db, kind="notify", chat_id=chat_id, title="Алерты", bot_id=bot.id)
+    set_notify_route(db, route, target.id)
+    return target
+
+
+@pytest.fixture
+def target(db):
+    set_setting(db, "monthly_limit_usd", 20)
+    return add_route(db)
+
+
+def go(db, send, st, at=NOW):
+    return check_and_send(db, st, send=send, now=at, admin_url=URL)
+
+
+def state(db):
+    return get_setting(db, "alerts_state", {})
+
+
+def test_ok_to_bad_sends_one_message(db, target):
+    send = Sender()
+    assert go(db, send, status(telegram="not_authorized")) == ["telegram"]
+    assert len(send.calls) == 1
+    chat_id, text_, token = send.calls[0]
+    assert (chat_id, token) == ("-100500", TOKEN)
+    assert_text(text_, "/dev")
+    assert state(db)["telegram"] == {
+        "state": "bad",
+        "sig": "not_authorized",
+        "sent_at": NOW.isoformat(),
+    }
+    assert "deepseek" not in state(db)
+
+
+def test_all_ok_sends_nothing_and_writes_nothing(db, target):
+    send = Sender()
+    assert go(db, send, status()) == []
+    assert send.calls == []
+    assert get_setting(db, "alerts_state") is None
+
+
+def test_same_bad_silent_for_an_hour_then_repeats_after_six(db, target):
+    send = Sender()
+    st = status(telegram="no_account")
+    go(db, send, st)
+    assert go(db, send, st, NOW + H) == []
+    assert go(db, send, st, NOW + ALERT_REPEAT - timedelta(seconds=1)) == []
+    assert len(send.calls) == 1
+    later = NOW + 6 * H
+    assert go(db, send, st, later) == ["telegram"]
+    assert len(send.calls) == 2
+    assert state(db)["telegram"]["sent_at"] == later.isoformat()
+    # the repeat window starts from the last message
+    assert go(db, send, st, later + H) == []
+
+
+def test_different_sig_sends_at_once(db, target):
+    send = Sender()
+    go(db, send, status(telegram="no_account"))
+    assert go(db, send, status(telegram="not_authorized"), NOW + H) == ["telegram"]
+    assert len(send.calls) == 2
+    assert state(db)["telegram"]["sig"] == "not_authorized"
+
+
+def test_bad_to_ok_sends_recovery_once(db, target):
+    send = Sender()
+    go(db, send, status(deepseek="rejected"))
+    assert go(db, send, status(), NOW + H) == ["deepseek:recovered"]
+    assert send.calls[-1][1].startswith("Восстановлено")
+    assert state(db)["deepseek"]["state"] == "ok"
+    assert go(db, send, status(), NOW + 2 * H) == []
+    assert len(send.calls) == 2
+    # a new problem after recovery is a new message
+    assert go(db, send, status(deepseek="rejected"), NOW + 3 * H) == ["deepseek"]
+
+
+def test_budget_event(db, target):
+    send = Sender()
+    set_setting(db, "monthly_limit_usd", 0)
+    assert go(db, send, status()) == ["budget"]
+    assert_text(send.calls[0][1], "/settings")
+    set_setting(db, "monthly_limit_usd", 20)
+    assert go(db, send, status(), NOW + H) == ["budget:recovered"]
+
+
+def test_step_error_once_per_sig_no_repeat_no_recovery(db, target):
+    send = Sender()
+    err = {"step": "digest", "text": "boom", "at": NOW.isoformat()}
+    assert go(db, send, status(last_error=err)) == ["step_error"]
+    assert go(db, send, status(last_error=err), NOW + 12 * H) == []
+    err2 = {"step": "digest", "text": "other", "at": NOW.isoformat()}
+    assert go(db, send, status(last_error=err2), NOW + 13 * H) == ["step_error"]
+    assert len(send.calls) == 2
+    assert state(db)["step_error"]["sig"] == "digest: other"
+    # error gone: the state becomes ok silently
+    assert go(db, send, status(), NOW + 14 * H) == []
+    assert len(send.calls) == 2
+    assert state(db)["step_error"]["state"] == "ok"
+    # the same error showing up again is reported again
+    assert go(db, send, status(last_error=err2), NOW + 15 * H) == ["step_error"]
+
+
+def test_no_route_sends_nothing_keeps_state_then_sends(db, caplog):
+    set_setting(db, "monthly_limit_usd", 20)
+    send = Sender()
+    st = status(telegram="no_account")
+    with caplog.at_level("WARNING", logger="core.alerts"):
+        assert go(db, send, st) == []
+        assert go(db, send, st, NOW + H) == []
+    assert send.calls == []
+    assert get_setting(db, "alerts_state") is None
+    assert len([r for r in caplog.records if r.name == "core.alerts"]) == 1  # logged once
+    add_route(db, chat_id="-7")
+    assert go(db, send, st, NOW + 2 * H) == ["telegram"]
+    assert len(send.calls) == 1
+
+
+def test_digest_route_is_not_urgent(db):
+    set_setting(db, "monthly_limit_usd", 20)
+    add_route(db, route="digest")
+    send = Sender()
+    assert go(db, send, status(telegram="no_account")) == []
+    assert send.calls == []
+
+
+def test_bot_error_not_raised_state_unchanged_then_retry(db, target, caplog):
+    send = Sender()
+    send.fail = True
+    st = status(telegram="no_account")
+    with caplog.at_level("WARNING", logger="core.alerts"):
+        assert go(db, send, st) == []
+        assert go(db, send, st, NOW + H) == []
+    assert get_setting(db, "alerts_state") is None
+    records = [r for r in caplog.records if r.name == "core.alerts"]
+    assert len(records) == 1
+    assert TOKEN not in records[0].getMessage()
+    assert "-100500" not in records[0].getMessage()
+    send.fail = False
+    assert go(db, send, st, NOW + 2 * H) == ["telegram"]
+
+
+def test_bot_error_on_recovery_keeps_bad_state(db, target):
+    send = Sender()
+    go(db, send, status(telegram="no_account"))
+    send.fail = True
+    assert go(db, send, status(), NOW + H) == []
+    assert state(db)["telegram"]["state"] == "bad"
+    send.fail = False
+    assert go(db, send, status(), NOW + 2 * H) == ["telegram:recovered"]
+
+
+def test_unreadable_bot_token_is_not_raised(db, target, caplog):
+    db.get(TgBot, target.bot_id).token_enc = "garbage"
+    db.flush()
+    send = Sender()
+    with caplog.at_level("WARNING", logger="core.alerts"):
+        assert go(db, send, status(telegram="no_account")) == []
+    assert send.calls == []
+    assert get_setting(db, "alerts_state") is None
+    assert "garbage" not in caplog.text
+
+
+def test_events_are_independent(db, target):
+    send = Sender()
+    go(db, send, status(telegram="no_account"))
+    sent = go(db, send, status(telegram="no_account", deepseek="rejected"), NOW + H)
+    assert sent == ["deepseek"]
+    assert set(state(db)) == {"telegram", "deepseek"}

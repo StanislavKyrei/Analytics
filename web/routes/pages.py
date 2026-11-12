@@ -5,7 +5,16 @@ from core.db.session import db_is_up
 from web.templating import MENU, templates
 
 # Sections served by their own routers; the rest are stubs.
-IMPLEMENTED = {"/", "/channels", "/metrics", "/prompts", "/forecasts", "/drafts", "/settings"}
+IMPLEMENTED = {
+    "/",
+    "/channels",
+    "/metrics",
+    "/prompts",
+    "/forecasts",
+    "/drafts",
+    "/settings",
+    "/dev",
+}
 
 router = APIRouter()
 

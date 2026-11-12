@@ -4,5 +4,6 @@
 
 | Задание | Файл | Ветка | Пункты | Статус | Дата | Коммит | Заметки |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| P2 | docs/tasks/P2-mvp.md | task/P2-mvp | 1/11 | выполнено (код) | 2026-11-10 | fbcc1cb | постановка: docs/requests/P2.md. Проверки с ключами — docs/CHECKLIST.md |
-| P3 | docs/tasks/P3-fixes.md | task/P3-fixes | 7/7 | выполнено | 2026-11-10 | 5b63681 | постановка: docs/requests/P3.md |
+| P2 | docs/tasks/archive/P2-mvp.md | task/P2-mvp | 1/11 | выполнено (код) | 2026-11-10 | fbcc1cb | постановка: docs/requests/P2.md. Шаги с ключами не проверены → docs/CHECKLIST.md |
+| P3 | docs/tasks/archive/P3-fixes.md | task/P3-fixes | 7/7 | выполнено | 2026-11-10 | e3b40a3 | постановка: docs/requests/P3.md |
+| P4 | docs/tasks/P4-docs.md | task/P4-docs | 6/6 | выполнено | 2026-11-12 | c5b467f | постановка: docs/requests/P4.md. 6.5 («План v4» в docs/spec/plan-v4.md) пропущена; файл можно добавить позже |

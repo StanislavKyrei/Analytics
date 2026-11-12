@@ -1,0 +1,282 @@
+# Архитектура geo-analytics
+
+Единое место для того, что не видно из кода за минуту: поток данных, статусы и переходы, тик воркера, шлюз LLM, настройки, миграции, расхождения с ранними планами.
+Читать перед задачей, которая затрагивает воркер, статусы `channels`/`posts`, шлюз LLM или таблицу `settings`.
+Структура репозитория, жёсткие правила и словарь — в корневом `CLAUDE.md`; запуск и вход — в `README.md` и `docs/CHECKLIST.md`.
+Имена функций и статусов взяты из кода; при расхождении прав код.
+
+## Поток данных
+
+Цепочка: Telegram → `posts` → извлечение → значения метрик и прогнозы → сводка → черновики → публикация после одобрения.
+
+| Шаг | Модуль | Кто запускает | Таблицы |
+|---|---|---|---|
+| Постановка канала в очередь | `core/collector/channels.py` (`queue_channel`) | админка: `POST /channels`; CLI `core/collector/cli.py` | `channels` |
+| Разбор канала, история, опрос новых | `core/collector/worker_tasks.py` (`run_tick`), Telethon в `core/collector/telegram.py`, запись `core/collector/store.py` (`save_posts`) | шаг воркера (сбор), первым в `tick()` | `channels`, `posts` |
+| Быстрый анализ канала (роль, темы, цель) | `core/profile/quick.py` (`quick_analysis_step`) | шаг воркера `channel_quick` | `channels.quick` |
+| Извлечение: итог, утверждения, прогнозы, цифры, события | `core/extraction/step.py` (`extraction_step`), `core/extraction/run.py` (`extract_posts`, `save_results`) | шаг воркера `extraction` | `extractions`, `forecasts`, `prompt_snapshots`, `metric_values`, `posts.status` |
+| Пересчёт метрики по истории | `core/metrics/runs.py` (`metric_runs_step`; запуск — `create_run`) | шаг воркера `metric_runs`; заявка — действие в админке | `metric_runs`, `metric_values` |
+| Сводка по сюжетам | `core/digest/schedule.py` (`digest_step`), `core/digest/build.py` (`build_digest`) | шаг воркера `digest` по слотам; вручную — `POST /digests/build` | `digests`, `posts.digest_id` |
+| Уведомление автору о сводке | `core/bot.py` (`send_message`) из `digest_step` | шаг воркера `digest` | `digests.sent_at` |
+| Профиль канала | `core/profile/profile.py` (`profile_step`) | шаг воркера `profile` | `channels.profile` |
+| Черновик поста по сюжету | `core/drafts.py` (`create_draft`) | админка: `POST /digests/{digest_id}/stories/{story_key}/draft` | `drafts` |
+| Одобрение и публикация | `core/drafts.py` (`approve`, `publish`), `core/bot.py` | админка: `POST /drafts/{draft_id}/approve`, `.../publish` | `drafts` |
+
+- Все вызовы LLM идут через `core/llm_gateway`; Telegram читается только коллектором.
+- Публикация — только из статуса `approved`, действием человека; воркер ничего не публикует.
+- Исход прогноза автор ставит в админке (`POST /forecasts/{forecast_id}/outcome`).
+
+## Статусы каналов и постов
+
+`channels.status` (`CHANNEL_STATUSES` в `core/db/models.py`): `new`, `review`, `backfill`, `active`, `paused`, `rejected`.
+`posts.status` (`POST_STATUSES`): `new`, `skipped`, `done`, `error`. Оба значения защищены CHECK-ограничением.
+
+Переходы канала:
+
+| Из → в | Кто | Когда |
+|---|---|---|
+| — → `new` | `queue_channel` (`core/collector/channels.py`) через `channels_add` | канал добавлен; при «Быстром анализе» `analyze_only=true` |
+| `new` → `backfill` | `resolve_step` (`core/collector/worker_tasks.py`) | канал найден в Telegram (не `analyze_only`) |
+| `new` → `review` | `quick_fetch_step` (`worker_tasks.py`) | `analyze_only`: собраны счётчики и выборка текстов |
+| `new` → `rejected` | `_reject` в `_fetch_info` (`worker_tasks.py`) | канал не найден, это не канал, либо `tg_id` уже есть у живого канала; причина — в `channels.error` |
+| `review` → `backfill` | `approve_review` (`core/collector/channels.py`), `channel_approve` | автор выбрал период 1/3/6/12 месяцев |
+| `review` → `rejected` | `reject_review`, `channel_reject` | автор отклонил после быстрого анализа |
+| `backfill` → `active` | `backfill_step` (`worker_tasks.py`) | пустая пачка или самое старое сообщение старше `backfill_since`; ставится `last_polled_at` |
+| `backfill`/`active` → `paused` | `channel_pause` (`web/routes/channels.py`) | пауза из админки |
+| `paused` → `active` / `backfill` | `channel_resume` | `active`, если история дочитана (`history_finished`: есть `last_polled_at`), иначе `backfill` |
+
+- Ошибка в `resolve_step`/`backfill_step`/`poll_step` (сеть, FloodWait) статус не меняет: канал повторяется на следующем тике.
+- `paused` не опрашивается и не догружается, но уже собранные посты продолжают извлекаться; `rejected` из извлечения исключён.
+
+Переходы поста:
+
+| Из → в | Кто | Когда |
+|---|---|---|
+| — → `new` / `skipped` | `save_posts` (`core/collector/store.py`) | пост с текстом / без текста |
+| `skipped` → `new` | `save_posts` (upsert) | у пропущенного поста появился текст; `done` и `error` при upsert не сбрасываются |
+| `new` → `skipped` | `_prefilter` (`core/extraction/step.py`); `save_results` (`core/extraction/run.py`) | предфильтр отбросил пост без вызова LLM; модель вернула `skip: true` |
+| `new`/`error` → `done` | `save_results` | извлечение сохранено, `posts.error` очищается |
+| `new` → `error` | `_mark_error` (`step.py`); `save_results` для `batch.failed` | API отклонило пост (`LLMRejected`); модель дважды ответила неверно; для поста нет результата после переспроса |
+| `error` → `new` | `retry_errors` (`step.py`), `channel_retry_errors` | кнопка «повторить» в админке; `posts.error` очищается |
+
+- `posts.error` ставят `_mark_error` (текст режется до `ERROR_MAX_LEN` = 1000) и `save_results` (причина из `batch.failed`); очищают `save_results` и `retry_errors`.
+- Пост в `error` воркер сам не берёт, пока человек не нажмёт «повторить».
+- Отдельно `posts.digest_id` помечает посты, попавшие в сводку (`core/digest/build.py`); статус он не меняет.
+
+## Тик воркера
+
+`tick()` в `worker/main.py` вызывается раз в `TICK_SECONDS` = 60 с (`python -m worker.main`); `--once` — один тик и выход, `--force-poll` — см. ниже. Исключение в тике логируется, цикл продолжается.
+
+Порядок:
+1. Сбор: `run_tick` (`core/collector/worker_tasks.py`) — разбор каналов `new` (в т. ч. `analyze_only`), по одной пачке истории у `backfill` (включая только что разобранные), опрос `active`, у которых `last_polled_at` старше `poll_interval_hours`. Ошибка одного канала откатывается, остальные идут дальше.
+2. Шаги LLM `LLM_STEPS` по порядку: `channel_quick` → `extraction` → `metric_runs` → `digest` → `profile` (каждый в своей сессии и своём `try`).
+3. `record_status` — запись состояния системы.
+
+Лимиты за тик:
+- `EXTRACTION_BATCHES_PER_TICK` = 10 пачек извлечения (в пачке до `BATCH_SIZE` = 8 постов; сначала поток (`is_backfill=false`), затем история).
+- `METRIC_RUN_BATCHES_PER_TICK` = 10 пачек пересчёта метрик (на все заявки вместе).
+- `quick_analysis_step` и `profile_step` — по 5 каналов (`max_channels`); `digest_step` — не более одной сводки.
+
+`run_llm_steps(settings, session_factory, steps=None)` возвращает `LLMStepsResult` (`results`, `auth_failed`, `last_error`):
+- Без `DEEPSEEK_API_KEY` все шаги пропускаются; предупреждение один раз за процесс (`_warned_no_key`).
+- `LLMAuthError` — предупреждение, `auth_failed=True`, оставшиеся шаги тика пропускаются; следующий тик пробует снова.
+- `BudgetExceeded` — предупреждение, шаг стоит до следующего тика; остальные шаги идут. `PeakHoursDeferred` — info, то же самое. Ни то, ни другое не пишется в `last_error`.
+- Любое другое исключение — `log.exception`, `last_error = (шаг, текст)`, следующие шаги идут.
+- Что делают сами шаги при ошибках шлюза — в таблице раздела «Шлюз LLM».
+
+`force_poll`: `run_tick` опрашивает все `active` каналы, не дожидаясь `poll_interval_hours`. В режиме цикла флаг действует на каждый тик; compose запускает воркер без него.
+
+`record_status` (`worker/main.py`) в конце тика пишет `settings.worker_status` через `build_status`/`write_status` (`core/worker_status.py`); сбой записи логируется и не пробрасывается. Ошибка шага LLM приоритетнее ошибки сбора; без новой ошибки сохраняется прежняя. Поля — в разделе «Состояние системы».
+
+## Шлюз LLM
+
+Единственная точка вызова DeepSeek — `call_llm` в `core/llm_gateway/client.py` (`openai` импортируется только там). Повторы и фейковый `client` — в `core/llm_gateway/CLAUDE.md`.
+
+`call_llm(session, *, purpose, priority, system, user, json_mode=True, thinking=False, items=None, ...)` → `LLMResult` (`text`, `data`, `cost_usd`, `usage`, `model`). `priority` — `daily` или `backfill`; `items` — число постов в пачке (для средней цены); `thinking` по умолчанию выключен.
+
+Бюджет (ключи `settings`, чтение — `get_setting`):
+- `monthly_limit_usd` (20) и `reserve_usd` (8): траты месяца (UTC) считает `month_spent` по `llm_usage`.
+- `peak_hours_utc` (`[[1, 4], [6, 10]]`): часы UTC, начало включительно, конец нет; интервал с началом больше конца переходит через полночь.
+- `llm_prices`: USD за 1 млн токенов — `input`, `input_cached`, `output`, `peak_multiplier` (в пик цена × множитель); без ключа берутся запасные цены из `_DEFAULT_PRICES`.
+- `check_budget` (`core/llm_gateway/pricing.py`): `daily` — `BudgetExceeded`, если траты ≥ `monthly_limit_usd`, пик не мешает; `backfill` — `BudgetExceeded`, если траты ≥ `monthly_limit_usd - reserve_usd` (резерв только для `daily`), иначе `PeakHoursDeferred` в пик. Бюджет проверяется раньше пика.
+
+Запись и коммит:
+- Шлюз сам пишет строку `llm_usage` и делает `session.commit()` — в том числе коммитит всё, что вызывающий успел добавить в сессию.
+- Поэтому вызывающий зовёт LLM до своих изменений и сохраняет результат после; при отказе — `session.rollback()` (так сделаны `web/routes/*`).
+- Платный ответ записывается всегда, даже негодный (`LLMBadResponse`): цена учтена, а `cost_usd` вызывающему не возвращается.
+
+`purpose` (пишется в `llm_usage.purpose`, `priority` — в `llm_usage.priority`):
+
+| purpose | Кто зовёт | priority |
+|---|---|---|
+| `extraction` | `extraction_step`; `post_reextract` | `daily` (поток, `post_reextract`) / `backfill` (история) |
+| `metric_run` | `metric_runs_step` | `backfill` |
+| `channel_quick`, `profile`, `digest`, `draft` | шаги воркера; `profile_rebuild`, `digests_build`, `draft_create` | `daily` |
+| `extraction_trial`, `metric_trial`, `digest_trial`, `profile_trial`, `draft_trial` | пробные прогоны в админке | `daily` |
+| `ping` | `python -m core.llm_gateway.ping` | `daily` |
+
+`base_purpose` (`core/llm_gateway/stats.py`) сводит `*_trial` к рабочему (`metric_trial` → `metric_run`): цена пробного прогона считается по истории настоящего.
+
+Исключения (все — подклассы `LLMError`; шаги воркера ловит `run_llm_steps`, см. «Тик воркера»):
+
+| Исключение | Когда | Что в `llm_usage` | Что делает вызывающий |
+|---|---|---|---|
+| `BudgetExceeded` | `check_budget`: лимит (`daily`) или лимит минус резерв (`backfill`) | ничего | `extraction_step`, `metric_runs_step` (`core/extraction/step.py`, `core/metrics/runs.py`): шаг кончается, посты `new`, заявка `running`; `web/routes/*`: откат, 400 «Месячный лимит…»; пробный прогон извлечения (`web/routes/prompts.py`): готовые строки + предупреждение |
+| `PeakHoursDeferred` | `backfill` в `peak_hours_utc` | ничего | `extraction_step`: пропускает только историю (поток уже обработан); `metric_runs_step`: шаг кончается; веб зовёт только `daily` и ловит его для порядка |
+| `LLMRejected` | HTTP 4xx, кроме 401/403/429; без повторов | `ok=false`, токены 0, `error` с текстом API | `split_on_reject`: пачка делится пополам до одного поста — `extraction_step` ставит ему `error`, `metric_runs_step` пропускает, курсор идёт дальше; `quick_analysis_step`/`profile_step`: ошибка сохраняется в канале, повтор только кнопкой; `digest_step`: попытка в `digest_attempts`; `post_reextract`: пост `error`, 400; прочие `web/routes/*`: «Ошибка обращения к DeepSeek» |
+| `LLMAuthError` | HTTP 401/403; без повторов; текст API не пишется (в нём может быть ключ) | `ok=false`, `error` = `LLMAuthError: HTTP <код>` | шаги пробрасывают; `run_llm_steps`: `auth_failed`, остальные шаги тика пропущены; веб: «Ошибка обращения к DeepSeek» |
+| `LLMBadResponse` | пустой ответ, не JSON, не объект; ещё `run_metric_only` — нет `values` | `ok=false`, **настоящие** токены и цена, `error` с причиной; для «нет `values`» шлюз пишет `ok=true` | `extract_posts`, `build_digest`, `create_draft`, `build_profile`, `analyze_quick` повторяют до `MAX_ATTEMPTS` = 2, затем `ExtractionFailed` (посты `error`), `DigestFailed` (попытка слота), `DraftFailed`, ошибка в канале; в `metric_runs_step` отдельной ветки нет — как общий `LLMError` |
+| `LLMError` | нет `DEEPSEEK_API_KEY`; повторы исчерпаны (сеть, 429, 5xx); иная ошибка API | нет ключа — ничего; иначе `ok=false`, токены 0 | `extraction_step`, `metric_runs_step`: шаг кончается, `log.error`; шаги профиля, быстрого анализа, сводки: пробрасывают, `run_llm_steps` пишет `last_error`; веб: 400 «Ошибка обращения к DeepSeek» |
+
+`split_on_reject(items, call, on_result, on_reject)` (`core/llm_gateway/split.py`): при `LLMRejected` делит пачку пополам и повторяет каждую половину; удачная часть сразу уходит в `on_result` (вызывающий сохраняет и коммитит), отвергнутый одиночный пост — в `on_reject`. Остальные исключения летят наружу, уже обработанные части не теряются. Используют `extraction_step`, `metric_runs_step`, пробный прогон извлечения.
+
+Оценка в админке: `estimate_cost(session, purpose, n_posts)` = `n_posts` × `avg_cost_per_item` (сумма цен ÷ сумма `items` по успешным вызовам `base_purpose`). Без истории — запасные цены за пост: `FALLBACK_COST_EXTRACTION` 0.0005 (всё, кроме двух ниже), `FALLBACK_COST_METRIC_ONLY` 0.0001 (`metric_run`), `FALLBACK_COST_DIGEST` 0.0005 (`digest`, за пост на входе).
+
+## Промпты и снимки
+
+Версии лежат в таблице `prompts` (`kind`, `version`, `text`, `note`, `is_active`). `kind` из `PROMPT_KINDS` (CHECK `ck_prompts_kind`): `extraction`, `metric_only`, `digest`, `channel_quick`, `profile`, `draft`. Рабочий текст берёт `active_prompt(session, kind)` (`core/prompts.py`); у kind без активной версии — `LookupError`.
+
+- Файлы `prompts/<kind>_v<N>.md` — только стартовые тексты. Править файл уже загруженной версии бесполезно: в базе она не перезаписывается. Новый текст — новая версия.
+- `sync_prompt_files`: вставляет отсутствующие пары (`kind`, `version`) (`ON CONFLICT DO NOTHING`); существующую версию и активную не трогает. Если у kind нет активной, активной становится наибольшая вставленная. Файл с чужим именем или неизвестным kind пропускается с предупреждением; `README.md` игнорируется.
+- `sync_prompts_at_startup` (своя сессия, исключения не пробрасывает: таблицы может ещё не быть) зовут `web/app.py` и `worker/main.py` при старте.
+- Не больше одной активной версии на kind: частичный уникальный индекс `uq_prompts_active_kind`. `activate` (`POST /prompts/{prompt_id}/activate`) сначала снимает флаг с прежней, затем ставит новый.
+- `create_version` (`POST /prompts/{kind}`): неактивная версия `max(version) + 1`; `ValueError` для неизвестного kind и пустого текста; гонку номеров отбивает `uq_prompts_kind_version` (веб ловит `IntegrityError`). Текст существующей версии не правится.
+- Старые версии не удаляются; код ничего не удаляет из `prompts`.
+
+Снимок и хеш (только извлечение):
+- `build_prefix` (`core/extraction/build.py`) собирает префикс: текст промпта + описание схемы + блок метрик канала. Блок метрик входит в префикс, поэтому включение метрики или новая версия метрики меняют хеш.
+- `save_snapshot(session, text, prompt_id)` кладёт префикс в `prompt_snapshots` под `sha256` (UTF-8) и возвращает хеш; повтор не меняет строку (`prompt_id` остаётся от первого записавшего). Зовёт `save_results` (`core/extraction/run.py`).
+- У извлечения (`extractions`) хранятся `snapshot_hash` (FK на `prompt_snapshots.hash`) и `model` (из `LLMResult.model`). Версия промпта — только через `prompt_snapshots.prompt_id` (может быть `NULL`, например у пробного прогона).
+- Остальные kind снимков не пишут: `metric_only`, `digest`, `channel_quick`, `profile`, `draft` берут активный текст без хеша.
+
+## Метрики и версии
+
+Метрика — строка `metrics`, а не код: `code` (уникален, `CODE_RE`, не меняется), `name`, `instruction`, `type` (`METRIC_TYPES`), `params`, `applies_to`, `group_name`, `status` (`draft` / `active` / `off`), `version`, `history`. Создаёт `create_metric` (версия 1, по умолчанию `draft`), меняет `update_metric` (`core/metrics/store.py`).
+
+Версии:
+- Версию повышают только изменения `instruction`, `type`, `params` (`VERSIONED_FIELDS`), и только если значение реально отличается. Прежнее состояние дописывается в `metrics.history` (`version`, `instruction`, `type`, `params`, `changed_at`), `version` растёт на 1. История не удаляется.
+- `name`, `group_name`, `applies_to` (`PLAIN_FIELDS`) и статус версию не меняют.
+- `metric_values` уникальны по (`post_id`, `metric_id`, `metric_version`): `save_values` делает upsert. Значения старых версий остаются под своим номером; графики и агрегаты берут только текущую версию.
+- Новая версия не пересчитывает старые посты сама: нужна заявка на пересчёт.
+- `save_values` отбрасывает с предупреждением неизвестные или неактивные коды и значения, не прошедшие `validate_value`.
+
+Где считать (`applies_to`): ровно один ключ — `{"all": true}`, `{"roles": [...]}` или `{"channel_ids": [...]}` (`validate_applies_to`). `applies` совпадает по `role_main` или `role_extra` канала; невалидный `applies_to` не применяется нигде. Проверка идёт на каждой пачке (`active_metrics_for`, `applicable_channel_ids`): смена роли канала или области действует со следующей пачки, уже сохранённые значения не удаляются.
+
+Откуда значения:
+- Извлечение: блок «Метрики» в префиксе для активных метрик канала; значения сохраняются с `extraction_id`.
+- Пересчёт по истории и пробный прогон — режим «только метрика» (`run_metric_only`, `core/metrics/only.py`): одна метрика, пачка до `METRIC_ONLY_BATCH` = 20 постов, активный промпт `metric_only`. Сам ничего не сохраняет; ответ без объекта `values` — `LLMBadResponse`, `null` значит «нет значения». Пробный (`trial_run` в `web/routes/metrics.py`, `purpose=metric_trial`) показывает таблицу и не пишет в базу.
+
+Пересчёт (`core/metrics/runs.py`, таблица `metric_runs`):
+- `create_run` — только для `active` метрики; запоминает `metric_version`; `total` — посты без значения этой версии. Пустой `channel_ids` — все каналы, кроме `rejected`, к которым метрика применима; `since` — нижняя граница даты поста.
+- Статусы (`METRIC_RUN_STATUSES`): `pending` → `running` → `done` / `stopped`. Берутся посты `done` с текущим извлечением, сначала новые (`date desc, id desc`).
+- Курсор `cursor_date` / `cursor_post_id` — последний отправленный пост; следующая пачка строго после него, поэтому пост уходит в модель не более раза за заявку, даже без значения. Курсор двигается после каждой сохранённой части, рестарт воркера продолжает. Заявка `done`, когда после курсора постов нет; пустой ответ модели её не завершает. `done` — отправлено постов, `values_saved` — сохранено значений.
+- Метрика выключена — заявка пропускается и ждёт включения. Версия метрики сменилась — заявка `stopped` (значения легли бы под новую версию), нужна новая. Статус перечитывается перед каждой пачкой, поэтому остановка из админки действует со следующей. Ошибки шлюза — в таблице раздела «Шлюз LLM».
+
+Агрегаты (`core/metrics/aggregate.py`): только текущая версия, календарные месяцы по дате поста в UTC. `number` / `scale` → `avg`, `boolean` → `share` (линия); `choice` → `shares`, `list` → `counts` по `LIST_TOP` = 10 самых частых за весь период (столбцы); `text` не агрегируется (`chartable`). Значения неверной формы пропускаются.
+
+## Настройки (таблица settings)
+
+Таблица `settings`: `key` → JSON `value`. Доступ только через `get_setting` / `set_setting` (`core/db/settings.py`); `set_setting` — upsert, коммитит вызывающий. Значение по умолчанию живёт в коде у читателя: ключа может не быть. Стартовые значения кладут миграции `0002` и `0004`; в «по умолчанию» — значение из кода, в скобках начальное из миграции, если оно другое.
+
+| Ключ | Смысл | По умолчанию | Читает / пишет |
+|---|---|---|---|
+| `monthly_limit_usd` | месячный лимит расходов, USD | 20 | читает `core/llm_gateway/client.py`, `web/routes/settings.py`, `web/templating.py`; пишет `web/routes/settings.py` (`save_limits`); правила — «Шлюз LLM» |
+| `reserve_usd` | резерв для `daily` | 8 | как `monthly_limit_usd` |
+| `peak_hours_utc` | часы пик UTC | `[[1, 4], [6, 10]]` | читает `client.py`, `web/routes/settings.py`; пишет `save_peak`; «Шлюз LLM» |
+| `llm_prices` | цены за 1 млн токенов | `_DEFAULT_PRICES` | читает `client.py`, `web/routes/settings.py`; пишет `save_prices`; «Шлюз LLM» |
+| `confidence_scale` | уровень уверенности прогноза → вероятность: список `{level, hedges, probability}` | `[]` (миграция: уровни 0–6) | читает `core/extraction/run.py` (`save_results`), `web/routes/settings.py`; пишет `save_confidence` (меняются только вероятности) |
+| `digest_times` | слоты сводки, `HH:MM` по Asia/Tbilisi | `[]` (`["08:30", "19:00"]`) | читает `core/digest/schedule.py`, `web/routes/digests.py`, `web/routes/settings.py`; пишет `save_digest_times` |
+| `roles` | список ролей каналов | `[]` (6 ролей) | читает `core/collector/channels.py` (`update_card`), `core/profile/quick.py`, `core/profile/profile.py`, `web/routes/metrics.py`, `web/routes/channels.py`; пишет `save_roles` |
+| `schools` | список «школ» каналов | `[]` | читает `core/collector/channels.py`, `web/routes/channels.py`; пишет `save_schools` |
+| `poll_interval_hours` | как часто опрашивать `active` канал | 3.0 (`DEFAULT_POLL_INTERVAL_HOURS`; не число или ≤ 0 — тоже 3.0) | читает `poll_interval` в `core/collector/worker_tasks.py`; из админки не меняется |
+| `request_pause_seconds` | пауза между запросами к Telegram | 1.0 (`DEFAULT_REQUEST_PAUSE_SECONDS`; не число или < 0 — тоже 1.0) | читает `request_pause` в `core/collector/channels.py`; из админки не меняется |
+| `worker_status` | состояние после тика | нет (`None`) | пишет `write_status` (`core/worker_status.py`) из `record_status`; читают `build_status`, `web/routes/settings.py`, `web/templating.py`; поля — «Состояние системы» |
+| `digest_attempts` | попытки сборки сводки текущего слота | нет (`None`) | пишет и сбрасывает `digest_step`, читает `_slot_attempts` (`core/digest/schedule.py`); ключ — `DIGEST_ATTEMPTS_KEY`; «Сводки, профиль, прогнозы, черновики» |
+
+- Админка (`web/routes/settings.py`) пишет ключи группами: `apply` проверяет ввод и сохраняет всё одной транзакцией; ошибка ввода ничего не меняет.
+- Новый ключ: читать только через `get_setting` с дефолтом в коде, добавить строку в таблицу. Начальное значение — миграцией.
+- Известное нарушение: `_roles` в `web/routes/channels.py` читает `roles` через модель `Setting`, минуя `get_setting`.
+- Секреты (`DEEPSEEK_API_KEY`, токены) в `settings` не хранятся, только в окружении.
+
+## Сводки, профиль, прогнозы, черновики
+
+У `worker/`, `core/bot.py`, `core/drafts.py`, `core/forecasts.py` своих `CLAUDE.md` нет: их инварианты — здесь. Внутренности `core/digest/` и `core/profile/` — в их `CLAUDE.md`.
+
+Сводка (`core/digest/`):
+- Расписание: `settings.digest_times` (`HH:MM`, `APP_TZ` = Asia/Tbilisi; в базе UTC). `due_slot` берёт только последний наступивший слот не старше `SLOT_LOOKBACK` = 48 ч; слот закрыт, если есть сводка с `created_at` не раньше него (любая, и ручная). Слоты, пропущенные в простое, дают одну сводку. Мусорные строки времени пропускаются.
+- Отбор (`collect_input`): пост ждёт сводку, если он `done`, `is_backfill = false`, текущее извлечение не `skip`, `digest_id IS NULL` и `posts.created_at` (момент сбора, не дата публикации) не старше `MAX_AGE` = 72 ч. Поздно собранный пост попадает в ближайшую сводку; старше 72 ч — не попадёт никогда.
+- Связь пост↔сводка — `posts.digest_id`. Его ставят **всем** выбранным постам, в том числе отрезанным по `MAX_POSTS` = 400: в следующую сводку они не переходят. `period_from`/`period_to` — только для показа.
+- В модель уходят только утверждения и события с `quote_ok is True`. `clean_stories` выбрасывает чужие `post_ids`, каналы не из входа, пустые позиции и сюжеты. Сводка, у которой отброшены все сюжеты, всё равно сохраняется, иначе те же посты уходили бы в модель каждый тик. Сюжет — `key`, `title`, `positions`; `previous_stories` (ключи и заголовки прошлой сводки) нужны для `continues`.
+- Нет постов → ни вызова LLM, ни записи, ни уведомления; слот остаётся открытым до 48 ч, шаг смотрит заново каждый тик.
+- Повторы: `DigestFailed` и `LLMRejected` пишутся в `settings.digest_attempts` (`slot`, `count`, `last_at`, `error`), не пробрасываются. До `MAX_DIGEST_ATTEMPTS` = 3 попыток на слот, пауза `DIGEST_RETRY_PAUSE` = 15 мин; потом слот не трогают, новый слот начинает с нуля, успех сбрасывает запись. Ошибки бюджета, пика, авторизации, сети пробрасываются и не считаются. Текст ошибки показывает `last_digest_error`.
+- Уведомление: сводка коммитится **до** отправки (сбой бота её не теряет). `send_message(NOTIFY_CHAT_ID, format_notification(...))`; без `BOT_TOKEN`/`NOTIFY_CHAT_ID` — пропуск; `BotError` — warning, `sent_at` остаётся `NULL`, не повторяется. Ручная сборка (`POST /digests/build`) не уведомляет.
+
+Канал: быстрый анализ и профиль (`core/profile/`):
+- `quick_analysis_step`: каналы `review`, у которых в `channels.quick` есть выборка, но нет `suggestion`; пишет `quick["suggestion"]` (роль из `roles`, темы из `TOPICS`, сторона, цель). Без выборки вызова нет: пишется `{"no_sample": true}`. `LLMBadResponse`/`LLMRejected` → `suggestion = {"error", "failed_at"}`, канал сам не повторяется, только «Повторить анализ» (`channel_quick_retry`). Автор потом выбирает период (`review` → `backfill`).
+- `profile_step`: каналы `active` без профиля и без постов `new`; пишет `channels.profile` (статистика `channel_stats` + ответ модели), `profile_text`, `profile_verdict`, `profile_updated_at`. Ошибка модели → профиль со статистикой и `error`, без повтора; чинит «пересчитать» (`profile_rebuild`). Без проанализированных постов вызова нет.
+- Остальные ошибки шлюза обоих шагов — в таблице раздела «Шлюз LLM».
+
+Прогнозы (`core/forecasts.py`):
+- Источник — `_forecast_rows` в `core/extraction/run.py`: утверждения `kind = forecast` **только при `quote_ok`**; у извлечения `skip` прогнозов нет. `probability` = `probability_for(confidence, confidence_scale)`; уровня нет в шкале → `NULL`.
+- Статус не хранится: `forecast_status` считает его из `outcome` и `deadline` по `local_today`: `resolved` (есть исход) / `unverifiable` (нет срока) / `due` (срок прошёл) / `open`. Исход `yes`/`no`/`void` ставит автор (`set_outcome`, `resolved_at` = UTC); `None` очищает.
+- Видимы прогнозы текущего извлечения или с исходом. Повторное извлечение поста создаёт новые прогнозы; `carry_outcomes` переносит исход на новый прогноз с тем же текстом (`fuzz.ratio` ≥ `QUOTE_THRESHOLD`, пары один к одному) и снимает со старого — дублей исхода нет. Не нашёлся двойник — старый остаётся видимым с `from_previous`.
+- Рейтинг канала (`channel_ratings`): Brier по прогнозам с исходом `yes`/`no` **и** вероятностью (`n`); `void` и прогнозы без вероятности в Brier не входят. Показывается с `MIN_RATED` = 10; сглаживание — к среднему по каналам с `n ≥ 1`, вес `SMOOTHING_K` = 10. `hit_share` считается по всем `yes`/`no`.
+
+Черновики и публикация (`core/drafts.py`, `core/bot.py`):
+- `create_draft(session, digest, story_key)` — по кнопке в админке (не воркер); `purpose=draft`. В вход — сюжет, позиции и до `MAX_POSTS` = 20 постов с цитатами только при `quote_ok`. Ответ `{"text"}` длиннее `MAX_TEXT` = 4000 отвергается, не режется (иначе потеряются ссылки); 2 попытки, затем `DraftFailed`.
+- Статусы `DRAFT_STATUSES`: `draft` → `approved` → `published`. `update_text` у `approved` возвращает в `draft` (одобрять заново), у `published` — `DraftStateError`. `approve` — только из `draft` с непустым текстом.
+- `publish`: только из `approved`, только по `POST /drafts/{draft_id}/publish`; воркер и сводка не публикуют. Строка блокируется `FOR UPDATE` и перечитывается — двойной клик не отправит дважды. Нет `PUBLISH_CHAT_ID` или `BotError` → `PublishError`, статус остаётся `approved`. Успех пишет `published_msg_id`.
+- `send_message` — Bot API через `httpx`, без библиотек ботов. Токен лежит в URL: ни URL, ни текст исключения `httpx` не логируются и не попадают в `BotError` (только имя класса). Текст режется до 4096 символов. Любая ошибка → `BotError`; тесты подменяют `send`.
+
+## Состояние системы
+
+Воркер в конце каждого тика пишет `settings.worker_status` (`record_status` → `build_status`/`write_status`, `core/worker_status.py`); админка только читает (`system_state` в `web/routes/settings.py`, `worker_banner` в `web/templating.py`).
+- Поля: `ts` (ISO, UTC), `telegram`, `deepseek`, `bot`, `notify_chat`, `publish_chat` (последние три — только «задан/нет»), `posts_new`, `posts_error`, `last_error` (`step`, `text`, `at`). Значение секрета в статус не попадает.
+- `redact(text, settings)` заменяет значения `DEEPSEEK_API_KEY`, `TG_API_HASH`, `BOT_TOKEN`, `POSTGRES_PASSWORD`, `MCP_DB_PASSWORD` на `***` **до** обрезки до 300 символов (обрезанный секрет не утечёт). Любой новый секрет добавлять в `_secret_values`.
+- `telegram` — код из `run_tick`: `ok`, `no_credentials`, `no_session`, `not_authorized`; `deepseek`: `ok`, `no_key`, `rejected` (`auth_failed` за тик). Подписи — `TELEGRAM_LABELS`, `DEEPSEEK_LABELS`; неизвестный код показывается как есть.
+- `last_error` живёт, пока его не заменит новая ошибка шага: «здоровый» тик его не стирает. Ошибки бюджета и пика сюда не попадают.
+- Баннер «Воркер не работает» — если `parse_ts` не вернул время (статуса нет) или с тика прошло больше `WORKER_STALE` = 5 минут. Сбой чтения статуса баннер не показывает и страницу не ломает.
+
+## Миграции
+
+Файлы — `core/db/migrations/versions/`, цепочка без ветвлений `0001` → `0013`; у каждой есть `downgrade`. `alembic upgrade head` выполняет web при старте (`make migrate` — ручной запуск). Как писать новую миграцию — в `core/db/CLAUDE.md`.
+
+| № | файл | что меняет |
+|---|---|---|
+| 0001 | `0001_empty.py` | пустая основа, без таблиц |
+| 0002 | `0002_channels_posts.py` | `settings` (стартовые `roles`, `schools`, `poll_interval_hours`, `request_pause_seconds`), `channels` (CHECK `ck_channels_status`), `posts` (`uq_posts_channel_msg`, колонка `search` tsvector ru+en, GIN `ix_posts_search`) |
+| 0003 | `0003_channel_queue.py` | `channels.tg_id` допускает NULL (канал ставят по username), `channels.error`, частичный уникальный `uq_channels_username_live` (`lower(username)`, кроме `rejected`) |
+| 0004 | `0004_llm_usage.py` | `llm_usage`; стартовые `llm_prices`, `peak_hours_utc`, `monthly_limit_usd`, `reserve_usd`, `confidence_scale`, `digest_times` |
+| 0005 | `0005_extraction.py` | `prompts` (`uq_prompts_active_kind`, `uq_prompts_kind_version`, `ck_prompts_kind`), `prompt_snapshots`, `extractions` (`uq_extractions_current` — один текущий на пост), `forecasts` |
+| 0006 | `0006_metrics.py` | `metrics`, `metric_values` (`uq_metric_values_post_metric_version`) и 5 стартовых метрик в статусе `draft` (`tone`, `argument_type`, `has_primary_source`, `country_needs`, `sanctions_vs_russia_effective`) |
+| 0007 | `0007_metric_runs.py` | `metric_runs` (заявки на пересчёт; CHECK статуса) |
+| 0008 | `0008_digests.py` | `digests` (`content` JSONB, `period_from`/`period_to`, `sent_at`, `cost_usd`) |
+| 0009 | `0009_channel_review.py` | статус `review` в `ck_channels_status`; `channels.analyze_only`, `quick`, `profile`, `profile_text`, `profile_updated_at`, `profile_verdict` (CHECK `ck_channels_profile_verdict`); `downgrade` переводит `review` в `rejected` |
+| 0010 | `0010_drafts.py` | `drafts` (FK `digest_id`, `story_key`, CHECK статуса) |
+| 0011 | `0011_post_error.py` | `posts.error` — причина статуса `error` |
+| 0012 | `0012_post_digest.py` | `posts.digest_id` (FK `digests.id`, `ix_posts_digest_id`); уже построенным сводкам проставляет посты `done` не из истории по `period_from`/`period_to` |
+| 0013 | `0013_metric_run_cursor.py` | `metric_runs.cursor_date`, `cursor_post_id`, `values_saved` |
+
+- Тесты строят схему через `alembic upgrade head` (`tests/conftest.py`, `tests/dbutil.py`), не через `create_all`: частичные индексы и `search` живут только в миграциях.
+
+## Расхождения с ранними планами
+
+Что изменил P3 относительно P2 (`docs/tasks/archive/P2-mvp.md`, `docs/requests/P3.md`) и где план расходится с кодом. Верен код.
+
+| Было (план) | Стало (код) | Путь |
+|---|---|---|
+| Любая ошибка API — `LLMError`; отказ 400 повторялся каждый тик | `LLMRejected` (4xx кроме 401/403/429) и `LLMAuthError` (401/403), без повторов | `core/llm_gateway/errors.py` |
+| Неверный элемент ответа извлечения ронял пачку | мягкая чистка и `warnings` в `extractions.data`; пропущенные посты — один повторный вызов; пачка при отказе делится | `core/extraction/schema.py` (`clean_post`, `parse_batch`), `core/llm_gateway/split.py` |
+| Быстрый анализ и сводка повторялись каждый тик | ошибка в `quick["suggestion"]`; `digest_attempts`: до 3 попыток, пауза 15 мин | `core/profile/quick.py`, `core/digest/schedule.py` |
+| Вход сводки — посты по дате между сводками | `posts.digest_id` и `MAX_AGE` 72 ч по `created_at` | `core/digest/input.py` (`collect_input`) |
+| Пересчёт метрики: `done` на пачке без значений, повторная отправка, все каналы | курсор, `applicable_channel_ids`; `done` — отправлено, `values_saved` — значений | `core/metrics/runs.py` |
+| Видны прогнозы только текущих извлечений | ещё и с исходом; исход переносится | `core/forecasts.py` (`carry_outcomes`, `from_previous`) |
+| Миграции и роль `mcp_reader` — вручную, `MCP_DB_PASSWORD` обязателен | при старте web; пароль из `POSTGRES_PASSWORD` (HMAC) | `docker-compose.yml`, `mcp_server/db_role.py` (`reader_password`) |
+| Состояния системы нет | `settings.worker_status`, баннер воркера | `core/worker_status.py`, `web/templating.py` |
+| Пробный прогон — только у извлечения и метрик | и у сводки, профиля, черновика (`*_trial`) | `core/llm_gateway/stats.py` (`BASE_PURPOSE`), `core/digest/build.py` (`trial_digest`) |
+| Роль канала — только через профиль, `school` не заполнялась; расхода по каналу нет | карточка и колонка «Расход» | `core/collector/channels.py` (`update_card`), `web/routes/channels.py` (`channel_costs`) |
+| P3: `redact(text)` | `redact(text, settings)` | `core/worker_status.py:51` |
+| P2: запасная цена — только для извлечения и `metric_only` | и для сводки: `FALLBACK_COST_DIGEST` | `core/llm_gateway/stats.py:17` |
+| P2: поля таблиц — как в `docs/requests/P2.md` | добавлены `llm_usage.items`, `prompt_snapshots.prompt_id`, `metrics.history`, `channels.analyze_only`, `channels.quick` | `core/db/models.py` |
+| Корневой `CLAUDE.md`, правило 9: админка слушает только 127.0.0.1 | uvicorn в контейнере на `0.0.0.0`, наружу порт открыт только на `127.0.0.1` | `docker-compose.yml:22,25` |
+| P3: история дочитана, когда воркер поставил `last_polled_at` | `history_finished`: `active`, либо `paused` с `last_polled_at` | `web/routes/channels.py:54` |

@@ -1,0 +1,74 @@
+{#- UI macros. Import: {% import "_ui.html" as ui %}. Macros see only environment globals and filters, not `request`. -#}
+
+{#- Page header: the only <h1> of a page. crumbs: list of (label, href); caller() renders the .actions block. -#}
+{% macro page_header(title, sub=None, crumbs=None) -%}
+<header class="page-header">
+  {% if crumbs %}
+  <nav class="crumbs" aria-label="Навигация">
+    {% for label, href in crumbs %}<a href="{{ href }}">{{ label }}</a>{% endfor %}
+  </nav>
+  {% endif %}
+  <div>
+    <h1>{{ title }}</h1>
+    {% if sub %}<p class="page-sub">{{ sub }}</p>{% endif %}
+  </div>
+  {% if caller %}<div class="actions">{{ caller() }}</div>{% endif %}
+</header>
+{%- endmacro %}
+
+{#- Pill with a tone: ok | warn | fail | info | accent | muted. -#}
+{% macro badge(text, tone="muted") -%}
+<span class="badge tone-{{ tone }}">{{ text }}</span>
+{%- endmacro %}
+
+{#- Status pill: tone from the status_tone global, text is `label` or status_label(status). -#}
+{% macro status_badge(status, label=None) -%}
+{{ badge(label if label else status_label(status), status_tone(status)) }}
+{%- endmacro %}
+
+{#- Number tile; put tiles inside <div class="stats">. -#}
+{% macro stat(label, value, hint=None) -%}
+<div class="stat">
+  <div class="stat-label">{{ label }}</div>
+  <div class="stat-value">{{ value }}</div>
+  {% if hint %}<div class="stat-hint">{{ hint }}</div>{% endif %}
+</div>
+{%- endmacro %}
+
+{#- Empty state: text, caller() renders the action (optional). -#}
+{% macro empty(text) -%}
+<div class="empty">
+  <p>{{ text }}</p>
+  {% if caller %}{{ caller() }}{% endif %}
+</div>
+{%- endmacro %}
+
+{#- Tabs: items are (key, label, href, count or None); current is the key of the active tab. -#}
+{% macro tabs(items, current) -%}
+<nav class="tabs">
+  {% for key, label, href, count in items %}
+  <a href="{{ href }}" class="tab{% if key == current %} current{% endif %}"{% if key == current %} aria-current="page"{% endif %}>{{ label }}{% if count is not none %} {{ badge(count, "muted") }}{% endif %}</a>
+  {% endfor %}
+</nav>
+{%- endmacro %}
+
+{#- Money through the usd filter. -#}
+{% macro money(value) -%}
+{{ value|usd }}
+{%- endmacro %}
+
+{#- Step indicator: items are (key, label); steps before `current` are done, `current` is current. -#}
+{% macro steps(items, current) -%}
+<ol class="steps">
+  {% set ns = namespace(reached=false) %}
+  {% for key, label in items %}
+  {% if key == current %}{% set ns.reached = true %}
+  <li class="current" aria-current="step">{{ label }}</li>
+  {% elif not ns.reached %}
+  <li class="done">{{ label }}</li>
+  {% else %}
+  <li>{{ label }}</li>
+  {% endif %}
+  {% endfor %}
+</ol>
+{%- endmacro %}

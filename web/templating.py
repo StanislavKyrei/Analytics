@@ -6,11 +6,14 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from fastapi.templating import Jinja2Templates
+from sqlalchemy import func, select
 
 from core import worker_status
 from core.config import get_settings
+from core.db.models import Channel, Draft
 from core.db.session import SessionLocal
 from core.db.settings import get_setting
+from core.forecasts import count_forecasts
 from core.llm_gateway.stats import month_spent
 
 log = logging.getLogger(__name__)
@@ -38,7 +41,49 @@ STATUS_LABELS = {
     "rejected": "отклонён",
 }
 
-# Factory of sessions for budget_banner(); tests replace it to use the test database.
+# Sidebar groups: paths only, titles come from MENU.
+MENU_GROUPS = [
+    ("Анализ", ["/", "/channels", "/forecasts", "/metrics"]),
+    ("Публикация", ["/drafts"]),
+    ("Система", ["/prompts", "/settings", "/dev"]),
+]
+
+# Badge tone of every status; same name in different tables means the same tone.
+STATUS_TONES = {
+    # channels
+    "new": "info",
+    "review": "warn",
+    "backfill": "info",
+    "active": "ok",
+    "paused": "muted",
+    "rejected": "fail",
+    # drafts
+    "draft": "muted",
+    "approved": "accent",
+    "published": "ok",
+    # metrics
+    "off": "muted",
+    # metric runs
+    "pending": "info",
+    "running": "accent",
+    "done": "ok",
+    "stopped": "muted",
+    # posts
+    "skipped": "muted",
+    "error": "fail",
+    # forecasts
+    "open": "info",
+    "due": "warn",
+    "resolved": "ok",
+    "unverifiable": "muted",
+    # telegram accounts
+    "code_sent": "info",
+    "password_needed": "warn",
+    "authorized": "ok",
+    "disabled": "muted",
+}
+
+# Factory of sessions for the banners and sidebar counters; tests replace it with the test database.
 session_factory = SessionLocal
 
 
@@ -79,15 +124,76 @@ def status_label(status: str) -> str:
     return STATUS_LABELS.get(status, status)
 
 
-def budget_banner() -> str | None:
-    """Text of the 'limit reached' banner, or None. A database error never breaks a page."""
+def status_tone(status: str) -> str:
+    """Badge tone for a status; unknown -> 'muted'."""
+    return STATUS_TONES.get(status, "muted")
+
+
+def menu_groups() -> list[tuple[str, list[tuple[str, str]]]]:
+    """Sidebar groups as (group, [(path, title), ...])."""
+    titles = dict(MENU)
+    return [(group, [(path, titles[path]) for path in paths]) for group, paths in MENU_GROUPS]
+
+
+def _month_budget() -> tuple[float, float]:
+    """(spent, limit) in USD for the current month: one trip to the database."""
+    with session_factory() as session:
+        limit = float(get_setting(session, "monthly_limit_usd", 20))
+        spent = month_spent(session, datetime.now(UTC))
+    return spent, limit
+
+
+def budget_meter() -> dict:
+    """{'spent', 'limit', 'share'} of the monthly budget (share = spent / limit, 1.0 if limit <= 0).
+
+    Empty dict on a database error: a page never fails because of it.
+    """
+    try:
+        spent, limit = _month_budget()
+    except Exception:
+        log.exception("Cannot read the monthly LLM budget for the sidebar")
+        return {}
+    share = spent / limit if limit > 0 else 1.0
+    return {"spent": spent, "limit": limit, "share": share}
+
+
+def nav_counts() -> dict[str, int]:
+    """Counters for the sidebar: channels to review, forecasts due, drafts in work.
+
+    Empty dict on a database error: a page never fails because of it.
+    """
     try:
         with session_factory() as session:
-            limit = float(get_setting(session, "monthly_limit_usd", 20))
-            spent = month_spent(session, datetime.now(UTC))
+            n_review = session.scalar(
+                select(func.count()).select_from(Channel).where(Channel.status == "review")
+            )
+            n_drafts = session.scalar(
+                select(func.count())
+                .select_from(Draft)
+                .where(Draft.status.in_(("draft", "approved")))
+            )
+            n_due = count_forecasts(session, None, "due")
     except Exception:
-        log.exception("Cannot check the monthly LLM limit for the banner")
+        log.exception("Cannot count the items for the sidebar")
+        return {}
+    return {"/channels": n_review or 0, "/forecasts": n_due, "/drafts": n_drafts or 0}
+
+
+def budget_banner(meter: dict | None = None) -> str | None:
+    """Text of the 'limit reached' banner, or None. A database error never breaks a page.
+
+    With `meter` (from budget_meter()) the text is built from it without the database.
+    """
+    if meter is None:
+        try:
+            spent, limit = _month_budget()
+        except Exception:
+            log.exception("Cannot check the monthly LLM limit for the banner")
+            return None
+    elif not meter:
         return None
+    else:
+        spent, limit = meter["spent"], meter["limit"]
     if spent < limit:
         return None
     return (
@@ -124,6 +230,10 @@ templates.env.filters["clip"] = clip
 templates.env.filters["usd"] = usd
 templates.env.filters["metric_value"] = format_metric_value
 templates.env.globals["menu"] = MENU
+templates.env.globals["menu_groups"] = menu_groups()
 templates.env.globals["status_label"] = status_label
+templates.env.globals["status_tone"] = status_tone
 templates.env.globals["budget_banner"] = budget_banner
+templates.env.globals["budget_meter"] = budget_meter
+templates.env.globals["nav_counts"] = nav_counts
 templates.env.globals["worker_banner"] = worker_banner

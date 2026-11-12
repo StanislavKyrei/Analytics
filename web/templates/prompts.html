@@ -1,7 +1,8 @@
 {% extends "base.html" %}
+{% import "_ui.html" as ui %}
 {% block title %}Промпты — geo-analytics{% endblock %}
 {% block content %}
-<h1>Промпты</h1>
+{{ ui.page_header("Промпты") }}
 <p class="hint">Активная версия читается при каждом вызове модели: новая активная версия действует на следующие вызовы. Старые версии не удаляются.</p>
 
 {% for s in sections %}

@@ -8,23 +8,48 @@
   <meta name="htmx-config" content='{"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"400","swap":true,"error":true},{"code":"[45]..","swap":false,"error":true}]}'>
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/htmx.min.js"></script>
+  <script src="/static/app.js" defer></script>
 </head>
 <body>
-  <nav>
-    <a class="brand" href="/">geo-analytics</a>
-    {% set cur = request.url.path %}
-    {% for path, title in menu %}
-    {# The digest section answers both "/" and "/digests…". #}
-    {% set here = cur == path or (path == "/" and cur.startswith("/digests")) or (path != "/" and cur.startswith(path + "/")) %}
-    <a href="{{ path }}"{% if here %} class="active"{% endif %}>{{ title }}</a>
-    {% endfor %}
-  </nav>
-  {% set banner = budget_banner() %}
-  {% if banner %}<div class="banner warn">{{ banner }}</div>{% endif %}
-  {% set worker_warning = worker_banner() %}
-  {% if worker_warning %}<div class="banner warn">{{ worker_warning }}</div>{% endif %}
-  <main>
-    {% block content %}{% endblock %}
-  </main>
+  {% import "_ui.html" as ui %}
+  {% set meter = budget_meter() %}
+  {% set counts = nav_counts() %}
+  {# Narrow screen with JS: the sidebar folds, this bar holds the menu button (see app.js). #}
+  <div class="topbar">
+    <span class="brand">geo-analytics</span>
+    <button type="button" class="menu-toggle" aria-controls="sidebar" aria-expanded="false">Меню</button>
+  </div>
+  <div class="layout">
+    <aside class="sidebar" id="sidebar">
+      <a class="brand" href="/">geo-analytics</a>
+      {% set cur = request.url.path %}
+      {% for group, items in menu_groups %}
+      <nav class="group" aria-label="{{ group }}">
+        <div class="group-title">{{ group }}</div>
+        {% for path, title in items %}
+        {# The digest section answers both "/" and "/digests…". #}
+        {% set here = cur == path or (path == "/" and cur.startswith("/digests")) or (path != "/" and cur.startswith(path + "/")) %}
+        {% set count = counts.get(path, 0) %}
+        <a href="{{ path }}"{% if here %} class="active" aria-current="page"{% endif %}>{{ title }}{% if count > 0 %} {{ ui.badge(count, "accent") }}{% endif %}</a>
+        {% endfor %}
+      </nav>
+      {% endfor %}
+      {% if meter %}
+      <div class="sidebar-budget">
+        <a href="/settings">{{ meter.spent|usd }} из {{ meter.limit|usd }}</a>
+        <progress max="1" value="{{ [meter.share, 1]|min }}" aria-label="Расход за месяц"></progress>
+      </div>
+      {% endif %}
+    </aside>
+    <div class="content">
+      {% set banner = budget_banner(meter) %}
+      {% if banner %}<div class="banner warn">{{ banner }}</div>{% endif %}
+      {% set worker_warning = worker_banner() %}
+      {% if worker_warning %}<div class="banner warn">{{ worker_warning }}</div>{% endif %}
+      <main>
+        {% block content %}{% endblock %}
+      </main>
+    </div>
+  </div>
 </body>
 </html>

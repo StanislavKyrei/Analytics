@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% block title %}{{ title }} — geo-analytics{% endblock %}
+{% import "_ui.html" as ui %}
 {% block content %}
-<h1>{{ title }}</h1>
+{{ ui.page_header(title) }}
 <p>Раздел появится на следующих этапах.</p>
 {% endblock %}

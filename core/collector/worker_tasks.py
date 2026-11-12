@@ -8,7 +8,6 @@ import logging
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any, NamedTuple
 
 from sqlalchemy import or_, select
@@ -22,9 +21,10 @@ from core.collector.telegram import (
     TelegramCollector,
     TelegramNotAuthorized,
 )
-from core.config import Settings
-from core.db.models import Channel
+from core.db.models import Channel, TgAccount
 from core.db.settings import get_setting
+from core.secrets_box import SecretUnreadable
+from core.telegram_setup import ClientParams, account_client_params, active_account
 
 log = logging.getLogger(__name__)
 
@@ -32,7 +32,11 @@ BACKFILL_BATCH = 500
 DEFAULT_POLL_INTERVAL_HOURS = 3.0
 
 SessionFactory = Callable[[], AbstractContextManager[Session]]
-CollectorFactory = Callable[[Settings, Callable[[], float]], TelegramCollector]
+CollectorFactory = Callable[[ClientParams, Callable[[], float]], TelegramCollector]
+
+# Fixed texts for `tg_accounts.last_error` (never the text of an exception: it may carry secrets).
+ERROR_NOT_AUTHORIZED = "Сессия не авторизована — войдите в аккаунт заново"
+ERROR_SECRET_UNREADABLE = "Секреты аккаунта не читаются — введите api_hash и войдите заново"
 
 
 class TickResult(NamedTuple):
@@ -42,8 +46,8 @@ class TickResult(NamedTuple):
     backfilled: int  # channels that got a history batch
     polled: int  # channels polled for new posts
     errors: int  # channels that failed (logged, the others went on)
-    # Telegram status for the worker status block: 'ok' | 'no_credentials' | 'no_session' |
-    # 'not_authorized'. 'ok' also covers a tick with no Telegram work (nothing was connected).
+    # Telegram status for the worker status block: 'ok' | 'no_account' | 'not_authorized' |
+    # 'secret_unreadable'. 'ok' also covers a tick with no Telegram work (nothing was connected).
     telegram: str = "ok"
 
 
@@ -51,9 +55,9 @@ class TickResult(NamedTuple):
 _warned_telegram: set[str] = set()
 
 _TELEGRAM_WARNINGS = {
-    "no_credentials": "TG_API_ID / TG_API_HASH are not set: Telegram is skipped",
-    "no_session": "Telegram session file not found: skipping channel work (run the login)",
-    "not_authorized": "Telegram session is not authorized: skipping channel work",
+    "no_account": "No active Telegram account: skipping channel work (add one in /dev)",
+    "not_authorized": "Telegram account is not authorized: skipping channel work",
+    "secret_unreadable": "Telegram account secrets are unreadable: skipping channel work",
 }
 
 
@@ -63,21 +67,13 @@ def _warn_once(code: str) -> None:
         log.warning(_TELEGRAM_WARNINGS[code])
 
 
-def has_credentials(settings: Settings) -> bool:
-    """TG_API_ID and TG_API_HASH are both set (the values are never logged)."""
-    return bool(
-        settings.tg_api_id
-        and settings.tg_api_hash is not None
-        and settings.tg_api_hash.get_secret_value()
-    )
-
-
-def session_file_exists(settings: Settings) -> bool:
-    """Telethon appends '.session' to the path when it has no such suffix."""
-    path = settings.tg_session_path
-    if not path:
-        return False
-    return Path(path).is_file() or Path(path + ".session").is_file()
+def _mark_account_error(session: Session, account_id: int, text: str) -> None:
+    """Account -> 'error' with a fixed Russian `last_error`; commits."""
+    account = session.get(TgAccount, account_id)
+    if account is not None:
+        account.status = "error"
+        account.last_error = text
+        session.commit()
 
 
 def poll_interval(session: Session) -> timedelta:
@@ -262,10 +258,28 @@ def _channel_ids(session: Session, *conditions: Any) -> list[int]:
     return list(session.scalars(select(Channel.id).where(*conditions).order_by(Channel.id)))
 
 
+async def _record_connection(
+    session: Session, collector: TelegramCollector, account_id: int, now: datetime
+) -> None:
+    """The connection worked: `last_check_at = now`, and `me` if it is still empty.
+
+    `whoami` failing (network, FloodWait) is logged and does not stop the tick.
+    """
+    account = session.get(TgAccount, account_id)
+    if account is None:
+        return
+    account.last_check_at = now
+    if not account.me:
+        try:
+            account.me = await collector.whoami()
+        except Exception as exc:
+            log.warning("could not read the Telegram account name: %s", type(exc).__name__)
+    session.commit()
+
+
 async def run_tick(
     session_factory: SessionFactory,
     collector_factory: CollectorFactory,
-    settings: Settings,
     now: datetime | None = None,
     force_poll: bool = False,
     backfill_limit: int = BACKFILL_BATCH,
@@ -274,21 +288,34 @@ async def run_tick(
     channel (including just resolved ones), then a poll of every 'active' channel that is due
     (`force_poll` ignores the interval).
 
-    Without TG_API_ID/TG_API_HASH (checked first, the collector factory is not called) or
-    without a session file Telegram is skipped; the result carries the status code
-    (`TickResult.telegram`) and each warning is logged once per process. The collector is
-    connected only when there is work; an unauthorized session -> 'not_authorized'. An error
-    in one channel is logged and rolled back; the rest go on.
+    The active Telegram account is read from the database on every tick, so a change in the
+    admin applies on the next tick. Checked in order (the collector factory is not called until
+    the last step, each warning is logged once per process): no active account ->
+    'no_account'; status not 'authorized' or no session -> 'not_authorized' (no connection);
+    secrets that do not decrypt -> 'secret_unreadable' (account -> 'error'); no work -> 'ok'
+    (no connection); the server says the session is not authorized -> 'not_authorized'
+    (account -> 'error'). A successful connection writes `last_check_at` and `me` of the
+    account. `last_error` is always a fixed Russian text. An error in one channel is logged and
+    rolled back; the rest go on.
     """
-    if not has_credentials(settings):
-        _warn_once("no_credentials")
-        return TickResult(0, 0, 0, 0, "no_credentials")
-    if not session_file_exists(settings):
-        _warn_once("no_session")
-        return TickResult(0, 0, 0, 0, "no_session")
     now = now or datetime.now(UTC)
 
     with session_factory() as session:
+        account = active_account(session)
+        if account is None:
+            _warn_once("no_account")
+            return TickResult(0, 0, 0, 0, "no_account")
+        account_id = account.id
+        if account.status != "authorized" or not account.session_enc:
+            _warn_once("not_authorized")
+            return TickResult(0, 0, 0, 0, "not_authorized")
+        try:
+            params = account_client_params(account)
+        except SecretUnreadable:
+            _mark_account_error(session, account_id, ERROR_SECRET_UNREADABLE)
+            _warn_once("secret_unreadable")
+            return TickResult(0, 0, 0, 0, "secret_unreadable")
+
         new_ids = _channel_ids(session, Channel.status == "new")
         backfill_ids = _channel_ids(session, Channel.status == "backfill")
         due = now - poll_interval(session)
@@ -307,7 +334,8 @@ async def run_tick(
         resolved = backfilled = polled = errors = 0
         telegram = "ok"
         try:
-            async with collector_factory(settings, lambda: request_pause(session)) as collector:
+            async with collector_factory(params, lambda: request_pause(session)) as collector:
+                await _record_connection(session, collector, account_id, now)
                 for channel_id in new_ids:
                     channel = session.get(Channel, channel_id)
                     if channel is None or channel.status != "new":
@@ -362,5 +390,6 @@ async def run_tick(
                         log.exception("poll failed for %s", label)
         except TelegramNotAuthorized:
             telegram = "not_authorized"
+            _mark_account_error(session, account_id, ERROR_NOT_AUTHORIZED)
             _warn_once("not_authorized")
     return TickResult(resolved, backfilled, polled, errors, telegram)

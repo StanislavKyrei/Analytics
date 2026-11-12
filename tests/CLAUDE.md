@@ -13,7 +13,7 @@
 |---|---|
 | `core/llm_gateway/` | `test_llm_*.py` |
 | `core/db/` (модели, миграции, `settings`) | `test_models.py`, `test_settings_store.py` |
-| `core/collector/` | `test_telegram.py`, `test_channels.py`, `test_store.py`, `test_login.py`, `test_worker_tasks.py` |
+| `core/collector/` | `test_telegram.py`, `test_channels.py`, `test_store.py`, `test_login.py`, `test_accounts_login.py`, `test_worker_tasks.py`, `test_env_import.py` |
 | `core/extraction/` | `test_extraction_*.py`, `test_prefilter.py`, `test_quotes.py` |
 | `core/metrics/` | `test_metric_*.py` |
 | `core/digest/` | `test_digest_*.py` |

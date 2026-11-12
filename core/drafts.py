@@ -18,10 +18,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from core.bot import BotError, send_message
-from core.config import get_settings
-from core.db.models import Channel, Digest, Draft, Extraction, Post, Prompt
+from core.db.models import Channel, Digest, Draft, Extraction, Post, Prompt, TgTarget
 from core.llm_gateway import LLMBadResponse, LLMResult, call_llm
 from core.prompts import active_prompt
+from core.telegram_setup import send_via_target
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +47,7 @@ class DraftStateError(ValueError):
 
 
 class PublishError(Exception):
-    """The draft could not be sent: no PUBLISH_CHAT_ID or the Bot API failed (Russian message).
+    """The draft could not be sent: no publishing channel or the Bot API failed (Russian text).
 
     The status of the draft stays `approved`. The message never contains the bot token.
     """
@@ -267,18 +267,18 @@ def approve(session: Session, draft: Draft) -> Draft:
 def publish(
     session: Session,
     draft: Draft,
+    target: TgTarget | None,
     send: Callable[..., int] = send_message,
-    *,
-    chat_id: str | int | None = None,
 ) -> Draft:
-    """Send an approved draft to `PUBLISH_CHAT_ID` (or `chat_id`) and mark it `published`.
+    """Send an approved draft to the publishing `target` and mark it `published`.
 
-    Allowed only for status `approved`: a draft that is not approved raises `DraftStateError`,
-    and so does an already published one (no second send). The row is locked and refreshed
-    before the check, so a double click cannot send the draft twice. A missing chat id raises
-    `PublishError` before sending; a `BotError` from `send` is re-raised as `PublishError` with
-    the same text. On any error the status stays `approved`. On success `published_msg_id` and
-    the status are saved (flush); the caller commits.
+    The message goes through the bot of the target (`send_via_target`). Allowed only for status
+    `approved`: a draft that is not approved raises `DraftStateError`, and so does an already
+    published one (no second send). The row is locked and refreshed before the check, so a
+    double click cannot send the draft twice. No target raises `PublishError` before sending; a
+    `BotError` from the send (including an unreadable bot token) is re-raised as `PublishError`
+    with the same text. On any error the status stays `approved`. On success `published_msg_id`,
+    `target_id` and the status are saved (flush); the caller commits.
     """
     locked = session.execute(
         select(Draft)
@@ -291,16 +291,16 @@ def publish(
     if locked.status != "approved":
         raise DraftStateError("Черновик не одобрен: сначала одобрите его")
 
-    target = chat_id if chat_id is not None else get_settings().publish_chat_id
-    if target is None or not str(target).strip():
-        raise PublishError("Не задан PUBLISH_CHAT_ID: некуда публиковать")
+    if target is None:
+        raise PublishError("Не задан канал публикации — добавьте его в разделе «Разработчик»")
 
     try:
-        message_id = send(target, locked.text)
+        message_id = send_via_target(session, target, locked.text, send=send)
     except BotError as exc:
         raise PublishError(f"Не удалось опубликовать: {exc}") from exc
 
     locked.published_msg_id = message_id
+    locked.target_id = target.id
     locked.status = "published"
     session.flush()
     return locked

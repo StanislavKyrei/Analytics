@@ -18,12 +18,14 @@ from core.collector.telegram import TelegramCollector, make_client
 from core.collector.worker_tasks import run_tick
 from core.config import Settings, get_settings
 from core.digest.schedule import digest_step
+from core.env_import import import_at_startup
 from core.extraction.step import extraction_step
 from core.llm_gateway import BudgetExceeded, LLMAuthError, PeakHoursDeferred
 from core.metrics.runs import metric_runs_step
 from core.profile.profile import profile_step
 from core.profile.quick import quick_analysis_step
 from core.prompts import sync_prompts_at_startup
+from core.telegram_setup import ClientParams
 from core.worker_status import build_status, write_status
 
 TICK_SECONDS = 60
@@ -33,8 +35,10 @@ METRIC_RUN_BATCHES_PER_TICK = 10
 log = logging.getLogger("worker")
 
 
-def _collector(settings: Settings, pause) -> TelegramCollector:
-    return TelegramCollector(make_client(settings), pause=pause)
+def _collector(params: ClientParams, pause) -> TelegramCollector:
+    return TelegramCollector(
+        make_client(params.api_id, params.api_hash, params.session), pause=pause
+    )
 
 
 def _channel_quick(session: Session) -> int:
@@ -169,7 +173,7 @@ def tick(force_poll: bool = False) -> None:
     collector_error: str | None = None
     llm: LLMStepsResult | None = None
     try:
-        result = asyncio.run(run_tick(SessionLocal, _collector, settings, force_poll=force_poll))
+        result = asyncio.run(run_tick(SessionLocal, _collector, force_poll=force_poll))
         telegram = result.telegram
         log.info(
             "tick: resolved=%s backfill=%s polled=%s errors=%s",
@@ -204,6 +208,9 @@ def main(argv: list[str] | None = None) -> None:
     from core.db.session import SessionLocal
 
     sync_prompts_at_startup(SessionLocal)
+    imported = import_at_startup(get_settings(), SessionLocal)
+    if imported is not None:
+        log.info("env import: %s", ", ".join(imported) if imported else "nothing to import")
     if args.once:
         tick(force_poll=args.force_poll)
         return

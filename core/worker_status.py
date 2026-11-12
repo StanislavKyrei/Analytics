@@ -1,9 +1,11 @@
 """Worker status block: what the worker writes at the end of every tick (`settings.worker_status`).
 
 The status never contains secret values: keys, tokens and chat ids appear only as "set / not set".
+The bot and the chats come from the database (`core.telegram_setup`), not from `.env`.
 `last_error` is kept between ticks until a new step error replaces it; its text is redacted.
 """
 
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -11,8 +13,9 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from core.config import Settings
-from core.db.models import Post
+from core.db.models import Post, TgBot
 from core.db.settings import get_setting, set_setting
+from core.telegram_setup import default_publish_target, known_secrets, notify_routes
 
 SETTING_KEY = "worker_status"
 ERROR_TEXT_LIMIT = 300
@@ -20,9 +23,9 @@ WORKER_STALE = timedelta(minutes=5)  # no tick for this long -> the admin shows 
 
 TELEGRAM_LABELS = {
     "ok": "ок",
-    "no_credentials": "не заданы TG_API_ID и TG_API_HASH",
-    "no_session": "нет файла сессии",
-    "not_authorized": "сессия не авторизована",
+    "no_account": "нет активного аккаунта",
+    "not_authorized": "аккаунт не авторизован",
+    "secret_unreadable": "секрет не читается",
 }
 DEEPSEEK_LABELS = {
     "ok": "ок",
@@ -35,8 +38,6 @@ def _secret_values(settings: Settings) -> list[str]:
     values = []
     for secret in (
         settings.deepseek_api_key,
-        settings.tg_api_hash,
-        settings.bot_token,
         settings.postgres_password,
         settings.mcp_db_password,
     ):
@@ -48,12 +49,14 @@ def _secret_values(settings: Settings) -> list[str]:
     return values
 
 
-def redact(text: str, settings: Settings) -> str:
+def redact(text: str, settings: Settings, extra: Iterable[str] = ()) -> str:
     """Replace secret values with `***` and cut the text to 300 characters.
 
-    Redaction goes first, so a secret cut by the length limit cannot leak.
+    `extra` are secrets stored in the database (`known_secrets(session)`: api_hash, sessions,
+    bot tokens). Redaction goes first, so a secret cut by the length limit cannot leak.
     """
-    for value in sorted(_secret_values(settings), key=len, reverse=True):
+    values = [*_secret_values(settings), *(v for v in extra if v and v.strip())]
+    for value in sorted(set(values), key=len, reverse=True):
         text = text.replace(value, "***")
     return text[:ERROR_TEXT_LIMIT]
 
@@ -93,20 +96,22 @@ def build_status(
     if last_error is not None:
         error: dict[str, str] | None = {
             "step": last_error[0],
-            "text": redact(last_error[1], settings),
+            "text": redact(last_error[1], settings, extra=known_secrets(session)),
             "at": now.isoformat(),
         }
     else:
         previous = get_setting(session, SETTING_KEY)
         old = previous.get("last_error") if isinstance(previous, dict) else None
         error = old if isinstance(old, dict) else None
+    routes = notify_routes(session)
     return {
         "ts": now.isoformat(),
         "telegram": telegram,
         "deepseek": _deepseek_code(settings, auth_failed),
-        "bot": _is_set(settings.bot_token),
-        "notify_chat": _is_set(settings.notify_chat_id),
-        "publish_chat": _is_set(settings.publish_chat_id),
+        "bot": (session.scalar(select(func.count()).select_from(TgBot)) or 0) > 0,
+        "urgent_chat": routes["urgent"] is not None,
+        "digest_chat": routes["digest"] is not None,
+        "publish_chat": default_publish_target(session) is not None,
         "posts_new": _count_posts(session, "new"),
         "posts_error": _count_posts(session, "error"),
         "last_error": error,

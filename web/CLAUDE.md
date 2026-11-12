@@ -5,7 +5,7 @@
 ## Точки входа
 - `web/app.py`: `app`, `lifespan`; подключает роутеры из `web/routes/` и `/static`. При старте делает только `sync_prompts_at_startup` (`core/prompts.py`): загрузка `prompts/*` в таблицу, ошибка логируется и приложение не останавливает.
 - `web/templating.py`: единственный `templates` (`Jinja2Templates`), фильтры `local_dt`, `clip`, `usd`, `metric_value`, глобалы `menu`, `status_label`, `budget_banner`, `worker_banner`.
-- `web/deps.py`: `SessionDep`, `SettingsDep`, `LlmDep` (`get_llm` -> `call_llm`), `SenderDep` (`get_sender` -> `core.bot.send_message`).
+- `web/deps.py`: `SessionDep`, `SettingsDep`, `LlmDep` (`get_llm` -> `call_llm`), `SenderDep` (`get_sender` -> `core.bot.send_message`; в `publish` зовётся с `token=` бота цели).
 - `web/routes/*.py`: по роутеру на раздел (`pages` — `/health` и заглушки). `web/templates/base.html` — каркас и баннеры; `_*.html` — частичные шаблоны, которые роуты отдают на HTMX-запрос; `web/static/` — `htmx.min.js`, `echarts.min.js`, `style.css`.
 
 ## Инварианты
@@ -13,7 +13,7 @@
 - Миграции и роль `mcp_reader` делает не `app.py`, а команда `web` в `docker-compose.yml` (`alembic upgrade head`, потом `python -m mcp_server.db_role`, сбой роли игнорируется, потом `uvicorn`). Запуск `uvicorn web.app:app` в обход compose миграций не применит.
 - Действие, которое тратит деньги, выполняется синхронно в запросе (обычный `def`, не `async`), вызов LLM — только через `LlmDep`, прямого `call_llm`/SDK в роутах нет. Цена показывается заранее: `estimate_cost` (`core/llm_gateway/stats.py`) попадает в контекст страницы, кнопка с `hx-confirm` предупреждает про платный вызов.
 - LLM зовётся до изменений в базе; при `BudgetExceeded`, `PeakHoursDeferred`, `LLMError` — `session.rollback()` и ответ 400 с текстом (таблица реакций — в `docs/ARCHITECTURE.md`, «Шлюз LLM»). `base.html` подменяет в HTMX только ответы 2xx/3xx и 400.
-- Админка не обращается к Telegram: «Добавить канал» только ставит `channels.status = 'new'` (`core.collector.channels`, без Telethon), остальное делает воркер. Bot API — только публикация черновика: `POST /drafts/{draft_id}/publish`, и лишь после `approve` (`core/drafts.py`), по явному нажатию.
+- Админка не обращается к Telegram: «Добавить канал» только ставит `channels.status = 'new'` (`core.collector.channels`, без Telethon), остальное делает воркер. Bot API — только публикация черновика: `POST /drafts/{draft_id}/publish`, и лишь после `approve` (`core/drafts.py`), по явному нажатию; канал и токен бота берутся из базы (`default_publish_target`, `tg_targets` → `tg_bots`), не из `.env`.
 - Таблицы и ленты — по 50 строк (`PAGE_SIZE` в `channels`, `digests`, `drafts`; `DEFAULT_PAGE_SIZE` в `core/forecasts.py`; `CALLS_LIMIT` в `settings`) с переходом по страницам.
 - JS — только локальные файлы из `web/static/`, внешних CDN нет. `*.min.js` не читать и не править.
 - Время в шаблонах — только через `local_dt` (UTC в базе, показ по `app_tz`); деньги — через `usd`.

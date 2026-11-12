@@ -21,6 +21,7 @@ from core.db.models import Digest
 from core.db.settings import get_setting, set_setting
 from core.digest.build import DigestFailed, build_digest
 from core.llm_gateway import LLMRejected, LLMResult, call_llm
+from core.telegram_setup import notify_target, send_via_target
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +146,8 @@ def digest_step(
 
     No posts -> no digest and no notification; the slot stays uncovered, so the step looks
     again on every tick for up to 48 hours (cheap: no LLM call without posts). A failed
-    notification is logged and not repeated (`sent_at` stays NULL); the digest is kept.
+    notification (or no `digest` route in `settings.notify_routes`) is logged and not repeated
+    (`sent_at` stays NULL); the digest is kept.
 
     Failed attempts are counted per slot in `settings.digest_attempts`: `DigestFailed` and
     `LLMRejected` are recorded (not raised); after `MAX_DIGEST_ATTEMPTS` the slot is left alone,
@@ -196,12 +198,14 @@ def digest_step(
     session.commit()
     logger.info("digest %s built for slot %s", digest.id, slot.isoformat())
 
-    chat_id = settings.notify_chat_id
-    if settings.bot_token is None or not chat_id:
-        logger.info("digest %s: BOT_TOKEN or NOTIFY_CHAT_ID is not set, no notification", digest.id)
+    target = notify_target(session, "digest")
+    if target is None:
+        logger.info("digest %s: no notification route for digests, no notification", digest.id)
         return 1
     try:
-        send(chat_id, format_notification(digest, tz, settings.admin_url))
+        send_via_target(
+            session, target, format_notification(digest, tz, settings.admin_url), send=send
+        )
     except BotError as exc:
         logger.warning("digest %s: notification not sent: %s", digest.id, exc)
         return 1

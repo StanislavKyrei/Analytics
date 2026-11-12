@@ -8,8 +8,6 @@ import sys
 
 import httpx
 
-from core.config import get_settings
-
 API_URL = "https://api.telegram.org/bot{token}/{method}"
 MAX_TEXT_LENGTH = 4096
 TIMEOUT_SECONDS = 15
@@ -69,21 +67,16 @@ def send_message(
     chat_id: str | int,
     text: str,
     *,
-    token: str | None = None,
+    token: str,
     client: httpx.Client | None = None,
 ) -> int:
     """Send a text message and return its message_id.
 
-    Text longer than 4096 characters is cut and ends with an ellipsis.
-    Raises BotError when there is no token, the network fails or Bot API answers with an error.
+    The token is required (it comes from the bot of a `tg_targets` row, see
+    `core.telegram_setup.send_via_target`). Text longer than 4096 characters is cut and ends
+    with an ellipsis. Raises BotError when the token is empty, the network fails or Bot API
+    answers with an error.
     """
-    if token is None:
-        # Fallback to the env token; removed when all callers pass the token (P5 step 2.5).
-        secret = get_settings().bot_token
-        token = secret.get_secret_value() if secret else None
-    if not token:
-        raise BotError("BOT_TOKEN не задан")
-
     payload = {
         "chat_id": chat_id,
         "text": _truncate(text),

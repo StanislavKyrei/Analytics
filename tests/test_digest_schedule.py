@@ -3,11 +3,10 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
-from pydantic import SecretStr
 from sqlalchemy import select
 
 from core.bot import BotError
-from core.db.models import Channel, Digest, Extraction, Post, Prompt, PromptSnapshot
+from core.db.models import Channel, Digest, Extraction, Post, Prompt, PromptSnapshot, TgBot
 from core.db.settings import get_setting, set_setting
 from core.digest import schedule
 from core.digest.schedule import (
@@ -19,6 +18,7 @@ from core.digest.schedule import (
     last_digest_error,
 )
 from core.llm_gateway import BudgetExceeded, LLMAuthError, LLMError, LLMRejected, LLMResult
+from core.telegram_setup import create_bot, create_target, set_notify_route
 from worker import main as worker_main
 
 TBILISI = ZoneInfo("Asia/Tbilisi")
@@ -97,8 +97,8 @@ class FakeSend:
         self.error = error
         self.calls: list[tuple] = []
 
-    def __call__(self, chat_id, text):
-        self.calls.append((chat_id, text))
+    def __call__(self, chat_id, text, *, token):
+        self.calls.append((chat_id, text, token))
         if self.error:
             raise self.error
         return 1
@@ -106,14 +106,19 @@ class FakeSend:
 
 @pytest.fixture
 def conf(monkeypatch):
-    values = SimpleNamespace(
-        app_tz="Asia/Tbilisi",
-        bot_token=SecretStr("token"),
-        notify_chat_id="42",
-        admin_url="http://admin.local:8000/",
-    )
+    values = SimpleNamespace(app_tz="Asia/Tbilisi", admin_url="http://admin.local:8000/")
     monkeypatch.setattr(schedule, "get_settings", lambda: values)
     return values
+
+
+@pytest.fixture
+def routed(db):
+    """A notify target with a bot, set as the `digest` route."""
+    bot = create_bot(db, title="Бот", token="bot-token-1", username=None)
+    target = create_target(db, kind="notify", chat_id="42", title="Чат", bot_id=bot.id)
+    set_notify_route(db, "digest", target.id)
+    db.flush()
+    return target
 
 
 @pytest.fixture
@@ -186,7 +191,7 @@ def test_step_before_any_slot_does_nothing(ready, conf):
     assert llm.calls == 0 and send.calls == []
 
 
-def test_step_builds_digest_and_notifies(ready, conf):
+def test_step_builds_digest_and_notifies(ready, conf, routed):
     db = ready
     channel = _channel(db)
     post = _post(db, channel, utc(5, 3, 0))
@@ -202,6 +207,7 @@ def test_step_builds_digest_and_notifies(ready, conf):
         (
             "42",
             f"Сводка 05.11 08:35\n\n• Первый сюжет\n\nhttp://admin.local:8000/digests/{digest.id}",
+            "bot-token-1",
         )
     ]
     # The slot is covered now: the next tick does nothing.
@@ -235,7 +241,7 @@ def test_step_no_posts_no_digest_no_notification(ready, conf):
     assert digest_step(db, llm, send, now=utc(5, 4, 50)) == 1
 
 
-def test_step_bot_error_keeps_digest(ready, conf, caplog):
+def test_step_bot_error_keeps_digest(ready, conf, routed, caplog):
     db = ready
     channel = _channel(db)
     post = _post(db, channel, utc(5, 3, 0))
@@ -253,10 +259,39 @@ def test_step_bot_error_keeps_digest(ready, conf, caplog):
     assert len(send.calls) == 1
 
 
-@pytest.mark.parametrize("field", ["bot_token", "notify_chat_id"])
-def test_step_without_bot_settings_only_logs(ready, conf, field):
+def test_step_without_route_only_logs(ready, conf, caplog):
     db = ready
-    setattr(conf, field, None)
+    channel = _channel(db)
+    post = _post(db, channel, utc(5, 3, 0))
+    llm, send = FakeLLM([_story("a", channel, post)]), FakeSend()
+
+    with caplog.at_level("INFO", logger="core.digest.schedule"):
+        assert digest_step(db, llm, send, now=utc(5, 4, 35)) == 1
+
+    (digest,) = _digests(db)
+    assert digest.sent_at is None
+    assert send.calls == []
+    assert "no notification route" in caplog.text
+
+
+def test_step_urgent_route_does_not_notify_about_digest(ready, conf, routed):
+    db = ready
+    set_notify_route(db, "digest", None)
+    set_notify_route(db, "urgent", routed.id)
+    channel = _channel(db)
+    post = _post(db, channel, utc(5, 3, 0))
+    llm, send = FakeLLM([_story("a", channel, post)]), FakeSend()
+
+    assert digest_step(db, llm, send, now=utc(5, 4, 35)) == 1
+
+    assert send.calls == []
+    assert _digests(db)[0].sent_at is None
+
+
+def test_step_unreadable_bot_token_keeps_digest(ready, conf, routed, caplog):
+    db = ready
+    db.get(TgBot, routed.bot_id).token_enc = "not-a-valid-token"
+    db.flush()
     channel = _channel(db)
     post = _post(db, channel, utc(5, 3, 0))
     llm, send = FakeLLM([_story("a", channel, post)]), FakeSend()
@@ -266,6 +301,7 @@ def test_step_without_bot_settings_only_logs(ready, conf, field):
     (digest,) = _digests(db)
     assert digest.sent_at is None
     assert send.calls == []
+    assert "Токен бота не читается" in caplog.text
 
 
 def test_step_llm_error_propagates_without_digest(ready, conf):

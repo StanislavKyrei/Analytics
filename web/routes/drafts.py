@@ -25,7 +25,8 @@ from core.drafts import (
     update_text,
 )
 from core.llm_gateway import BudgetExceeded, LLMError, PeakHoursDeferred
-from web.deps import LlmDep, SenderDep, SessionDep, SettingsDep
+from core.telegram_setup import default_publish_target
+from web.deps import LlmDep, SenderDep, SessionDep
 from web.templating import templates
 
 PAGE_SIZE = 50
@@ -132,16 +133,14 @@ def draft_create(
 
 
 @router.get("/drafts/{draft_id}", response_class=HTMLResponse)
-def draft_page(
-    request: Request, draft_id: int, session: SessionDep, settings: SettingsDep, notice: str = ""
-):
+def draft_page(request: Request, draft_id: int, session: SessionDep, notice: str = ""):
     draft = _get_draft(session, draft_id)
     digest = session.get(Digest, draft.digest_id)
     context = {
         "draft": draft,
         "title": story_title(digest, draft.story_key),
         "status_label": STATUS_LABELS.get(draft.status, draft.status),
-        "can_publish": bool((settings.publish_chat_id or "").strip()),
+        "can_publish": default_publish_target(session) is not None,
         "max_text": MAX_TEXT,
         "notice": NOTICES.get(notice),
         "length": len((draft.text or "").strip()),
@@ -187,13 +186,14 @@ def draft_approve(request: Request, draft_id: int, session: SessionDep):
 
 
 @router.post("/drafts/{draft_id}/publish")
-def draft_publish(
-    request: Request, draft_id: int, session: SessionDep, settings: SettingsDep, sender: SenderDep
-):
-    """Send an approved draft to the author's channel. Only by this explicit POST."""
+def draft_publish(request: Request, draft_id: int, session: SessionDep, sender: SenderDep):
+    """Send an approved draft to the default publishing channel. Only by this explicit POST.
+
+    Choosing another channel comes later (P5 step 3.7).
+    """
     draft = _get_draft(session, draft_id)
     try:
-        publish(session, draft, send=sender, chat_id=settings.publish_chat_id)
+        publish(session, draft, default_publish_target(session), send=sender)
     except (DraftStateError, PublishError) as e:
         return _fail(session, str(e))
     session.commit()

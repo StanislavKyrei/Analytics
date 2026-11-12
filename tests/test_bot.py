@@ -4,7 +4,6 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from pydantic import SecretStr
 
 from core import bot
 from core.bot import BotError, send_message
@@ -21,11 +20,6 @@ def _ok(message_id=77):
         return httpx.Response(200, json={"ok": True, "result": {"message_id": message_id}})
 
     return handler
-
-
-def _settings(monkeypatch, token):
-    secret = SecretStr(token) if token else None
-    monkeypatch.setattr(bot, "get_settings", lambda: SimpleNamespace(bot_token=secret))
 
 
 def test_send_message_returns_message_id_and_builds_request():
@@ -74,27 +68,17 @@ def test_text_at_limit_is_not_changed():
     assert seen["text"] == "a" * 4096
 
 
-def test_token_from_settings(monkeypatch):
-    _settings(monkeypatch, TOKEN)
-    seen = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen["url"] = str(request.url)
-        return httpx.Response(200, json={"ok": True, "result": {"message_id": 5}})
-
-    assert send_message(1, "x", client=_client(handler)) == 5
-    assert TOKEN in seen["url"]
+def test_token_is_required_keyword():
+    with pytest.raises(TypeError):
+        send_message(1, "x")  # no fallback to the environment
 
 
-@pytest.mark.parametrize("token", [None, ""])
-def test_no_token_raises_bot_error(monkeypatch, token):
-    _settings(monkeypatch, None)
-
+def test_empty_token_raises_bot_error():
     def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no request expected without a token")
 
-    with pytest.raises(BotError, match="BOT_TOKEN не задан"):
-        send_message(1, "x", token=token, client=_client(handler))
+    with pytest.raises(BotError, match="Токен бота не задан"):
+        send_message(1, "x", token="", client=_client(handler))
 
 
 def test_bot_api_error_uses_description():

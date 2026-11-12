@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     app_tz: str = "Asia/Tbilisi"
 
     deepseek_api_key: SecretStr | None = None
+    # Telegram fields (tg_*, bot_token, notify_chat_id, publish_chat_id): only for the one-time
+    # import into the database (core/env_import.py); nobody else reads them.
     tg_api_id: int | None = None
     tg_api_hash: SecretStr | None = None
     tg_session_path: str | None = None
@@ -20,7 +22,7 @@ class Settings(BaseSettings):
     notify_chat_id: str | None = None
     # Base URL of the admin, used for links in bot notifications.
     admin_url: str = "http://127.0.0.1:8000"
-    # Chat or channel where approved drafts are published.
+    # Chat or channel where approved drafts are published (only for the one-time import).
     publish_chat_id: str | None = None
     # Optional explicit password of the read-only DB role mcp_reader. Without it the password is
     # derived from postgres_password (see mcp_server/db_role.py).

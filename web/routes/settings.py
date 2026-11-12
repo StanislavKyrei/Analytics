@@ -68,22 +68,26 @@ def recent_calls(session: Session, n: int = CALLS_LIMIT) -> list[LlmUsage]:
 
 CHECKLIST = "docs/CHECKLIST.md"
 
-# Hints for what is not set / not working; the checklist is named by path (the admin does not
-# serve repository files). Values of keys, tokens and chat ids are never shown.
+# Hints for what is not set / not working. DeepSeek is configured in `.env` (the checklist is
+# named by path: the admin does not serve repository files); Telegram, the bot and the chats live
+# in the database and are set up in the developer section. Secret values are never shown.
+DEV_SECTION = "в разделе «Разработчик» (/dev)"
 TELEGRAM_HINTS = {
-    "no_credentials": f"Заполните TG_API_ID и TG_API_HASH в .env — см. {CHECKLIST}",
-    "no_session": f"Создайте файл сессии Telegram (вход коллектора) — см. {CHECKLIST}",
-    "not_authorized": f"Сессия не авторизована: войдите заново — см. {CHECKLIST}",
+    "no_account": f"Добавьте аккаунт и сделайте его активным {DEV_SECTION}",
+    "not_authorized": f"Аккаунт не авторизован: войдите заново {DEV_SECTION}",
+    "secret_unreadable": f"Секрет не читается: введите данные заново {DEV_SECTION}",
 }
 DEEPSEEK_HINTS = {
     "no_key": f"Заполните DEEPSEEK_API_KEY в .env — см. {CHECKLIST}",
     "rejected": f"Проверьте DEEPSEEK_API_KEY в .env: ключ не принят — см. {CHECKLIST}",
 }
 FLAG_ROWS = (
-    ("bot", "Бот", "Заполните BOT_TOKEN в .env"),
-    ("notify_chat", "Канал уведомлений", "Заполните NOTIFY_CHAT_ID в .env"),
-    ("publish_chat", "Канал публикации", "Заполните PUBLISH_CHAT_ID в .env"),
+    ("bot", "Бот"),
+    ("urgent_chat", "Срочные уведомления"),
+    ("digest_chat", "Уведомление о сводке"),
+    ("publish_chat", "Канал публикации"),
 )
+FLAG_HINT = f"Настройте {DEV_SECTION}"
 
 
 def system_state(session: Session) -> dict:
@@ -108,14 +112,14 @@ def system_state(session: Session) -> dict:
             "hint": DEEPSEEK_HINTS.get(deepseek),
         },
     ]
-    for key, label, hint in FLAG_ROWS:
+    for key, label in FLAG_ROWS:
         is_set = status.get(key) is True
         rows.append(
             {
                 "label": label,
                 "value": "задан" if is_set else "не задан",
                 "ok": is_set,
-                "hint": None if is_set else f"{hint} — см. {CHECKLIST}",
+                "hint": None if is_set else FLAG_HINT,
             }
         )
     last_error = status.get("last_error")

@@ -5,18 +5,30 @@ tests use a fake one; creating the real client (`make_client`) does not connect.
 """
 
 import asyncio
-import getpass
 import logging
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from telethon import TelegramClient
-from telethon.errors import FloodWaitError, UsernameInvalidError, UsernameNotOccupiedError
+from telethon.errors import (
+    ApiIdInvalidError,
+    FloodWaitError,
+    PasswordHashInvalidError,
+    PhoneCodeExpiredError,
+    PhoneCodeInvalidError,
+    PhoneNumberInvalidError,
+    RPCError,
+    SessionPasswordNeededError,
+    UsernameInvalidError,
+    UsernameNotOccupiedError,
+)
+from telethon.sessions import SQLiteSession, StringSession
 from telethon.tl.functions.channels import GetFullChannelRequest
 
 from core.collector.channels import normalize_username
-from core.config import Settings
+from core.collector.login_errors import CodeExpired, LoginError, LoginFloodWait
 
 log = logging.getLogger(__name__)
 
@@ -42,57 +54,124 @@ class NotAChannel(ValueError):
     """The username belongs to a chat or a user, not to a broadcast channel."""
 
 
-def make_client(settings: Settings) -> TelegramClient:
-    """Create a (not yet connected) Telethon client from settings."""
-    if not settings.tg_api_id or settings.tg_api_hash is None or not settings.tg_session_path:
-        raise RuntimeError("TG_API_ID, TG_API_HASH and TG_SESSION_PATH must be set")
-    return TelegramClient(
-        settings.tg_session_path, settings.tg_api_id, settings.tg_api_hash.get_secret_value()
-    )
+def make_client(api_id: int, api_hash: str, session_string: str = "") -> TelegramClient:
+    """Create a (not yet connected) Telethon client with a string session."""
+    return TelegramClient(StringSession(session_string), api_id, api_hash)
 
 
-def missing_settings(settings: Settings) -> list[str]:
-    """Names of the environment variables the Telegram client needs but that are empty."""
-    missing = []
-    if not settings.tg_api_id:
-        missing.append("TG_API_ID")
-    if settings.tg_api_hash is None or not settings.tg_api_hash.get_secret_value():
-        missing.append("TG_API_HASH")
-    if not settings.tg_session_path:
-        missing.append("TG_SESSION_PATH")
-    return missing
+def session_from_file(path: str, api_id: int, api_hash: str) -> str:
+    """Convert a file (SQLite) session to a StringSession string; does not connect.
 
-
-async def interactive_login(
-    settings: Settings,
-    input_fn: Callable[[str], str] = input,
-    getpass_fn: Callable[[str], str] = getpass.getpass,
-    client: Any = None,
-) -> str:
-    """Interactive login (phone, code, 2FA password if needed); saves the session file.
-
-    Returns a short description of the logged-in account. Only reads the account profile;
-    nothing is sent. `client` is injectable for tests.
+    `api_id` and `api_hash` are not needed for the conversion (the auth key is already in
+    the file); they stay in the signature for symmetry with `make_client`.
+    Raises FileNotFoundError (the file is not created) or TelegramNotAuthorized (no auth key).
     """
-    missing = missing_settings(settings)
-    if missing:
-        raise RuntimeError("Не заданы переменные окружения: " + ", ".join(missing))
-    if client is None:
-        client = make_client(settings)
+    filename = path if path.endswith(".session") else path + ".session"
+    if not os.path.isfile(filename):
+        raise FileNotFoundError("Telegram session file not found")
+    file_session = SQLiteSession(path)
     try:
-        await client.start(
-            phone=lambda: input_fn("Телефон аккаунта-коллектора (в формате +995...): ").strip(),
-            code_callback=lambda: input_fn("Код из Telegram: ").strip(),
-            password=lambda: getpass_fn("Пароль двухфакторной защиты (ввод скрыт): "),
-        )
-        me = await client.get_me()
+        if file_session.auth_key is None or not file_session.server_address:
+            raise TelegramNotAuthorized("Telegram session file is not logged in")
+        string_session = StringSession()
+        string_session.set_dc(file_session.dc_id, file_session.server_address, file_session.port)
+        string_session.auth_key = file_session.auth_key
+        return string_session.save()
     finally:
-        await client.disconnect()
+        file_session.close()
+
+
+def describe_me(me: Any) -> str:
+    """'First Last (@username)' for a Telethon user; the name part is 'без имени' if empty."""
     name = " ".join(
         p for p in (getattr(me, "first_name", None), getattr(me, "last_name", None)) if p
     )
     username = getattr(me, "username", None)
     return f"{name or 'без имени'}" + (f" (@{username})" if username else "")
+
+
+def _login_error(exc: RPCError) -> LoginError:
+    """Map a Telethon error to LoginError; the Telethon message never gets into the text."""
+    if isinstance(exc, FloodWaitError):
+        return LoginFloodWait(int(exc.seconds))
+    if isinstance(exc, PhoneCodeExpiredError):
+        return CodeExpired("Код истёк — запросите новый")
+    if isinstance(exc, PhoneNumberInvalidError):
+        return LoginError("Неверный номер телефона")
+    if isinstance(exc, PhoneCodeInvalidError):
+        return LoginError("Неверный код")
+    if isinstance(exc, PasswordHashInvalidError):
+        return LoginError("Неверный пароль двухфакторной защиты")
+    if isinstance(exc, ApiIdInvalidError):
+        return LoginError("Неверные api_id или api_hash")
+    return LoginError(f"Ошибка Telegram: {type(exc).__name__}")
+
+
+class CodeSent(NamedTuple):
+    session: str  # string session holding the temporary auth key
+    phone_code_hash: str
+
+
+class LoginResult(NamedTuple):
+    status: str  # "authorized" or "password_needed"
+    session: str
+    me: str | None  # describe_me(...) when authorized
+
+
+async def send_code(api_id: int, api_hash: str, phone: str, *, client: Any = None) -> CodeSent:
+    """Step 1 of the login: ask Telegram to send the code to the phone."""
+    if client is None:
+        client = make_client(api_id, api_hash)
+    try:
+        await client.connect()
+        sent = await client.send_code_request(phone)
+        return CodeSent(client.session.save(), sent.phone_code_hash)
+    except RPCError as e:
+        raise _login_error(e) from None
+    finally:
+        await client.disconnect()
+
+
+async def sign_in_code(
+    api_id: int,
+    api_hash: str,
+    session: str,
+    phone: str,
+    code: str,
+    phone_code_hash: str,
+    *,
+    client: Any = None,
+) -> LoginResult:
+    """Step 2: sign in with the code; `password_needed` if two-factor protection is on."""
+    if client is None:
+        client = make_client(api_id, api_hash, session)
+    try:
+        await client.connect()
+        try:
+            me = await client.sign_in(phone, code, phone_code_hash=phone_code_hash)
+        except SessionPasswordNeededError:
+            return LoginResult("password_needed", client.session.save(), None)
+        return LoginResult("authorized", client.session.save(), describe_me(me))
+    except RPCError as e:
+        raise _login_error(e) from None
+    finally:
+        await client.disconnect()
+
+
+async def sign_in_password(
+    api_id: int, api_hash: str, session: str, password: str, *, client: Any = None
+) -> LoginResult:
+    """Step 3 (only after `password_needed`): sign in with the two-factor password."""
+    if client is None:
+        client = make_client(api_id, api_hash, session)
+    try:
+        await client.connect()
+        me = await client.sign_in(password=password)
+        return LoginResult("authorized", client.session.save(), describe_me(me))
+    except RPCError as e:
+        raise _login_error(e) from None
+    finally:
+        await client.disconnect()
 
 
 def _to_utc(value: datetime | None) -> datetime | None:
@@ -160,6 +239,10 @@ class TelegramCollector:
 
     async def __aexit__(self, *exc: object) -> None:
         await self._client.disconnect()
+
+    async def whoami(self) -> str:
+        """'First Last (@username)' of the logged-in account (`get_me`, a read request)."""
+        return describe_me(await self._request(self._client.get_me))
 
     async def _request(self, func: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:
         """One Telegram request: pause after the previous one, wait out FloodWait and retry."""

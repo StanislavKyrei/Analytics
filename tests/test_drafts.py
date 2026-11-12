@@ -1,13 +1,20 @@
 import json
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import func, select
 
-from core import drafts as drafts_module
 from core.bot import BotError
-from core.db.models import Channel, Digest, Draft, Extraction, Post, Prompt, PromptSnapshot
+from core.db.models import (
+    Channel,
+    Digest,
+    Draft,
+    Extraction,
+    Post,
+    Prompt,
+    PromptSnapshot,
+    TgBot,
+)
 from core.drafts import (
     MAX_POSTS,
     MAX_TEXT,
@@ -26,6 +33,7 @@ from core.drafts import (
 from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMResult
 from core.llm_gateway.stats import estimate_cost
 from core.prompts import DEFAULT_PROMPTS_DIR, active_prompt, sync_prompt_files
+from core.telegram_setup import create_bot, create_target
 
 NOW = datetime(2026, 11, 2, 8, 0, tzinfo=UTC)
 _counter = {"n": 0}
@@ -351,11 +359,16 @@ class FakeSend:
         self.result = result
         self.calls: list[tuple] = []
 
-    def __call__(self, chat_id, text):
-        self.calls.append((chat_id, text))
+    def __call__(self, chat_id, text, *, token):
+        self.calls.append((chat_id, text, token))
         if isinstance(self.result, Exception):
             raise self.result
         return self.result
+
+
+def _target(db, chat_id="@my_channel", token="111:token-a", title="Канал"):
+    bot = create_bot(db, title=f"Бот {title}", token=token, username=None)
+    return create_target(db, kind="publish", chat_id=chat_id, title=title, bot_id=bot.id)
 
 
 def _draft(db, status="draft", text="Текст поста"):
@@ -438,25 +451,55 @@ def test_publish_sends_and_marks_published(db):
     draft = _draft(db, "approved")
     send = FakeSend(555)
 
-    result = publish(db, draft, send, chat_id="@my_channel")
+    target = _target(db)
 
-    assert send.calls == [("@my_channel", "Текст поста")]
+    result = publish(db, draft, target, send)
+
+    assert send.calls == [("@my_channel", "Текст поста", "111:token-a")]
     assert result is draft
     assert draft.status == "published" and draft.published_msg_id == 555
     db.expire(draft)
     assert draft.status == "published" and draft.published_msg_id == 555
+    assert draft.target_id == target.id
 
 
-def test_publish_uses_publish_chat_id_from_settings(db, monkeypatch):
-    monkeypatch.setattr(
-        drafts_module, "get_settings", lambda: SimpleNamespace(publish_chat_id="-100777")
-    )
+def test_publish_uses_token_of_the_bot_of_the_target(db):
+    first = _target(db, chat_id="-100111", token="111:token-a", title="Первый")
+    second = _target(db, chat_id="-100222", token="222:token-b", title="Второй")
     draft = _draft(db, "approved")
     send = FakeSend()
 
-    publish(db, draft, send)
+    publish(db, draft, second, send)
 
-    assert send.calls == [("-100777", "Текст поста")]
+    assert send.calls == [("-100222", "Текст поста", "222:token-b")]
+    assert draft.target_id == second.id != first.id
+
+
+def test_publish_without_target_fails_before_sending(db):
+    draft = _draft(db, "approved")
+    send = FakeSend()
+
+    with pytest.raises(PublishError) as info:
+        publish(db, draft, None, send)
+
+    assert str(info.value) == ("Не задан канал публикации — добавьте его в разделе «Разработчик»")
+    assert send.calls == []
+    assert draft.status == "approved" and draft.published_msg_id is None
+    assert draft.target_id is None
+
+
+def test_publish_unreadable_bot_token_is_publish_error(db):
+    target = _target(db)
+    db.get(TgBot, target.bot_id).token_enc = "not-a-fernet-token"
+    db.flush()
+    draft = _draft(db, "approved")
+    send = FakeSend()
+
+    with pytest.raises(PublishError, match="Токен бота не читается"):
+        publish(db, draft, target, send)
+
+    assert send.calls == []
+    assert draft.status == "approved" and draft.target_id is None
 
 
 def test_publish_forbidden_without_approval(db):
@@ -464,7 +507,7 @@ def test_publish_forbidden_without_approval(db):
     send = FakeSend()
 
     with pytest.raises(DraftStateError, match="не одобрен"):
-        publish(db, draft, send, chat_id="1")
+        publish(db, draft, _target(db), send)
 
     assert send.calls == []
     assert draft.status == "draft" and draft.published_msg_id is None
@@ -473,10 +516,11 @@ def test_publish_forbidden_without_approval(db):
 def test_publish_twice_is_forbidden(db):
     draft = _draft(db, "approved")
     send = FakeSend(10)
-    publish(db, draft, send, chat_id="1")
+    target = _target(db)
+    publish(db, draft, target, send)
 
     with pytest.raises(DraftStateError, match="уже опубликован"):
-        publish(db, draft, send, chat_id="1")
+        publish(db, draft, target, send)
 
     assert len(send.calls) == 1
     assert draft.published_msg_id == 10
@@ -494,37 +538,26 @@ def test_publish_rechecks_status_in_database(db):
     send = FakeSend()
 
     with pytest.raises(DraftStateError, match="уже опубликован"):
-        publish(db, draft, send, chat_id="1")
+        publish(db, draft, _target(db), send)
 
     assert send.calls == []
-
-
-def test_publish_without_chat_id_fails_before_sending(db, monkeypatch):
-    monkeypatch.setattr(
-        drafts_module, "get_settings", lambda: SimpleNamespace(publish_chat_id=None)
-    )
-    draft = _draft(db, "approved")
-    send = FakeSend()
-
-    with pytest.raises(PublishError, match="PUBLISH_CHAT_ID"):
-        publish(db, draft, send)
-
-    assert send.calls == []
-    assert draft.status == "approved" and draft.published_msg_id is None
 
 
 def test_publish_bot_error_keeps_status_approved(db):
     draft = _draft(db, "approved")
     send = FakeSend(BotError("Bot API: chat not found"))
+    target = _target(db)
 
     with pytest.raises(PublishError, match="chat not found"):
-        publish(db, draft, send, chat_id="1")
+        publish(db, draft, target, send)
 
     assert draft.status == "approved" and draft.published_msg_id is None
+    assert draft.target_id is None
     # The draft can be published again after the failure.
     send.result = 99
-    publish(db, draft, send, chat_id="1")
+    publish(db, draft, target, send)
     assert draft.status == "published" and draft.published_msg_id == 99
+    assert draft.target_id == target.id
 
 
 def test_full_flow_draft_edit_approve_publish(db):
@@ -534,6 +567,6 @@ def test_full_flow_draft_edit_approve_publish(db):
     assert draft.status == "draft"
     approve(db, draft)
 
-    publish(db, draft, FakeSend(5), chat_id="1")
+    publish(db, draft, _target(db), FakeSend(5))
 
     assert draft.status == "published" and draft.text == "Правка после одобрения"

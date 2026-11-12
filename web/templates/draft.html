@@ -34,10 +34,10 @@
         hx-swap="innerHTML" hx-disabled-elt="find button" hx-confirm="Опубликовать в канал?">
     <button type="submit"
       {%- if draft.status != "approved" %} disabled title="Сначала одобрите черновик"
-      {%- elif not can_publish %} disabled title="Задайте PUBLISH_CHAT_ID в .env"{% endif %}>Опубликовать</button>
+      {%- elif not can_publish %} disabled title="Добавьте канал публикации в разделе «Разработчик»"{% endif %}>Опубликовать</button>
   </form>
   {% if draft.status == "approved" and not can_publish %}
-  <span class="hint">Задайте PUBLISH_CHAT_ID в .env</span>
+  <span class="hint">Добавьте канал публикации в разделе «Разработчик»</span>
   {% endif %}
 </div>
 <p class="hint">Одобряется последний сохранённый текст.</p>

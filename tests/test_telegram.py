@@ -3,15 +3,39 @@ from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace as NS
 
 import pytest
-from telethon.errors import FloodWaitError, UsernameInvalidError, UsernameNotOccupiedError
+from telethon.crypto import AuthKey
+from telethon.errors import (
+    ApiIdInvalidError,
+    FloodWaitError,
+    PasswordHashInvalidError,
+    PhoneCodeExpiredError,
+    PhoneCodeInvalidError,
+    PhoneNumberBannedError,
+    PhoneNumberInvalidError,
+    SessionPasswordNeededError,
+    UsernameInvalidError,
+    UsernameNotOccupiedError,
+)
+from telethon.sessions import SQLiteSession, StringSession
 
 from core.collector.telegram import (
     ChannelNotFound,
+    CodeExpired,
+    CodeSent,
+    LoginError,
+    LoginFloodWait,
+    LoginResult,
     NotAChannel,
     TelegramCollector,
     TelegramNotAuthorized,
+    describe_me,
+    make_client,
     normalize_message,
     normalize_username,
+    send_code,
+    session_from_file,
+    sign_in_code,
+    sign_in_password,
 )
 
 
@@ -300,3 +324,181 @@ def test_fetch_sample_latest_texts_with_dates_cut_and_no_empty():
 def test_fetch_sample_short_channel():
     col, _ = make(FakeClient([msg(1, "a"), msg(2, None)]), pause=0)
     assert [s["id"] for s in asyncio.run(col.fetch_sample("chan"))] == [1]
+
+
+# --- login without a console, string sessions -------------------------------------------
+
+
+class LoginClient:
+    """Fake client for the login steps: records calls, raises the queued exception."""
+
+    def __init__(self, user=None, raises=None):
+        self.user = user or NS(first_name="Ann", last_name="Lee", username="ann")
+        self.raises = raises
+        self.calls = []
+        self.connected = False
+        self.session = NS(save=lambda: "SESSION-STRING")
+
+    async def connect(self):
+        self.connected = True
+
+    async def disconnect(self):
+        self.connected = False
+
+    def _maybe_raise(self):
+        if self.raises is not None:
+            raise self.raises
+
+    async def send_code_request(self, phone):
+        self.calls.append(("send_code_request", phone))
+        self._maybe_raise()
+        return NS(phone_code_hash="HASH")
+
+    async def sign_in(self, phone=None, code=None, *, password=None, phone_code_hash=None):
+        self.calls.append(("sign_in", phone, code, password, phone_code_hash))
+        self._maybe_raise()
+        return self.user
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def test_make_client_uses_string_session_without_connecting():
+    client = make_client(1, "hash", "")
+    assert isinstance(client.session, StringSession)
+    assert not client.is_connected()
+
+
+def test_send_code_returns_session_and_hash():
+    c = LoginClient()
+    result = run(send_code(1, "h", "+995555", client=c))
+    assert result == CodeSent("SESSION-STRING", "HASH")
+    assert c.calls == [("send_code_request", "+995555")]
+    assert not c.connected
+
+
+def test_sign_in_code_authorized():
+    c = LoginClient()
+    result = run(sign_in_code(1, "h", "S", "+995555", "12345", "HASH", client=c))
+    assert result == LoginResult("authorized", "SESSION-STRING", "Ann Lee (@ann)")
+    assert c.calls == [("sign_in", "+995555", "12345", None, "HASH")]
+    assert not c.connected
+
+
+def test_sign_in_code_password_needed():
+    c = LoginClient(raises=SessionPasswordNeededError(request=None))
+    result = run(sign_in_code(1, "h", "S", "+995555", "12345", "HASH", client=c))
+    assert result == LoginResult("password_needed", "SESSION-STRING", None)
+    assert not c.connected
+
+
+def test_sign_in_password_authorized():
+    c = LoginClient()
+    result = run(sign_in_password(1, "h", "S", "pw", client=c))
+    assert result == LoginResult("authorized", "SESSION-STRING", "Ann Lee (@ann)")
+    assert c.calls == [("sign_in", None, None, "pw", None)]
+    assert not c.connected
+
+
+ERROR_CASES = [
+    (PhoneNumberInvalidError(request=None), LoginError, "Неверный номер телефона"),
+    (PhoneCodeInvalidError(request=None), LoginError, "Неверный код"),
+    (PhoneCodeExpiredError(request=None), CodeExpired, "Код истёк — запросите новый"),
+    (
+        PasswordHashInvalidError(request=None),
+        LoginError,
+        "Неверный пароль двухфакторной защиты",
+    ),
+    (ApiIdInvalidError(request=None), LoginError, "Неверные api_id или api_hash"),
+    (PhoneNumberBannedError(request=None), LoginError, "Ошибка Telegram: PhoneNumberBannedError"),
+]
+
+
+@pytest.mark.parametrize("exc, cls, text", ERROR_CASES)
+@pytest.mark.parametrize("step", ["send_code", "sign_in_code", "sign_in_password"])
+def test_login_errors_are_russian_without_telethon_text(step, exc, cls, text):
+    c = LoginClient(raises=exc)
+    if step == "send_code":
+        coro = send_code(1, "h", "+995555", client=c)
+    elif step == "sign_in_code":
+        coro = sign_in_code(1, "h", "S", "+995555", "1", "HASH", client=c)
+    else:
+        coro = sign_in_password(1, "h", "S", "pw", client=c)
+    with pytest.raises(LoginError) as info:
+        run(coro)
+    assert type(info.value) is cls
+    assert str(info.value) == text
+    assert str(exc) not in str(info.value)
+    assert not c.connected
+
+
+def test_flood_wait_has_seconds():
+    c = LoginClient(raises=FloodWaitError(request=None, capture=42))
+    with pytest.raises(LoginFloodWait) as info:
+        run(send_code(1, "h", "+995555", client=c))
+    assert info.value.seconds == 42
+    assert str(info.value) == "Telegram просит подождать 42 с"
+    assert isinstance(info.value, LoginError)
+
+
+def test_non_rpc_errors_pass_through_and_disconnect():
+    c = LoginClient(raises=ConnectionError("net"))
+    with pytest.raises(ConnectionError):
+        run(send_code(1, "h", "+995555", client=c))
+    assert not c.connected
+
+
+def test_describe_me():
+    assert describe_me(NS(first_name="Ann", last_name="Lee", username="ann")) == "Ann Lee (@ann)"
+    assert describe_me(NS(first_name="Ann", last_name=None, username=None)) == "Ann"
+    assert describe_me(NS(first_name=None, last_name=None, username="x")) == "без имени (@x)"
+
+
+class MeClient(FakeClient):
+    async def get_me(self):
+        self.calls.append(("get_me",))
+        return NS(first_name="Ann", last_name=None, username="ann")
+
+
+def test_whoami_goes_through_request_with_pause():
+    client = MeClient([])
+    col, sleeps = make(client, pause=2.0)
+    assert run(col.whoami()) == "Ann (@ann)"
+    assert run(col.whoami()) == "Ann (@ann)"
+    assert sleeps == [2.0]  # pause only before the second request
+
+
+def _write_file_session(path, key):
+    s = SQLiteSession(str(path))
+    s.set_dc(2, "149.154.167.51", 443)
+    s.auth_key = AuthKey(data=key)
+    s.save()
+    s.close()
+
+
+def test_session_from_file_converts_to_string_session(tmp_path):
+    key = bytes(range(256))
+    _write_file_session(tmp_path / "x.session", key)
+    for given in (str(tmp_path / "x.session"), str(tmp_path / "x")):
+        text = session_from_file(given, 1, "h")
+        restored = StringSession(text)
+        assert restored.auth_key.key == key
+        assert (restored.dc_id, restored.server_address, restored.port) == (
+            2,
+            "149.154.167.51",
+            443,
+        )
+
+
+def test_session_from_file_missing_file_is_not_created(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        session_from_file(str(tmp_path / "none.session"), 1, "h")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_session_from_file_without_auth_key(tmp_path):
+    s = SQLiteSession(str(tmp_path / "empty.session"))
+    s.close()
+    with pytest.raises(TelegramNotAuthorized):
+        session_from_file(str(tmp_path / "empty.session"), 1, "h")

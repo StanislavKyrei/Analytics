@@ -7,4 +7,4 @@
 | P2 | docs/tasks/archive/P2-mvp.md | task/P2-mvp | 1/11 | выполнено (код) | 2026-11-10 | fbcc1cb | постановка: docs/requests/P2.md. Шаги с ключами не проверены → docs/CHECKLIST.md |
 | P3 | docs/tasks/archive/P3-fixes.md | task/P3-fixes | 7/7 | выполнено | 2026-11-10 | e3b40a3 | постановка: docs/requests/P3.md |
 | P4 | docs/tasks/P4-docs.md | task/P4-docs | 6/6 | выполнено | 2026-11-12 | c5b467f | постановка: docs/requests/P4.md. 6.5 («План v4» в docs/spec/plan-v4.md) пропущена; файл можно добавить позже |
-| P5 | docs/tasks/P5-tg-setup.md | task/P5-tg-setup | 1/5 | в работе | 2026-11-12 | — | постановка: docs/requests/P5.md |
+| P5 | docs/tasks/P5-tg-setup.md | task/P5-tg-setup | 2/5 | в работе | 2026-11-12 | — | постановка: docs/requests/P5.md |

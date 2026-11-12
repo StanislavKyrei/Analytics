@@ -10,6 +10,12 @@ from sqlalchemy import select
 from core.config import Settings
 from core.db.models import Channel, Post, Setting
 from core.db.settings import get_setting
+from core.telegram_setup import (
+    create_account,
+    create_bot,
+    create_target,
+    set_notify_route,
+)
 from core.worker_status import (
     DEEPSEEK_LABELS,
     ERROR_TEXT_LIMIT,
@@ -24,18 +30,18 @@ NOW = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
 
 SECRETS = {
     "deepseek_api_key": "sk-fake-deepseek-0001",
-    "tg_api_hash": "fakehash0002abcdef",
-    "bot_token": "123456:FAKE-bot-token-0003",
     "postgres_password": "fake-pg-password-0004",
     "mcp_db_password": "fake-mcp-password-0005",
 }
-CHATS = {"notify_chat_id": "-100777000111", "publish_chat_id": "-100888000222"}
+# Secrets that live in the database (encrypted), not in the environment.
+DB_API_HASH = "fakehash0002abcdef"
+DB_BOT_TOKEN = "123456:FAKE-bot-token-0003"
+CHAT_ID = "-100888000222"
 
 
 def _settings(**overrides) -> Settings:
     values: dict = {"database_url": SecretStr("postgresql+psycopg://u:fake-db-pw@h/d")}
     values.update({k: SecretStr(v) for k, v in SECRETS.items()})
-    values.update(CHATS)
     values.update(overrides)
     return Settings(**values)
 
@@ -47,17 +53,34 @@ def _status(db, settings=None, **kw):
     return build_status(settings or _settings(), db, now=NOW, **kw)
 
 
+def _flags(status):
+    return tuple(status[k] for k in ("bot", "urgent_chat", "digest_chat", "publish_chat"))
+
+
+def _setup_all(db):
+    """A bot, a publish target (default), a notify target in both routes, an account."""
+    bot = create_bot(db, title="Бот", token=DB_BOT_TOKEN, username="my_bot")
+    create_target(db, kind="publish", chat_id=CHAT_ID, title="Канал", bot_id=bot.id)
+    notify = create_target(db, kind="notify", chat_id="-100777000111", title="Чат", bot_id=bot.id)
+    set_notify_route(db, "urgent", notify.id)
+    set_notify_route(db, "digest", notify.id)
+    create_account(db, title="Акк", api_id=1, api_hash=DB_API_HASH, phone="+995555123412")
+    return bot, notify
+
+
 def test_status_with_everything_set(db):
+    _setup_all(db)
     status = _status(db)
     assert status["ts"] == NOW.isoformat()
     assert status["telegram"] == "ok"
     assert status["deepseek"] == "ok"
-    assert (status["bot"], status["notify_chat"], status["publish_chat"]) == (True, True, True)
+    assert _flags(status) == (True, True, True, True)
+    assert "notify_chat" not in status
     assert status["last_error"] is None
     assert isinstance(status["posts_new"], int) and isinstance(status["posts_error"], int)
 
 
-@pytest.mark.parametrize("code", ["no_credentials", "no_session", "not_authorized"])
+@pytest.mark.parametrize("code", ["no_account", "not_authorized", "secret_unreadable"])
 def test_telegram_code_is_passed_through_and_has_a_label(db, code):
     assert _status(db, telegram=code)["telegram"] == code
     assert code in TELEGRAM_LABELS
@@ -79,34 +102,41 @@ def test_no_key_wins_over_auth_failed(db):
 
 
 def test_labels_cover_all_codes():
-    assert set(TELEGRAM_LABELS) == {"ok", "no_credentials", "no_session", "not_authorized"}
+    assert set(TELEGRAM_LABELS) == {"ok", "no_account", "not_authorized", "secret_unreadable"}
     assert set(DEEPSEEK_LABELS) == {"ok", "no_key", "rejected"}
-    assert TELEGRAM_LABELS["no_credentials"] == "не заданы TG_API_ID и TG_API_HASH"
+    assert TELEGRAM_LABELS["no_account"] == "нет активного аккаунта"
     assert DEEPSEEK_LABELS["rejected"] == "ключ не принят"
 
 
-def test_bot_and_chats_flags_when_not_set(db):
-    settings = _settings(bot_token=None, notify_chat_id=None, publish_chat_id="")
-    status = _status(db, settings)
-    assert (status["bot"], status["notify_chat"], status["publish_chat"]) == (False, False, False)
+def test_flags_when_nothing_in_database(db):
+    # the environment no longer matters: the fields of the old .env variables are ignored
+    settings = _settings(
+        bot_token=SecretStr("env-token"), notify_chat_id="-1", publish_chat_id="-2"
+    )
+    assert _flags(_status(db, settings)) == (False, False, False, False)
 
 
-def test_bot_and_chats_flags_are_independent(db):
-    status = _status(db, _settings(publish_chat_id=None))
-    assert (status["bot"], status["notify_chat"], status["publish_chat"]) == (True, True, False)
+def test_flags_are_independent(db):
+    bot = create_bot(db, title="Бот", token=DB_BOT_TOKEN, username=None)
+    assert _flags(_status(db)) == (True, False, False, False)
+
+    notify = create_target(db, kind="notify", chat_id="-1001", title="Чат", bot_id=bot.id)
+    set_notify_route(db, "urgent", notify.id)
+    assert _flags(_status(db)) == (True, True, False, False)
+
+    set_notify_route(db, "urgent", None)
+    set_notify_route(db, "digest", notify.id)
+    assert _flags(_status(db)) == (True, False, True, False)
+
+    create_target(db, kind="publish", chat_id=CHAT_ID, title="Канал", bot_id=bot.id)
+    assert _flags(_status(db)) == (True, False, True, True)
 
 
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {},
-        {"deepseek_api_key": None},
-        {"bot_token": None, "notify_chat_id": None},
-    ],
-)
+@pytest.mark.parametrize("overrides", [{}, {"deepseek_api_key": None}])
 def test_json_has_no_secret_values(db, overrides):
+    _setup_all(db)
     settings = _settings(**overrides)
-    present = [v for k, v in SECRETS.items() if k not in overrides]
+    present = [v for k, v in SECRETS.items() if k not in overrides] + [DB_API_HASH, DB_BOT_TOKEN]
     status = _status(
         db,
         settings,
@@ -117,22 +147,40 @@ def test_json_has_no_secret_values(db, overrides):
     dumped = json.dumps(status, ensure_ascii=False)
     for value in present:
         assert value not in dumped
-    for key, value in CHATS.items():
-        if key not in overrides:
-            assert value not in dumped
+    for chat in (CHAT_ID, "-100777000111"):
+        assert chat not in dumped
     assert "fake-db-pw" not in dumped
+
+
+def test_database_secrets_are_redacted_in_last_error(db):
+    _setup_all(db)
+    status = _status(db, last_error=("collector", f"auth {DB_API_HASH} / bot {DB_BOT_TOKEN}"))
+    assert status["last_error"]["text"] == "auth *** / bot ***"
+
+
+def test_database_secret_is_redacted_before_the_cut(db):
+    _setup_all(db)
+    text = "a" * 290 + DB_BOT_TOKEN
+    status = _status(db, last_error=("collector", text))
+    assert status["last_error"]["text"] == "a" * 290 + "***"
 
 
 def test_redact_replaces_secrets_and_cuts_length():
     settings = _settings()
-    text = f"bad key {SECRETS['deepseek_api_key']} and {SECRETS['bot_token']}"
+    text = f"bad key {SECRETS['deepseek_api_key']} and {SECRETS['postgres_password']}"
     out = redact(text, settings)
     assert out == "bad key *** and ***"
     assert len(redact("x" * 1000, settings)) == ERROR_TEXT_LIMIT == 300
 
 
+def test_redact_extra_secrets_and_env_tg_fields_are_not_known():
+    settings = _settings(tg_api_hash=SecretStr("env-hash"), bot_token=SecretStr("env-token"))
+    out = redact("db-secret env-hash env-token", settings, extra=["db-secret", "", "  "])
+    assert out == "*** env-hash env-token"
+
+
 def test_redact_skips_empty_secrets():
-    settings = _settings(deepseek_api_key=SecretStr(""), tg_api_hash=None)
+    settings = _settings(deepseek_api_key=SecretStr(""))
     assert redact("plain text", settings) == "plain text"
 
 
@@ -186,7 +234,7 @@ def test_posts_counts(db):
 
 
 def test_write_status_upserts_one_row(db):
-    write_status(db, _status(db, telegram="no_session"))
+    write_status(db, _status(db, telegram="no_account"))
     write_status(db, _status(db, telegram="ok"))
     rows = db.scalars(select(Setting).where(Setting.key == "worker_status")).all()
     assert len(rows) == 1
@@ -203,14 +251,15 @@ def _record(db, **kw):
 
 def test_record_status_uses_llm_result(db):
     llm = worker_main.LLMStepsResult(auth_failed=True, last_error=("digest", "Ключ не принят"))
-    status = _record(db, llm=llm, telegram="no_session")
-    assert status["telegram"] == "no_session"
+    status = _record(db, llm=llm, telegram="no_account")
+    assert status["telegram"] == "no_account"
     assert status["deepseek"] == "rejected"
     assert status["last_error"]["step"] == "digest"
 
 
 def test_record_status_collector_error(db):
-    status = _record(db, collector_error="connection lost " + SECRETS["tg_api_hash"])
+    _setup_all(db)
+    status = _record(db, collector_error="connection lost " + DB_API_HASH)
     assert status["last_error"]["step"] == "collector"
     assert status["last_error"]["text"] == "connection lost ***"
 

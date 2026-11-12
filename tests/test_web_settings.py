@@ -362,7 +362,8 @@ def status_dict(ts: datetime, **kw) -> dict:
         "telegram": "ok",
         "deepseek": "ok",
         "bot": True,
-        "notify_chat": True,
+        "urgent_chat": True,
+        "digest_chat": True,
         "publish_chat": True,
         "posts_new": 7,
         "posts_error": 3,
@@ -389,7 +390,7 @@ def test_system_block_shows_labels_and_hints(client: TestClient, db: Session):
         db,
         status_dict(
             ts,
-            telegram="no_credentials",
+            telegram="no_account",
             deepseek="rejected",
             bot=False,
             publish_chat=False,
@@ -397,21 +398,76 @@ def test_system_block_shows_labels_and_hints(client: TestClient, db: Session):
         ),
     )
     text = client.get("/settings").text
-    assert "не заданы TG_API_ID и TG_API_HASH" in text
+    assert "нет активного аккаунта" in text
     assert "ключ не принят" in text
-    assert "docs/CHECKLIST.md" in text
-    assert "BOT_TOKEN" in text and "PUBLISH_CHAT_ID" in text
-    assert "NOTIFY_CHAT_ID" not in text  # notify chat is set: no hint
+    assert "docs/CHECKLIST.md" in text  # DeepSeek is still configured in .env
+    assert "Срочные уведомления" in text and "Уведомление о сводке" in text
+    assert "Канал уведомлений" not in text
     assert "Постов в очереди" in text and ">7<" in text.replace(" ", "")
     assert "Постов с ошибкой" in text and ">3<" in text.replace(" ", "")
     assert "что-то сломалось" in text
     assert "Воркер ещё не записал состояние" not in text
+    for name in ("BOT_TOKEN", "NOTIFY_CHAT_ID", "PUBLISH_CHAT_ID", "TG_API_ID", "TG_API_HASH"):
+        assert name not in text
+
+
+def hints_by_label(db: Session) -> dict:
+    return {row["label"]: row["hint"] for row in build_context(db)["system"]["rows"]}
+
+
+def test_hints_point_to_dev_section(client: TestClient, db: Session):
+    put_status(
+        db,
+        status_dict(
+            datetime.now(UTC),
+            telegram="no_account",
+            bot=False,
+            urgent_chat=False,
+            digest_chat=False,
+            publish_chat=False,
+        ),
+    )
+    hints = hints_by_label(db)
+    assert set(hints) == {
+        "Telegram",
+        "DeepSeek",
+        "Бот",
+        "Срочные уведомления",
+        "Уведомление о сводке",
+        "Канал публикации",
+    }
+    assert hints["DeepSeek"] is None
+    for label in ("Telegram", "Бот", "Срочные уведомления", "Уведомление о сводке"):
+        assert "«Разработчик» (/dev)" in hints[label]
+    assert "«Разработчик» (/dev)" in hints["Канал публикации"]
+    assert "«Разработчик» (/dev)" in client.get("/settings").text
+
+
+@pytest.mark.parametrize("code", ["no_account", "not_authorized", "secret_unreadable"])
+def test_every_telegram_problem_has_label_and_dev_hint(db: Session, code):
+    put_status(db, status_dict(datetime.now(UTC), telegram=code))
+    row = build_context(db)["system"]["rows"][0]
+    assert row["value"] == worker_status.TELEGRAM_LABELS[code]
+    assert row["ok"] is False
+    assert "(/dev)" in row["hint"]
+
+
+def test_old_status_without_new_fields_shows_not_set(db: Session):
+    status = status_dict(datetime.now(UTC))
+    for key in ("urgent_chat", "digest_chat"):
+        del status[key]
+    status["notify_chat"] = True  # the old field is ignored
+    put_status(db, status)
+    rows = {r["label"]: r for r in build_context(db)["system"]["rows"]}
+    assert rows["Срочные уведомления"]["value"] == "не задан"
+    assert rows["Уведомление о сводке"]["value"] == "не задан"
 
 
 def test_system_block_all_ok_has_no_hints(client: TestClient, db: Session):
     put_status(db, status_dict(datetime.now(UTC)))
     text = client.get("/settings").text
     assert "CHECKLIST" not in text
+    assert "(/dev)" not in text
     assert "TG_API_ID" not in text
 
 

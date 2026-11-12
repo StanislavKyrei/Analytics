@@ -7,8 +7,8 @@ from core.bot import BotError
 from core.db.models import Draft, LlmUsage, Prompt
 from core.drafts import MAX_TEXT
 from core.llm_gateway import BudgetExceeded, LLMError, PeakHoursDeferred
+from core.telegram_setup import create_bot, create_target
 from tests.test_web_digests import (
-    SETTINGS,
     FakeLLM,
     client,  # noqa: F401  (fixture)
     make_channel,
@@ -18,7 +18,7 @@ from tests.test_web_digests import (
     use_llm,
 )
 from web.app import app
-from web.deps import get_app_settings, get_sender
+from web.deps import get_sender
 
 
 class FakeSender:
@@ -27,8 +27,8 @@ class FakeSender:
         self.error = error
         self.calls: list[tuple] = []
 
-    def __call__(self, chat_id, text, **kwargs):
-        self.calls.append((chat_id, text))
+    def __call__(self, chat_id, text, *, token):
+        self.calls.append((chat_id, text, token))
         if self.error:
             raise self.error
         return self.result
@@ -38,9 +38,12 @@ def use_sender(sender) -> None:
     app.dependency_overrides[get_sender] = lambda: sender
 
 
-def configure_chat(chat_id="-1001") -> None:
-    settings = SETTINGS.model_copy(update={"publish_chat_id": chat_id})
-    app.dependency_overrides[get_app_settings] = lambda: settings
+def configure_chat(db, chat_id="-1001", token="111:web-token"):
+    """A default publishing channel (target of a bot) in the database."""
+    bot = create_bot(db, title="Бот", token=token, username=None)
+    target = create_target(db, kind="publish", chat_id=chat_id, title="Канал", bot_id=bot.id)
+    db.commit()  # the routes roll back on errors: keep the setup
+    return target
 
 
 @pytest.fixture
@@ -190,10 +193,12 @@ def test_editor_unknown_is_404(client):  # noqa: F811
 
 def test_publish_button_needs_chat_id(client, db, digest):  # noqa: F811
     draft = make_draft(db, digest, status="approved")
-    assert "Задайте PUBLISH_CHAT_ID в .env" in client.get(f"/drafts/{draft.id}").text
-    configure_chat()
+    assert "Добавьте канал публикации в разделе «Разработчик»" in (
+        client.get(f"/drafts/{draft.id}").text
+    )
+    configure_chat(db)
     text = client.get(f"/drafts/{draft.id}").text
-    assert "Задайте PUBLISH_CHAT_ID" not in text
+    assert "Добавьте канал публикации" not in text
     assert "Сначала одобрите" not in text
 
 
@@ -266,15 +271,16 @@ def test_publish_approved(client, db, digest):  # noqa: F811
     draft = make_draft(db, digest, status="approved", text="Пост к публикации")
     sender = FakeSender(result=4242)
     use_sender(sender)
-    configure_chat("-1001")
+    target = configure_chat(db)
 
     response = client.post(f"/drafts/{draft.id}/publish", headers=HX)
 
     assert response.status_code == 200
     assert response.headers["HX-Redirect"] == f"/drafts/{draft.id}?notice=published"
-    assert sender.calls == [("-1001", "Пост к публикации")]
+    assert sender.calls == [("-1001", "Пост к публикации", "111:web-token")]
     db.refresh(draft)
     assert (draft.status, draft.published_msg_id) == ("published", 4242)
+    assert draft.target_id == target.id
 
     page = client.get(f"/drafts/{draft.id}").text
     assert "4242" in page and "<textarea" not in page  # read-only
@@ -287,7 +293,7 @@ def test_publish_requires_approved(client, db, digest, status):  # noqa: F811
     )
     sender = FakeSender()
     use_sender(sender)
-    configure_chat()
+    configure_chat(db)
 
     response = client.post(f"/drafts/{draft.id}/publish")
 
@@ -297,14 +303,15 @@ def test_publish_requires_approved(client, db, digest, status):  # noqa: F811
     assert draft.status == status
 
 
-def test_publish_without_chat_id_is_400(client, db, digest):  # noqa: F811
+def test_publish_without_target_is_400(client, db, digest):  # noqa: F811
     draft = make_draft(db, digest, status="approved")
     sender = FakeSender()
     use_sender(sender)
 
     response = client.post(f"/drafts/{draft.id}/publish")
 
-    assert response.status_code == 400 and "PUBLISH_CHAT_ID" in response.text
+    assert response.status_code == 400
+    assert "Не задан канал публикации" in response.text and "Разработчик" in response.text
     assert sender.calls == []
     db.refresh(draft)
     assert draft.status == "approved"
@@ -313,7 +320,7 @@ def test_publish_without_chat_id_is_400(client, db, digest):  # noqa: F811
 def test_publish_bot_error_keeps_approved(client, db, digest):  # noqa: F811
     draft = make_draft(db, digest, status="approved")
     use_sender(FakeSender(error=BotError("Bot API: chat not found")))
-    configure_chat()
+    configure_chat(db)
 
     response = client.post(f"/drafts/{draft.id}/publish")
 

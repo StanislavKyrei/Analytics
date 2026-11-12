@@ -140,49 +140,49 @@
 Результат: сбор, публикация и уведомление о сводке идут через базу; при старте воркер один раз переносит настройки из `.env`; Telegram-переменные больше нигде не читаются.
 Проверка пункта: тесты подтверждают — без записей в новых таблицах `run_tick` возвращает `no_account`, публикация — `PublishError` «Не задан канал публикации…», сводка без уведомления; с записями — сбор через активный аккаунт, публикация в цель через её бота, уведомление в маршрут `digest`. Поиск `tg_api_hash|bot_token|notify_chat_id|publish_chat_id|tg_session_path|tg_api_id` по `core/ web/ worker/` находит только `core/config.py` и `core/env_import.py`. После пересборки воркер в логах пишет итог импорта, `/settings` показывает Telegram «ок».
 
-- [ ] 2.1 Telethon: строковая сессия и вход без консоли
+- [x] 2.1 Telethon: строковая сессия и вход без консоли
   Файлы: `core/collector/telegram.py`, `worker/main.py`, `tests/test_telegram.py`.
   Что сделать: по «Общим решениям → Коллектор»: новый `make_client(api_id, api_hash, session_string="")`, `send_code`, `sign_in_code`, `sign_in_password`, `LoginError` и подклассы, `session_from_file`, `describe_me`, `TelegramCollector.whoami`. Прежнюю файловую фабрику переименовать в `make_file_client(settings)` и поправить её вызовы (`worker/main.py::_collector`, `interactive_login`) — она живёт до 2.2/2.7. Сигнатуры Telethon (`send_code_request`, `sign_in(phone, code, phone_code_hash=…)`, `sign_in(password=…)`, `StringSession.save`) проверить в контейнере (`python -c "import inspect, telethon; …"`). Тесты на фейковом клиенте: каждый шаг входа, `password_needed`, отображение каждой ошибки (в тексте нет исходного сообщения Telethon), FloodWait с секундами, `session_from_file` на временном файле SQLite-сессии, созданном в тесте.
   Готово, когда: тесты и линтер зелёные.
   Документация: корневой `CLAUDE.md` — правило 5 по `docs/requests/P5.md` («Изменения правил → Правило 5»); `core/collector/CLAUDE.md` («Точки входа», «Инварианты»: вход — исключение из «только чтение»).
 
-- [ ] 2.2 Машина входа в аккаунт
+- [x] 2.2 Машина входа в аккаунт
   Файлы: `core/collector/accounts.py`, `tests/test_accounts_login.py`.
   Что сделать: `start_login`, `submit_code`, `submit_password` по «Общим решениям → Коллектор» (последний абзац). Тесты на фикстуре `db` с фейковыми `fns`: полный путь без 2FA и с 2FA; активный аккаунт отклонён; без телефона отклонён; неверный код — `last_error`, статус `code_sent`; просроченный — `new`, состояние очищено; FloodWait — текст с секундами; `login_state_enc` и `session_enc` зашифрованы; пароль и код не попадают ни в базу, ни в `caplog`.
   Готово, когда: тесты и линтер зелёные.
   Документация: `core/collector/CLAUDE.md` (машина входа, состояние `login_state_enc`, вход только для неактивного аккаунта).
 
-- [ ] 2.3 Тик воркера на активном аккаунте
+- [x] 2.3 Тик воркера на активном аккаунте
   Файлы: `core/collector/worker_tasks.py`, `worker/main.py`, `tests/test_worker_tasks.py`.
   Что сделать: по «Общим решениям → Тик и статусы»: новая сигнатура `run_tick` и `CollectorFactory`, удалить `has_credentials`, `session_file_exists`, коды `no_credentials`/`no_session`, добавить `no_account`, `secret_unreadable` в `_TELEGRAM_WARNINGS`; запись `status`/`last_error`/`last_check_at`/`me` аккаунта; `worker/main.py::_collector(params, pause)` → `TelegramCollector(make_client(params.api_id, params.api_hash, params.session), pause=pause)`, вызов `run_tick` без `settings`; `make_file_client` больше не используется воркером. Тесты: каждый код; смена активного аккаунта между двумя вызовами `run_tick` берёт новый (фабрика получает другие `ClientParams`); успешное подключение пишет `last_check_at` и `me`; `not_authorized` переводит аккаунт в `error`; существующие тесты шагов переведены на аккаунт в базе.
   Готово, когда: тесты и линтер зелёные.
   Документация: `core/collector/CLAUDE.md` (сессия — строка в базе, активный аккаунт на каждом тике, коды), `docs/ARCHITECTURE.md` («Тик воркера» п. 1, «Состояние системы»: коды `telegram`).
 
-- [ ] 2.4 Импорт из .env при старте воркера
+- [x] 2.4 Импорт из .env при старте воркера
   Файлы: `core/env_import.py`, `worker/main.py`, `core/config.py`, `tests/test_env_import.py`.
   Что сделать: по «Общим решениям → Импорт из .env»; вызов в `main()` после `sync_prompts_at_startup`, итог — одна строка `log.info` с подписями (без значений); комментарий в `core/config.py` у Telegram-полей «только для разового импорта (core/env_import.py)». Тесты (`Settings` собирается в тесте, `session_from_file` и `get_me` подменяются): полный импорт (бот, две цели, оба маршрута, default, активный аккаунт), частичный (только бот / только аккаунт без файла → `new`, неактивный), повторный вызов ничего не дублирует, уже отмеченный импорт не трогает базу, `get_me` с ошибкой → `username` NULL.
   Готово, когда: тесты и линтер зелёные.
   Документация: `docs/ARCHITECTURE.md` («Настройки»: `env_import`; «Тик воркера» или раздел «Telegram…»: импорт при старте), `core/collector/CLAUDE.md` (файл сессии нужен только для импорта), корневой `CLAUDE.md` («Структура»: `env_import.py`).
 
-- [ ] 2.5 Публикация через цель и бот из базы
+- [x] 2.5 Публикация через цель и бот из базы
   Файлы: `core/drafts.py`, `web/routes/drafts.py`, `core/bot.py`, `tests/test_drafts.py`, `tests/test_web_drafts.py`.
   Что сделать: `publish(session, draft, target: TgTarget | None, send=send_message)`: без цели — `PublishError("Не задан канал публикации — добавьте его в разделе «Разработчик»")`; отправка через `send_via_target`; успех пишет `target_id`. В `web/routes/drafts.py` пока: `can_publish` = есть `default_publish_target`, публикация в default (выбор канала — 3.7). В `core/bot.py` убрать запасной токен из `get_settings()` — `token` обязательный keyword. Фейковые `send` в тестах принимают `token=`; тесты: публикация в цель с токеном её бота, `target_id` сохранён, без цели — текст ошибки, `BotError` — статус `approved`.
   Готово, когда: тесты и линтер зелёные.
   Документация: `docs/ARCHITECTURE.md` («Черновики и публикация»: цель из `tg_targets`, `drafts.target_id`), `web/CLAUDE.md` (Bot API в `publish` — через цель).
 
-- [ ] 2.6 Уведомление о сводке через маршрут
+- [x] 2.6 Уведомление о сводке через маршрут
   Файлы: `core/digest/schedule.py`, `tests/test_digest_schedule.py`.
   Что сделать: в `digest_step` — `notify_target(session, "digest")`; нет маршрута — пропуск с `log.info`; отправка `send_via_target(session, target, text, send=send)`; `BotError` — как раньше. Тесты переводятся с `bot_token`/`notify_chat_id` в настройках на цель и маршрут в базе.
   Готово, когда: тесты и линтер зелёные.
   Документация: `docs/ARCHITECTURE.md` («Сводки…»: пункт «Уведомление»), `core/digest/CLAUDE.md`, если там упомянут `NOTIFY_CHAT_ID`.
 
-- [ ] 2.7 Состояние системы и подсказки по базе
+- [x] 2.7 Состояние системы и подсказки по базе
   Файлы: `core/worker_status.py`, `web/routes/settings.py`, `worker/main.py` (только если нужно для `record_status`), `tests/test_worker_status.py`, `tests/test_web_settings.py`.
   Что сделать: поля статуса и `redact(..., extra=known_secrets(session))` по «Общим решениям → Тик и статусы»; из `_secret_values` убрать `tg_api_hash` и `bot_token`; `TELEGRAM_LABELS` для `no_account`, `not_authorized`, `secret_unreadable`; в `web/routes/settings.py` `TELEGRAM_HINTS` и список строк «Бот / Срочные уведомления / Уведомление о сводке / Канал публикации» с подсказкой «настройте в разделе «Разработчик» (/dev)». Тесты: поля по базе, секрет из базы (токен, `api_hash`) заменён на `***` до обрезки, подсказки ведут на `/dev`.
   Готово, когда: тесты и линтер зелёные.
   Документация: `docs/ARCHITECTURE.md` («Состояние системы»: поля, `redact` с секретами из базы).
 
-- [ ] 2.8 Консольный вход пишет в базу
+- [x] 2.8 Консольный вход пишет в базу
   Файлы: `core/collector/login.py`, `core/collector/telegram.py`, `tests/test_login.py`, `tests/test_config.py`.
   Что сделать: `python -m core.collector.login` спрашивает подпись, api_id, api_hash, телефон (`getpass` для api_hash), создаёт или находит аккаунт по телефону (`normalize_phone`) и ведёт машину `start_login` → код → при необходимости пароль (`getpass`); активный аккаунт отклоняется с советом. Удалить `interactive_login`, `missing_settings`, `make_file_client`. Ввод и функции входа подставляемые; тесты с фейками; в `test_config.py` — поле `secrets_key` и что Telegram-поля по-прежнему читаются (для импорта).
   Готово, когда: тесты и линтер зелёные; поиск из «Проверки пункта» чист.

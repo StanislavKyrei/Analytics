@@ -56,6 +56,42 @@ def test_optional_settings_may_be_empty(monkeypatch):
     assert settings.app_tz == "Asia/Tbilisi"
 
 
+def test_telegram_fields_are_still_read_for_the_import(monkeypatch):
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("DATABASE_URL", SECRET_VALUES["DATABASE_URL"])
+    monkeypatch.setenv("TG_API_ID", "12345")
+    monkeypatch.setenv("TG_API_HASH", "tg-hash-secret")
+    monkeypatch.setenv("TG_SESSION_PATH", "/secrets/collector.session")
+    monkeypatch.setenv("BOT_TOKEN", "bot-token-secret")
+    monkeypatch.setenv("NOTIFY_CHAT_ID", "-1001")
+    monkeypatch.setenv("PUBLISH_CHAT_ID", "-1002")
+
+    settings = Settings()
+
+    assert settings.tg_api_id == 12345
+    assert settings.tg_api_hash.get_secret_value() == "tg-hash-secret"
+    assert settings.tg_session_path == "/secrets/collector.session"
+    assert settings.bot_token.get_secret_value() == "bot-token-secret"
+    assert settings.notify_chat_id == "-1001"
+    assert settings.publish_chat_id == "-1002"
+
+
+def test_secrets_key_is_secret_and_optional(monkeypatch):
+    _clear_env(monkeypatch)
+    monkeypatch.delenv("SECRETS_KEY", raising=False)
+    monkeypatch.setenv("DATABASE_URL", SECRET_VALUES["DATABASE_URL"])
+
+    assert Settings().secrets_key is None
+
+    monkeypatch.setenv("SECRETS_KEY", "")
+    assert Settings().secrets_key is None
+
+    monkeypatch.setenv("SECRETS_KEY", "my-key-material")
+    settings = Settings()
+    assert settings.secrets_key.get_secret_value() == "my-key-material"
+    assert "my-key-material" not in repr(settings) + str(settings)
+
+
 def test_admin_and_publish_settings(monkeypatch):
     _clear_env(monkeypatch)
     monkeypatch.setenv("DATABASE_URL", SECRET_VALUES["DATABASE_URL"])

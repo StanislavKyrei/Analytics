@@ -1,83 +1,121 @@
 {% extends "base.html" %}
+{% import "_ui.html" as ui %}
 {% block title %}Сводка — geo-analytics{% endblock %}
 {% block content %}
-<h1>Сводка</h1>
-
+{% if digest is none %}
+  {% set period_sub = none %}
+{% else %}
+  {% set period_sub = "Сводка за период " ~ (digest.period_from|local_dt) ~ "–" ~ (digest.period_to|local_dt) ~ " (Тбилиси)" %}
+{% endif %}
+{% call ui.page_header("Сводка", sub=period_sub) %}
 <form hx-post="/digests/build" hx-target="#build-result" hx-swap="innerHTML"
       hx-indicator="#build-wait" hx-disabled-elt="find button"
       hx-confirm="Построить сводку сейчас? Это платный вызов DeepSeek.">
-  <button type="submit">Построить сейчас (≈ {{ estimate|usd }}, {{ n_posts_text }})</button>
+  <button type="submit" class="paid">Построить сейчас (≈ {{ estimate|usd }}, {{ n_posts_text }})</button>
   <span id="build-wait" class="htmx-indicator">идёт построение…</span>
 </form>
+{% endcall %}
 <div id="build-result"></div>
 {% if last_error %}
 <p class="status fail">Последняя попытка автоматической сводки не удалась: {{ last_error }}</p>
 {% endif %}
 
-{% if digest is none %}
-<p>Сводок пока нет. Первая будет построена по расписанию
-  ({{ digest_times|join(", ") if digest_times else "время не задано" }}, Тбилиси)
-  или нажмите «Построить сейчас».</p>
-{% else %}
-<h2>Сводка за период {{ digest.period_from|local_dt }}–{{ digest.period_to|local_dt }} (Тбилиси)</h2>
-<p class="meta">построена: {{ digest.created_at|local_dt }}
-  · цена: {{ digest.cost_usd|usd }}
-  · постов на входе: {{ (digest.content or {}).get("input_posts", "—") }}
-  · отправлено в Telegram: {% if digest.sent_at %}да ({{ digest.sent_at|local_dt }}){% else %}нет{% endif %}</p>
-
-{% for story in stories %}
-<section class="story">
-  <h3>{{ story.title }}</h3>
-  {% if story.key %}
-  <form hx-post="/digests/{{ digest.id }}/stories/{{ story.key|urlencode }}/draft" hx-target="next .draft-result"
-        hx-swap="innerHTML" hx-disabled-elt="find button"
-        hx-confirm="Сделать черновик поста? Это платный вызов DeepSeek.">
-    <button type="submit">Черновик поста (≈ {{ draft_estimate|usd }})</button>
-  </form>
-  <div class="draft-result"></div>
-  {% endif %}
-  {% if story.what_happened %}<p><b>Что произошло:</b> {{ story.what_happened }}</p>{% endif %}
-  {% if story.positions %}
-  <h4>Позиции</h4>
-  <ul>
-  {% for p in story.positions %}
-    <li><b>{{ p.channel_name }}</b>{% if p.role %} <span class="meta">({{ p.role }})</span>{% endif %}:
-      {{ p.text }}
-      {% for link in p.links %}
-        {% if link.url %}<a href="{{ link.url }}"{% if link.external %} target="_blank" rel="noopener"{% endif %}>{{ link.label }}</a>{% else %}{{ link.label }}{% endif %}{% if not loop.last %}, {% endif %}
-      {% endfor %}
-    </li>
-  {% endfor %}
-  </ul>
-  {% endif %}
-  {% if story.disagreement %}<p><b>Расхождения:</b> {{ story.disagreement }}</p>{% endif %}
-  {% if story.new_vs_previous %}<p><b>Что нового:</b> {{ story.new_vs_previous }}</p>{% endif %}
-  {% if story.continues %}<p><b>Продолжение сюжета:</b> {{ story.continues }}</p>{% endif %}
-</section>
-{% else %}
-<p>В этом периоде сюжетов нет.</p>
-{% endfor %}
-{% endif %}
-
+{#- Past digests: used both in the side column and under the empty state -#}
+{% set past %}
 {% if rows %}
 <h2>Прошлые сводки</h2>
-<table>
-  <thead><tr><th>Дата</th><th class="num">Сюжетов</th><th class="num">Цена</th><th></th></tr></thead>
-  <tbody>
-  {% for r in rows %}
-    <tr{% if digest and r.id == digest.id %} class="active-row"{% endif %}>
-      <td>{{ r.created_at|local_dt }}</td>
-      <td class="num">{{ r.stories }}</td>
-      <td class="num">{{ r.cost_usd|usd }}</td>
-      <td><a href="/digests/{{ r.id }}">{% if digest and r.id == digest.id %}<b>открыта</b>{% else %}открыть{% endif %}</a></td>
-    </tr>
-  {% endfor %}
-  </tbody>
-</table>
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>Дата</th><th class="num">Сюжетов</th><th class="num">Цена</th><th></th></tr></thead>
+    <tbody>
+    {% for r in rows %}
+      <tr{% if digest and r.id == digest.id %} class="active-row"{% endif %}>
+        <td>{{ r.created_at|local_dt }}</td>
+        <td class="num">{{ r.stories }}</td>
+        <td class="num">{{ r.cost_usd|usd }}</td>
+        <td><a href="/digests/{{ r.id }}">{% if digest and r.id == digest.id %}<b>открыта</b>{% else %}открыть{% endif %}</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
 <p class="pager">
   {% set base = "/digests" if request.url.path == "/" else request.url.path %}
   {% if has_prev %}<a href="{{ base }}?page={{ page - 1 }}">← новее</a>{% endif %}
   {% if has_next %}<a href="{{ base }}?page={{ page + 1 }}">старее →</a>{% endif %}
 </p>
+{% endif %}
+{% endset %}
+
+{% if digest is none %}
+{% set schedule = digest_times|join(", ") if digest_times else "время не задано" %}
+{{ ui.empty("Сводок пока нет. Первая будет построена по расписанию (" ~ schedule ~ ", Тбилиси) или нажмите «Построить сейчас» вверху страницы.") }}
+{{ past }}
+{% else %}
+<div class="stats">
+  {{ ui.stat("Сюжетов", stories|length) }}
+  {{ ui.stat("Постов на входе", (digest.content or {}).get("input_posts", "—")) }}
+  {{ ui.stat("Цена", digest.cost_usd|usd) }}
+  {{ ui.stat("Отправлено в Telegram", "да" if digest.sent_at else "нет", (digest.sent_at|local_dt) if digest.sent_at else none) }}
+</div>
+<p class="meta">построена: {{ digest.created_at|local_dt }}
+  · отправлено в Telegram: {% if digest.sent_at %}да ({{ digest.sent_at|local_dt }}){% else %}нет{% endif %}</p>
+
+<div class="grid-2 asym aside-first">
+  <aside class="aside-sticky">
+    {% if stories %}
+    <div class="card">
+      <div class="card-header"><h2>Сюжеты</h2></div>
+      <div class="card-body">
+        <ol class="toc">
+        {% for story in stories %}
+          <li><a href="#story-{{ loop.index }}">{{ story.title }}</a></li>
+        {% endfor %}
+        </ol>
+      </div>
+    </div>
+    {% endif %}
+    {{ past }}
+  </aside>
+
+  <div class="main-col">
+  {% for story in stories %}
+  <section class="story" id="story-{{ loop.index }}">
+    <div class="story-head">
+      <h3>{{ story.title }}</h3>
+      {% if story.key %}
+      <form hx-post="/digests/{{ digest.id }}/stories/{{ story.key|urlencode }}/draft" hx-target="next .draft-result"
+            hx-swap="innerHTML" hx-disabled-elt="find button"
+            hx-confirm="Сделать черновик поста? Это платный вызов DeepSeek.">
+        <button type="submit" class="paid">Черновик поста (≈ {{ draft_estimate|usd }})</button>
+      </form>
+      {% endif %}
+    </div>
+    {% if story.key %}<div class="draft-result"></div>{% endif %}
+    {% if story.what_happened %}<p class="story-lead"><b>Что произошло:</b> {{ story.what_happened }}</p>{% endif %}
+    {% if story.positions %}
+    <h4>Позиции</h4>
+    <ul class="positions">
+    {% for p in story.positions %}
+      <li><b>{{ p.channel_name }}</b>{% if p.role %} {{ ui.badge(p.role, "muted") }}{% endif %}:
+        {{ p.text }}
+        <span class="links">
+        {% for link in p.links %}
+          {% if link.url %}<a href="{{ link.url }}"{% if link.external %} target="_blank" rel="noopener"{% endif %}>{{ link.label }}</a>{% else %}{{ link.label }}{% endif %}{% if not loop.last %}, {% endif %}
+        {% endfor %}
+        </span>
+      </li>
+    {% endfor %}
+    </ul>
+    {% endif %}
+    {% if story.disagreement %}<h4>Расхождения</h4><p>{{ story.disagreement }}</p>{% endif %}
+    {% if story.new_vs_previous %}<h4>Что нового</h4><p>{{ story.new_vs_previous }}</p>{% endif %}
+    {% if story.continues %}<h4>Продолжение сюжета</h4><p>{{ story.continues }}</p>{% endif %}
+  </section>
+  {% else %}
+  {{ ui.empty("В этом периоде сюжетов нет.") }}
+  {% endfor %}
+  </div>
+</div>
 {% endif %}
 {% endblock %}

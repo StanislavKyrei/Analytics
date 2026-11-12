@@ -1,4 +1,5 @@
 {# Channel profile block: statistics, model's conclusion, verdict, examples, role and rebuild buttons. #}
+{% import "_ui.html" as ui %}
 {% macro pct(value) %}{{ "%.0f"|format((value or 0) * 100) }}%{% endmacro %}
 {% if message %}<p class="status ok">{{ message }}</p>{% endif %}
 {% if error %}<p class="status fail">{{ error }}</p>{% endif %}
@@ -44,7 +45,7 @@
 <h3>Вывод модели</h3>
 <p>
   Заявленная роль: <b>{{ ch.role_main or "не задана" }}</b>
-  {% if verdict_label %}· <b>{{ verdict_label }}</b>{% endif %}
+  {% if verdict_label %}{{ ui.badge(verdict_label, "info") }}{% endif %}
 </p>
 {% if answer.get("actual_role") %}<p>Фактическая роль: {{ answer.actual_role }}</p>{% endif %}
 {% if answer.get("text") %}<p class="text">{{ answer.text }}</p>{% endif %}
@@ -72,17 +73,17 @@
 {% endif %}
 {% endif %}
 
-<div class="profile-actions">
+<div class="actions-row">
   <form hx-post="/channels/{{ ch.id }}/profile/rebuild" hx-target="#channel-profile" hx-swap="innerHTML"
         hx-indicator="#profile-wait" hx-disabled-elt="find button"
         hx-confirm="Пересчитать профиль? Это платный вызов DeepSeek." class="inline">
-    <button type="submit">Пересчитать профиль (≈ {{ estimate|usd }})</button>
+    <button type="submit" class="paid">Пересчитать профиль <span class="price">≈ {{ estimate|usd }}</span></button>
     <span id="profile-wait" class="htmx-indicator">идёт расчёт…</span>
   </form>
   {% if suggested_role %}
   <form hx-post="/channels/{{ ch.id }}/profile/accept-role" hx-target="#channel-profile" hx-swap="innerHTML"
         class="inline">
-    <button type="submit">Принять роль «{{ suggested_role }}»</button>
+    <button type="submit" class="ok">Принять роль «{{ suggested_role }}»</button>
   </form>
   {% endif %}
   {% if roles %}

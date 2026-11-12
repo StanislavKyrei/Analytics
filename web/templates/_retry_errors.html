@@ -1,8 +1,10 @@
 <div id="retry-errors">
 {% if message %}<p class="status ok">{{ message }}</p>{% endif %}
 {% if error_count %}
-<form hx-post="/channels/{{ ch.id }}/retry-errors" hx-target="#retry-errors" hx-swap="outerHTML" class="inline">
-  <button type="submit">Повторить посты с ошибкой ({{ error_count }})</button>
-</form>
+<div class="actions-row">
+  <form hx-post="/channels/{{ ch.id }}/retry-errors" hx-target="#retry-errors" hx-swap="outerHTML" class="inline">
+    <button type="submit">Повторить посты с ошибкой ({{ error_count }})</button>
+  </form>
+</div>
 {% endif %}
 </div>

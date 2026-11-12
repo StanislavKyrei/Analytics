@@ -1,32 +1,32 @@
 {% extends "base.html" %}
+{% import "_ui.html" as ui %}
 {% block title %}Редакция — geo-analytics{% endblock %}
 {% block content %}
-<h1>Редакция</h1>
-<p class="hint">Черновики постов для канала. Черновик делается из сюжета сводки кнопкой «Черновик поста».
-  Публикация — только после одобрения и только вашим нажатием.</p>
+{{ ui.page_header("Редакция", "Черновики постов для канала. Черновик делается из сюжета сводки кнопкой «Черновик поста». Публикация — только после одобрения и только вашим нажатием.") }}
 
 {% if rows %}
-<table>
-  <thead><tr><th>Статус</th><th>Сюжет</th><th>Создан (Тбилиси)</th><th>Изменён (Тбилиси)</th><th></th></tr></thead>
-  <tbody>
-  {% for r in rows %}
-    <tr>
-      <td>{{ status_labels.get(r.draft.status, r.draft.status) }}
-        {% if r.draft.status == "published" %}<span class="meta">({{ r.target_label }})</span>{% endif %}</td>
-      <td>{{ r.title }}
-        {% if r.digest_id %}<span class="meta">(<a href="/digests/{{ r.digest_id }}">сводка</a>)</span>{% endif %}</td>
-      <td>{{ r.draft.created_at|local_dt }}</td>
-      <td>{{ r.draft.updated_at|local_dt }}</td>
-      <td><a href="/drafts/{{ r.draft.id }}">открыть</a></td>
-    </tr>
-  {% endfor %}
-  </tbody>
-</table>
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>Статус</th><th>Сюжет</th><th>Создан (Тбилиси)</th><th>Изменён (Тбилиси)</th></tr></thead>
+    <tbody>
+    {% for r in rows %}
+      <tr>
+        <td>{{ ui.status_badge(r.draft.status, status_labels.get(r.draft.status, r.draft.status)) }}
+          {% if r.draft.status == "published" %}<span class="meta">({{ r.target_label }})</span>{% endif %}</td>
+        <td><a href="/drafts/{{ r.draft.id }}">{{ r.title }}</a>
+          {% if r.digest_id %}<span class="meta">(<a href="/digests/{{ r.digest_id }}">сводка</a>)</span>{% endif %}</td>
+        <td>{{ r.draft.created_at|local_dt }}</td>
+        <td>{{ r.draft.updated_at|local_dt }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
 <p class="pager">
   {% if has_prev %}<a href="/drafts?page={{ page - 1 }}">← новее</a>{% endif %}
   {% if has_next %}<a href="/drafts?page={{ page + 1 }}">старее →</a>{% endif %}
 </p>
 {% else %}
-<p>Черновиков пока нет. Откройте сводку и нажмите «Черновик поста» у нужного сюжета.</p>
+{{ ui.empty("Черновиков пока нет. Откройте сводку и нажмите «Черновик поста» у нужного сюжета.") }}
 {% endif %}
 {% endblock %}

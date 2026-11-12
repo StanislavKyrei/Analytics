@@ -1,64 +1,90 @@
 {% extends "base.html" %}
+{% import "_ui.html" as ui %}
 {% block title %}Черновик — geo-analytics{% endblock %}
 {% block content %}
-<p><a href="/drafts">← Редакция</a></p>
-<h1>Черновик: {{ title }}</h1>
-<p class="meta">статус: <b>{{ status_label }}</b>
-  · создан: {{ draft.created_at|local_dt }} · изменён: {{ draft.updated_at|local_dt }}
+{{ ui.page_header("Черновик: " ~ title, crumbs=[("Редакция", "/drafts")]) }}
+{{ ui.steps([("draft", "Черновик"), ("approved", "Одобрен"), ("published", "Опубликован")], draft.status) }}
+<p class="meta">{{ ui.status_badge(draft.status, status_label) }}
+  создан: {{ draft.created_at|local_dt }} · изменён: {{ draft.updated_at|local_dt }}
   · <a href="/digests/{{ draft.digest_id }}">сводка</a></p>
 {% if notice %}<p class="status ok">{{ notice }}</p>{% endif %}
 
 {% if draft.status == "published" %}
-<p>Опубликовано в канал «{{ target_label }}», номер сообщения: <b>{{ draft.published_msg_id }}</b>. Текст нельзя изменить.</p>
-<div class="text">{{ draft.text }}</div>
+<section class="card">
+  <div class="card-header">
+    <h2>Опубликовано</h2>
+    {{ ui.status_badge(draft.status, status_label) }}
+  </div>
+  <div class="card-body">
+    <p>Опубликовано в канал «{{ target_label }}», номер сообщения: <b>{{ draft.published_msg_id }}</b>. Текст нельзя изменить.</p>
+    <div class="text">{{ draft.text }}</div>
+  </div>
+</section>
 {% else %}
-<form class="stack" hx-post="/drafts/{{ draft.id }}/save" hx-target="#action-result" hx-swap="innerHTML"
-      hx-disabled-elt="find button">
-  <label>Текст поста (не длиннее {{ max_text }} символов)
-    <textarea class="wide" name="text" rows="16"
-              hx-post="/drafts/{{ draft.id }}/preview" hx-trigger="input changed delay:400ms"
-              hx-target="#preview" hx-swap="innerHTML">{{ draft.text }}</textarea>
-  </label>
-  <button type="submit">Сохранить</button>
-</form>
-{% if draft.status == "approved" %}
-<p class="hint">Если изменить одобренный текст, одобрение снимется: черновик нужно одобрить заново.</p>
-{% endif %}
+<div class="grid-2">
+  <section class="card">
+    <div class="card-header"><h2>Текст</h2></div>
+    <div class="card-body">
+      <form class="stack" hx-post="/drafts/{{ draft.id }}/save" hx-target="#action-result" hx-swap="innerHTML"
+            hx-disabled-elt="find button">
+        <label>Текст поста (не длиннее {{ max_text }} символов)
+          <textarea class="wide" id="draft-text" name="text" rows="16"
+                    hx-post="/drafts/{{ draft.id }}/preview" hx-trigger="input changed delay:400ms"
+                    hx-target="#preview" hx-swap="innerHTML">{{ draft.text }}</textarea>
+        </label>
+        <div class="actions-row">
+          <button type="submit">Сохранить</button>
+          <button type="button" class="ghost" data-copy="#draft-text">Копировать текст</button>
+        </div>
+      </form>
+      {% if draft.status == "approved" %}
+      <p class="hint">Если изменить одобренный текст, одобрение снимется: черновик нужно одобрить заново.</p>
+      {% endif %}
+    </div>
+  </section>
 
-<div style="margin-top: 1rem">
-  <form class="inline" hx-post="/drafts/{{ draft.id }}/approve" hx-target="#action-result"
-        hx-swap="innerHTML" hx-disabled-elt="find button" style="margin-left: 0">
-    <button type="submit"{% if draft.status != "draft" %} disabled{% endif %}>Одобрить</button>
-  </form>
-  <form class="inline" hx-post="/drafts/{{ draft.id }}/publish" hx-target="#action-result"
-        hx-swap="innerHTML" hx-disabled-elt="find button" hx-confirm="Опубликовать в канал?">
-    {% if can_publish %}
-    <label>Канал
-      <select name="target_id"{% if draft.status != "approved" %} disabled{% endif %}>
-        {% for t in targets %}
-        <option value="{{ t.id }}"{% if t.id == default_target_id %} selected{% endif %}>{{ t.title }}</option>
-        {% endfor %}
-      </select>
-    </label>
+  <section class="card">
+    <div class="card-header"><h2>Предпросмотр</h2></div>
+    <div class="card-body" id="preview">
+      {% with text=draft.text, over=(length > max_text) %}{% include "_draft_preview.html" %}{% endwith %}
+    </div>
+  </section>
+</div>
+
+<section class="card">
+  <div class="card-header"><h2>Действия</h2></div>
+  <div class="card-body">
+    <div class="actions-row">
+      <form class="inline" hx-post="/drafts/{{ draft.id }}/approve" hx-target="#action-result"
+            hx-swap="innerHTML" hx-disabled-elt="find button">
+        <button type="submit"{% if draft.status == "draft" %} class="primary"{% else %} disabled{% endif %}>Одобрить</button>
+      </form>
+      <form class="inline" hx-post="/drafts/{{ draft.id }}/publish" hx-target="#action-result"
+            hx-swap="innerHTML" hx-disabled-elt="find button" hx-confirm="Опубликовать в канал?">
+        {% if can_publish %}
+        <label>Канал
+          <select name="target_id"{% if draft.status != "approved" %} disabled{% endif %}>
+            {% for t in targets %}
+            <option value="{{ t.id }}"{% if t.id == default_target_id %} selected{% endif %}>{{ t.title }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        {% endif %}
+        <button type="submit"
+          {%- if draft.status != "approved" %} disabled title="Сначала одобрите черновик"
+          {%- elif not can_publish %} disabled title="Добавьте канал публикации в разделе «Разработчик»"
+          {%- else %} class="primary"{% endif %}>Опубликовать</button>
+      </form>
+    </div>
+    {% if draft.status == "approved" and not can_publish %}
+    <p class="hint">Добавьте канал публикации в разделе «Разработчик»</p>
     {% endif %}
-    <button type="submit"
-      {%- if draft.status != "approved" %} disabled title="Сначала одобрите черновик"
-      {%- elif not can_publish %} disabled title="Добавьте канал публикации в разделе «Разработчик»"{% endif %}>Опубликовать</button>
-  </form>
-  {% if draft.status == "approved" and not can_publish %}
-  <span class="hint">Добавьте канал публикации в разделе «Разработчик»</span>
-  {% endif %}
-  {% if draft.status == "approved" and can_publish and default_target_id is none %}
-  <span class="hint">Канал по умолчанию не задан: выберите канал из списка.</span>
-  {% endif %}
-</div>
-<p class="hint">Одобряется последний сохранённый текст.</p>
-<div id="action-result"></div>
-
-<h2>Предпросмотр</h2>
-<div id="preview">
-  <div class="text">{{ draft.text }}</div>
-  <p class="hint">Символов: {{ length }} из {{ max_text }}</p>
-</div>
+    {% if draft.status == "approved" and can_publish and default_target_id is none %}
+    <p class="hint">Канал по умолчанию не задан: выберите канал из списка.</p>
+    {% endif %}
+    <p class="hint">Одобряется последний сохранённый текст.</p>
+    <div id="action-result"></div>
+  </div>
+</section>
 {% endif %}
 {% endblock %}

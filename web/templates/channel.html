@@ -1,102 +1,133 @@
 {% extends "base.html" %}
 {% block title %}{{ ch.title or "Канал" }} — geo-analytics{% endblock %}
+{% import "_ui.html" as ui %}
 {% block content %}
-<p><a href="/channels">← Все каналы</a></p>
-<h1>{{ ch.title or ("@" ~ ch.username if ch.username else "(без названия)") }}</h1>
-<dl class="info">
-  <dt>Username</dt><dd>{% if ch.username %}@{{ ch.username }}{% else %}—{% endif %}</dd>
-  <dt>Описание</dt><dd class="text">{{ ch.description or "—" }}</dd>
-  <dt>Статус</dt>
-  <dd>
-    {{ status_label(ch.status) }}
-    {% if ch.status in ("backfill", "active") %}
-    <form method="post" action="/channels/{{ ch.id }}/pause" class="inline">
-      <input type="hidden" name="next" value="/channels/{{ ch.id }}">
-      <button type="submit">Пауза</button>
-    </form>
-    {% elif ch.status == "paused" %}
-    <form method="post" action="/channels/{{ ch.id }}/resume" class="inline">
-      <input type="hidden" name="next" value="/channels/{{ ch.id }}">
-      <button type="submit">Возобновить</button>
-    </form>
-    {% endif %}
-  </dd>
-  <dt>Последний опрос</dt><dd>{{ ch.last_polled_at|local_dt }}</dd>
-  <dt>Прогресс</dt><dd>{% include "_progress.html" %}</dd>
-</dl>
-
-{% include "_retry_errors.html" %}
-
-<h2>Карточка канала</h2>
-{% with form=card.form, options=card.options, text_max=card.text_max, message=card.message, error=card.error %}
-{% include "_channel_card.html" %}
-{% endwith %}
-
-<h2>Профиль канала</h2>
-<div id="channel-profile">
-{% include "_profile.html" %}
-</div>
-
-<h2>Рейтинг точности</h2>
-<div id="channel-rating">
-{% if rating is none %}
-<p class="hint">Исходов пока нет.</p>
-{% elif not rating.shown %}
-<p>Мало данных (n = {{ rating.n }} из {{ min_rated }}).</p>
-{% else %}
-<dl class="info">
-  <dt>n</dt><dd>{{ rating.n }}</dd>
-  <dt>Brier</dt><dd>{{ "%.3f"|format(rating.brier) }}</dd>
-  <dt>Сглаженный</dt><dd>{{ "%.3f"|format(rating.smoothed) }}</dd>
-  <dt>Доля сбывшихся</dt><dd>{{ (rating.hit_share * 100)|round|int }}%</dd>
-</dl>
-{% endif %}
-<p class="hint">Точность высказанных прогнозов, а не предсказательная сила. Brier: чем меньше, тем точнее.</p>
-</div>
-
-{% if charts %}
-<h2>Метрики</h2>
-<p class="hint">По месяцам, текущая версия метрики. В подсказке — число постов с значением.</p>
-{% for c in charts %}
-<h3>{{ c.name }}</h3>
-<div id="metric-chart-{{ loop.index0 }}" class="metric-chart" style="width: 100%; max-width: 50rem; height: 18rem;"></div>
-{% endfor %}
-{% endif %}
-
-<h2>Посты</h2>
-<form method="get" action="/channels/{{ ch.id }}" class="filters"
-      hx-get="/channels/{{ ch.id }}/posts" hx-target="#posts" hx-trigger="submit, input delay:500ms">
-  <input type="search" id="q" name="q" value="{{ q }}" placeholder="Поиск по тексту">
-  <label>с <input type="date" name="date_from" value="{{ date_from }}"></label>
-  <label>по <input type="date" name="date_to" value="{{ date_to }}"></label>
-  <label><input type="checkbox" name="forecast" value="1"{% if forecast %} checked{% endif %}> Есть прогноз</label>
-  <label><input type="checkbox" name="reviewed" value="1"{% if reviewed %} checked{% endif %}> С отметкой</label>
-  <select name="topic" aria-label="Тема">
-    <option value="">Любая тема</option>
-    {% for code, label in topics %}
-    <option value="{{ code }}"{% if topic == code %} selected{% endif %}>{{ label }}</option>
-    {% endfor %}
-  </select>
-  <button type="submit">Найти</button>
-  <a href="/channels/{{ ch.id }}">Сбросить</a>
+{#- sub is a Markup block (autoescaped inside), so the macro prints the link as is -#}
+{% set sub_link -%}
+{%- if ch.title and ch.username -%}<a href="https://t.me/{{ ch.username }}">@{{ ch.username }}</a>{%- endif -%}
+{%- endset %}
+{% call ui.page_header(ch.title or ("@" ~ ch.username if ch.username else "(без названия)"), sub=sub_link, crumbs=[("Каналы", "/channels")]) %}
+{{ ui.status_badge(ch.status) }}
+{% if ch.status in ("backfill", "active") %}
+<form method="post" action="/channels/{{ ch.id }}/pause" class="inline">
+  <input type="hidden" name="next" value="/channels/{{ ch.id }}">
+  <button type="submit" class="ghost">Пауза</button>
 </form>
+{% elif ch.status == "paused" %}
+<form method="post" action="/channels/{{ ch.id }}/resume" class="inline">
+  <input type="hidden" name="next" value="/channels/{{ ch.id }}">
+  <button type="submit" class="ghost">Возобновить</button>
+</form>
+{% endif %}
+{% endcall %}
 
-<div id="posts">
-{% include "_posts.html" %}
+{{ ui.tabs([("overview", "Обзор", "#overview", None), ("metrics", "Метрики и точность", "#metrics", None), ("feed", "Посты", "#feed", None)], "overview") }}
+
+<div class="grid-2 asym aside-first">
+  <aside class="aside-sticky">
+    <div class="card">
+      <div class="card-header"><h2>Данные канала</h2></div>
+      <div class="card-body">
+        <dl class="info">
+          <dt>Username</dt>
+          <dd>{% if ch.username %}<a href="https://t.me/{{ ch.username }}">@{{ ch.username }}</a>{% else %}—{% endif %}</dd>
+          <dt>Описание</dt><dd class="text">{{ ch.description or "—" }}</dd>
+          <dt>Последний опрос</dt><dd>{{ ch.last_polled_at|local_dt }}</dd>
+          <dt>Прогресс</dt><dd>{% include "_progress.html" %}</dd>
+        </dl>
+        {% include "_retry_errors.html" %}
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header"><h2>Карточка канала</h2></div>
+      <div class="card-body">
+        {% with form=card.form, options=card.options, text_max=card.text_max, message=card.message, error=card.error %}
+        {% include "_channel_card.html" %}
+        {% endwith %}
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header"><h2>Рейтинг точности</h2></div>
+      <div class="card-body">
+        <div id="channel-rating">
+        {% if rating is none %}
+        {{ ui.empty("Исходов пока нет.") }}
+        {% elif not rating.shown %}
+        <p>{{ ui.badge("Мало данных (n = " ~ rating.n ~ " из " ~ min_rated ~ ")", "warn") }}</p>
+        {% else %}
+        <dl class="info">
+          <dt>n</dt><dd>{{ rating.n }}</dd>
+          <dt>Brier</dt><dd>{{ "%.3f"|format(rating.brier) }}</dd>
+          <dt>Сглаженный</dt><dd>{{ "%.3f"|format(rating.smoothed) }}</dd>
+          <dt>Доля сбывшихся</dt><dd>{{ (rating.hit_share * 100)|round|int }}%</dd>
+        </dl>
+        {% endif %}
+        <p class="hint">Точность высказанных прогнозов, а не предсказательная сила. Brier: чем меньше, тем точнее.</p>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <div class="main-col">
+    <div id="overview">
+      <h2>Профиль канала</h2>
+      <div id="channel-profile">
+      {% include "_profile.html" %}
+      </div>
+    </div>
+
+    <div id="metrics">
+      <h2>Метрики по месяцам</h2>
+      {% if charts %}
+      <p class="hint">По месяцам, текущая версия метрики. В подсказке — число постов с значением.</p>
+      {% for c in charts %}
+      <h3>{{ c.name }}</h3>
+      <div id="metric-chart-{{ loop.index0 }}" class="chart"></div>
+      {% endfor %}
+      {% else %}
+      {{ ui.empty("Данных для графиков пока нет.") }}
+      {% endif %}
+    </div>
+
+    <div id="feed">
+      <h2>Посты</h2>
+      <form method="get" action="/channels/{{ ch.id }}" class="filters"
+            hx-get="/channels/{{ ch.id }}/posts" hx-target="#posts" hx-trigger="submit, input delay:500ms">
+        <input type="search" id="q" name="q" value="{{ q }}" placeholder="Поиск по тексту">
+        <label>с <input type="date" name="date_from" value="{{ date_from }}"></label>
+        <label>по <input type="date" name="date_to" value="{{ date_to }}"></label>
+        <label><input type="checkbox" name="forecast" value="1"{% if forecast %} checked{% endif %}> Есть прогноз</label>
+        <label><input type="checkbox" name="reviewed" value="1"{% if reviewed %} checked{% endif %}> С отметкой</label>
+        <select name="topic" aria-label="Тема">
+          <option value="">Любая тема</option>
+          {% for code, label in topics %}
+          <option value="{{ code }}"{% if topic == code %} selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+        <button type="submit" class="primary">Найти</button>
+        <a class="button ghost" href="/channels/{{ ch.id }}">Сбросить</a>
+      </form>
+
+      <div id="posts">
+      {% include "_posts.html" %}
+      </div>
+    </div>
+  </div>
 </div>
 
 {% if charts %}
 <script src="/static/echarts.min.js"></script>
 <script>
-  (function () {
+  document.addEventListener("DOMContentLoaded", function () {
     var charts = {{ charts|tojson }};
     charts.forEach(function (c, i) {
-      var chart = echarts.init(document.getElementById("metric-chart-" + i));
       var stacked = c.kind === "bar";
       var yAxis = { type: "value", name: c.unit };
       if (c.type === "scale") { yAxis.min = c.params.min; yAxis.max = c.params.max; }
       if (c.type === "boolean" || c.type === "choice") { yAxis.max = 100; }
-      chart.setOption({
+      gaChart(document.getElementById("metric-chart-" + i), {
         tooltip: {
           trigger: "axis",
           formatter: function (items) {
@@ -115,9 +146,8 @@
           return item;
         })
       });
-      window.addEventListener("resize", function () { chart.resize(); });
     });
-  })();
+  });
 </script>
 {% endif %}
 {% endblock %}

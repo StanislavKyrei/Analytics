@@ -1,6 +1,6 @@
 <div id="channel-card">
 {% if message %}<p class="status ok">{{ message }}</p>{% endif %}
-{% if error %}<p class="status error">{{ error }}</p>{% endif %}
+{% if error %}<p class="status fail">{{ error }}</p>{% endif %}
 <form hx-post="/channels/{{ ch.id }}/card" hx-target="#channel-card" hx-swap="outerHTML">
   <dl class="info">
     <dt><label for="card-role-main">Основная роль</label></dt>
@@ -35,6 +35,6 @@
       </select>
     </dd>
   </dl>
-  <button type="submit">Сохранить</button>
+  <button type="submit" class="primary">Сохранить</button>
 </form>
 </div>

@@ -20,6 +20,7 @@
 | `core/profile/` | `test_profile*.py` |
 | `core/prompts.py`, `core/config.py`, `core/bot.py` | `test_prompts.py`, `test_config.py`, `test_bot.py` |
 | `core/drafts.py`, `core/forecasts.py`, `core/worker_status.py` | `test_drafts.py`, `test_forecasts.py`, `test_worker_status.py` |
+| `core/secrets_box.py`, `core/telegram_setup.py`, `core/alerts.py` | `test_secrets_box.py`, `test_telegram_setup.py`, `test_alerts.py` |
 | `web/` | `test_web_*.py`, `test_health.py` |
 | `mcp_server/` | `test_mcp_*.py` |
 
@@ -46,4 +47,4 @@
 ## Связи
 - `core/db/CLAUDE.md`: миграции и модели, которые проверяют `tests/test_models.py` и `migrated_db_url`.
 - `core/llm_gateway/CLAUDE.md`: контракт `call_llm`, который повторяет `FakeLLM`.
-- `web/CLAUDE.md`: `get_llm`, `get_sender`, `get_session` для `dependency_overrides`.
+- `web/CLAUDE.md`: `get_llm`, `get_sender`, `get_bot_api`, `get_tg_login`, `get_session` для `dependency_overrides`.

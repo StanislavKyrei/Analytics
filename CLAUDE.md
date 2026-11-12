@@ -19,7 +19,7 @@
 - LLM: DeepSeek через OpenAI-совместимый SDK — только через `core/llm_gateway`
 - Telegram Bot API — обычные HTTP-запросы через httpx, без библиотек ботов
 - Графики — ECharts тегом `<script>` (`web/static/echarts.min.js`)
-- Запуск: docker compose. Разработка в Windows (Docker Desktop), репозиторий D:\Project\Analytics, секреты в `.env` в корне репозитория (вне git), файл сессии Telegram — в `secrets/` (вне git)
+- Запуск: docker compose. Разработка в Windows (Docker Desktop), репозиторий D:\Project\Analytics, секреты окружения (БД, DeepSeek, `SECRETS_KEY`) — в `.env` в корне репозитория (вне git); секреты Telegram (аккаунт, сессия, боты, чаты) — в базе зашифрованными, вводятся в разделе «Разработчик» админки; Telegram-переменные `.env` и файл сессии в `secrets/` (вне git) нужны только для разового импорта
 
 ## Структура
 ```
@@ -27,7 +27,7 @@ core/                     общий Python-пакет
   config.py               настройки из окружения (pydantic-settings)
   db/                     модели, сессия, миграции (db/migrations/versions/) → свой CLAUDE.md
     settings.py           единственный доступ к таблице settings (ключ → JSON)
-  collector/              Telethon: история и опрос новых постов → свой CLAUDE.md
+  collector/              Telethon: история и опрос новых постов, вход в аккаунт → свой CLAUDE.md
   llm_gateway/            единственная точка вызова DeepSeek → свой CLAUDE.md
     split.py errors.py stats.py   деление пачки; исключения; статистика расходов
   extraction/             prefilter → сборка промпта → извлечение → цитаты → свой CLAUDE.md
@@ -41,10 +41,10 @@ core/                     общий Python-пакет
   forecasts.py            прогнозы: вероятности, исходы, рейтинг каналов
   drafts.py               черновики постов для канала автора, одобрение, публикация
   worker_status.py        блок «Состояние системы» (settings.worker_status)
-  bot.py                  отправка сообщений через Bot API
-  alerts.py               срочные уведомления: события (evaluate) и тексты сообщений
+  bot.py                  Bot API: отправка сообщений, getMe/getChat/getChatMember, проверка канала публикации
+  alerts.py               срочные уведомления: события (evaluate), тексты, антиспам и отправка (check_and_send)
 web/                      админка → свой CLAUDE.md
-  app.py routes/ templates/ static/   приложение; роуты; шаблоны (_*.html — части для HTMX); CSS, htmx, echarts
+  app.py routes/ templates/ static/   приложение; роуты (routes/dev.py — раздел «Разработчик»: аккаунты, боты, каналы, маршруты); шаблоны (_*.html — части для HTMX); CSS, htmx, echarts
   templating.py           единое окружение Jinja2: фильтры, глобалы, баннер бюджета
 worker/main.py            цикл воркера: тик раз в минуту
 mcp_server/               MCP-сервер для Claude, только чтение → свой CLAUDE.md

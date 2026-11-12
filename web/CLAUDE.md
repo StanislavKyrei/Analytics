@@ -29,9 +29,9 @@
 
 ## Как проверить
 - Файлы: `tests/test_health.py` (`/health`, меню, локальный `htmx.min.js`), `tests/test_web_channels.py`, `test_web_dev.py`, `test_web_digests.py`, `test_web_drafts.py`, `test_web_forecasts.py`, `test_web_metrics.py`, `test_web_posts.py`, `test_web_prompts.py`, `test_web_settings.py`. Команды — в корневом `CLAUDE.md`, «Команды».
-- Тесты используют `TestClient` на реальной базе; DeepSeek и Bot API подменяются через `app.dependency_overrides[get_llm]` и `[get_sender]`, сессия — `[get_session]`.
+- Тесты используют `TestClient` на реальной базе; DeepSeek, Bot API и вход в Telegram подменяются через `app.dependency_overrides[get_llm]`, `[get_sender]`, `[get_bot_api]`, `[get_tg_login]`, сессия — `[get_session]`.
 - Новый платный роут: добавить тест на отказ бюджета (400, откат, ничего не сохранено).
 
 ## Связи
 - `core/llm_gateway/CLAUDE.md`: `call_llm`, `estimate_cost`, исключения; `core/digest/CLAUDE.md`: `build_digest`, `trial_digest`; `core/metrics/CLAUDE.md`, `core/extraction/CLAUDE.md`, `core/profile/CLAUDE.md`: что зовут роуты.
-- `core/db/CLAUDE.md`: модели и `settings`; `core/prompts.py`: `active_prompt`, `sync_prompt_files`; `core/bot.py`: `send_message`; `core/drafts.py`: `approve`, `publish`.
+- `core/db/CLAUDE.md`: модели и `settings`; `core/prompts.py`: `active_prompt`, `sync_prompt_files`; `core/bot.py`: `send_message`, `check_publish_target`; `core/drafts.py`: `approve`, `publish`; `core/telegram_setup.py` (аккаунты, боты, цели, маршруты) и `core/collector/accounts.py` (вход) — их зовёт `web/routes/dev.py`; `core/secrets_box.py`: `SecretUnreadable`.

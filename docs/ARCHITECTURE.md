@@ -234,7 +234,7 @@
 - Статусы `DRAFT_STATUSES`: `draft` → `approved` → `published`. `update_text` у `approved` возвращает в `draft` (одобрять заново), у `published` — `DraftStateError`. `approve` — только из `draft` с непустым текстом.
 - `publish`: только из `approved`, только по `POST /drafts/{draft_id}/publish`; воркер и сводка не публикуют. Строка блокируется `FOR UPDATE` и перечитывается — двойной клик не отправит дважды. `publish(session, draft, target, send=send_message)` шлёт через `send_via_target`: цель — строка `tg_targets` (`kind=publish`), токен — её бота из базы (расшифровывается в момент отправки). На странице черновика — `<select name="target_id">` из `publish_targets` (выбран default); `POST /drafts/{id}/publish` берёт `target_id` (нет — `default_publish_target`; не найден или `kind` не `publish` — 400). Кнопки нет, пока нет ни одного канала публикации. В ленте и на странице опубликованного — подпись канала (`target_id` NULL — «канал удалён»). Нет цели → `PublishError` «Не задан канал публикации — добавьте его в разделе «Разработчик»»; `BotError` (в том числе нечитаемый токен) → `PublishError`; статус остаётся `approved`. Успех пишет `published_msg_id` и `target_id` (`drafts.target_id`, `ON DELETE SET NULL`).
 - Bot API — через `httpx`, без библиотек ботов. Общий `_call(method, token, payload, client=None)` возвращает объект `result`. Токен лежит в URL: ни URL, ни текст исключения `httpx` не логируются и не попадают в `BotError` (только имя класса и `description` из ответа Telegram; токен в нём заменяется на `***`). Любая ошибка → `BotError`; тесты подменяют `send` или транспорт `httpx.MockTransport`.
-- Методы: `send_message(chat_id, text, *, token, client=None)` (текст режется до 4096 символов; `token` обязателен, запасного из `BOT_TOKEN` нет), `get_me(token)`, `get_chat(token, chat_id)`, `get_chat_member(token, chat_id, user_id)`.
+- Методы: `send_message(chat_id, text, *, token, client=None)` (текст режется до 4096 символов; `token` обязателен, запасного токена из окружения нет), `get_me(token)`, `get_chat(token, chat_id)`, `get_chat_member(token, chat_id, user_id)`.
 - `check_publish_target(token, chat_id, *, api=None)` — проверка канала публикации: `getMe` → `getChat` → `getChatMember` бота. Возвращает строку-итог и не бросает `BotError`: `creator` или `administrator` (для каналов — с `can_post_messages`; в группах поля нет, достаточно админа) → «ок: …»; иначе причина (чат не найден, бот не админ, нет права публикации, не состоит в чате).
 
 ## Telegram: аккаунты, боты, цели
@@ -290,7 +290,7 @@
 
 ## Расхождения с ранними планами
 
-Что изменил P3 относительно P2 (`docs/tasks/archive/P2-mvp.md`, `docs/requests/P3.md`) и где план расходится с кодом. Верен код.
+Что изменили P3 относительно P2 (`docs/tasks/archive/P2-mvp.md`, `docs/requests/P3.md`) и P5 относительно P3 (`docs/requests/P5.md`) и где план расходится с кодом. Верен код.
 
 | Было (план) | Стало (код) | Путь |
 |---|---|---|
@@ -309,3 +309,9 @@
 | P2: поля таблиц — как в `docs/requests/P2.md` | добавлены `llm_usage.items`, `prompt_snapshots.prompt_id`, `metrics.history`, `channels.analyze_only`, `channels.quick` | `core/db/models.py` |
 | Корневой `CLAUDE.md`, правило 9: админка слушает только 127.0.0.1 | uvicorn в контейнере на `0.0.0.0`, наружу порт открыт только на `127.0.0.1` | `docker-compose.yml:22,25` |
 | P3: история дочитана, когда воркер поставил `last_polled_at` | `history_finished`: `active`, либо `paused` с `last_polled_at` | `web/routes/channels.py:54` |
+| P5: `TG_API_ID`, `TG_API_HASH`, `BOT_TOKEN`, `NOTIFY_CHAT_ID`, `PUBLISH_CHAT_ID` в `.env`, сессия — файл `secrets/collector.session`, вход — консоль | аккаунт, боты и чаты в базе (`tg_accounts`, `tg_bots`, `tg_targets`, секреты зашифрованы), вход и настройка в разделе «Разработчик»; `.env` и файл сессии — только для разового импорта при старте воркера | `core/telegram_setup.py`, `core/secrets_box.py`, `core/env_import.py`, `web/routes/dev.py` |
+| P3: `TickResult.telegram` — `ok` / `no_credentials` / `no_session` / `not_authorized` | `ok` / `no_account` / `not_authorized` / `secret_unreadable`; аккаунт берётся из базы на каждом тике | `core/collector/worker_tasks.py` (`run_tick`) |
+| P3: `worker_status.notify_chat` из `NOTIFY_CHAT_ID`; `bot` и `publish_chat` — из `.env` | `urgent_chat` и `digest_chat` (маршруты `notify_routes`), `bot` и `publish_chat` — по таблицам; `notify_chat` убран | `core/worker_status.py` (`build_status`) |
+| P5: срочное событие бюджета — по флагу из `LLMStepsResult` | событие `budget` считается по расходу: `month_spent >= monthly_limit_usd`; `BudgetExceeded` в `last_error` не попадает, флага в `LLMStepsResult` нет | `core/alerts.py` (`evaluate`) |
+| P5: вход в аккаунт — `python -m core.collector.login` при остановленном воркере, файл сессии | основной путь — «Разработчик»; консоль — запасной, пишет в базу, воркер не останавливается; вход только для неактивного аккаунта | `core/collector/accounts.py`, `core/collector/login.py` |
+| P2: уведомление о сводке — `NOTIFY_CHAT_ID`, публикация — `PUBLISH_CHAT_ID` | чат и бот — из маршрута `digest` и из цели `publish` (`drafts.target_id`), выбор канала в редакции | `core/digest/schedule.py` (`digest_step`), `core/drafts.py` (`publish`), `core/telegram_setup.py` (`send_via_target`) |

@@ -1,4 +1,5 @@
 {# Trial run of a metric. view: "form" (whole block), "button" (price button), "result" (table). #}
+{% import "_ui.html" as ui %}
 {% macro run_button() %}
 <span id="trial-button">
 {% if channel_id is none %}
@@ -6,60 +7,68 @@
 {% elif n_posts == 0 %}
   <button type="submit" disabled>Запустить</button> <span class="meta">Нет подходящих постов.</span>
 {% else %}
-  <button type="submit">Запустить (≈ {{ estimate|usd }}, {{ n_posts_text }})</button>
+  <button type="submit" class="paid">Запустить (≈ {{ estimate|usd }}, {{ n_posts_text }})</button>
 {% endif %}
 </span>
 {% endmacro %}
 
 {% if view == "form" %}
 <div id="metric-trial">
-  <p class="meta">Метрика считается по выбранным постам без сохранения: в базу значения не пишутся,
-    это платный вызов DeepSeek.</p>
-  <form hx-post="/metrics/{{ m.id }}/trial" hx-target="#trial-result" hx-swap="innerHTML"
-        hx-indicator="#trial-wait" hx-disabled-elt="find button">
-    <label>Канал
-      <select name="channel_id" hx-get="/metrics/{{ m.id }}/trial/estimate" hx-trigger="change"
-              hx-include="closest form" hx-target="#trial-button" hx-swap="outerHTML">
-        {% for ch in channels %}
-        <option value="{{ ch.id }}"{% if ch.id == channel_id %} selected{% endif %}>{{ ch.title or ch.username or ch.id }}</option>
-        {% endfor %}
-      </select>
-    </label>
-    <label>Выборка
-      <select name="mode" hx-get="/metrics/{{ m.id }}/trial/estimate" hx-trigger="change"
-              hx-include="closest form" hx-target="#trial-button" hx-swap="outerHTML">
-        {% for key, label in modes.items() %}
-        <option value="{{ key }}"{% if key == mode %} selected{% endif %}>{{ label }}</option>
-        {% endfor %}
-      </select>
-    </label>
-    {{ run_button() }}
-    <span id="trial-wait" class="htmx-indicator">идёт прогон…</span>
-  </form>
+  <div class="card-body">
+    <p class="meta">Метрика считается по выбранным постам без сохранения: в базу значения не пишутся,
+      это платный вызов DeepSeek.</p>
+    <form hx-post="/metrics/{{ m.id }}/trial" hx-target="#trial-result" hx-swap="innerHTML"
+          hx-indicator="#trial-wait" hx-disabled-elt="find button" class="filters">
+      <label>Канал
+        <select name="channel_id" hx-get="/metrics/{{ m.id }}/trial/estimate" hx-trigger="change"
+                hx-include="closest form" hx-target="#trial-button" hx-swap="outerHTML">
+          {% for ch in channels %}
+          <option value="{{ ch.id }}"{% if ch.id == channel_id %} selected{% endif %}>{{ ch.title or ch.username or ch.id }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>Выборка
+        <select name="mode" hx-get="/metrics/{{ m.id }}/trial/estimate" hx-trigger="change"
+                hx-include="closest form" hx-target="#trial-button" hx-swap="outerHTML">
+          {% for key, label in modes.items() %}
+          <option value="{{ key }}"{% if key == mode %} selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      {{ run_button() }}
+      <span id="trial-wait" class="htmx-indicator">идёт прогон…</span>
+    </form>
+  </div>
   <div id="trial-result"></div>
 </div>
 {% elif view == "button" %}
 {{ run_button() }}
 {% else %}
 {% if error %}
-<p class="status fail">{{ error }}</p>
+<div class="card-body">
+  <p class="status fail">{{ error }}</p>
+</div>
 {% else %}
-<p class="meta">Цена прогона: <b>{{ cost|usd }}</b> · постов: {{ rows|length }}
-  · значений получено: {{ rows|rejectattr("value", "equalto", "нет значения")|list|length }}
-  {% if dropped %}· отброшено ответов модели: {{ dropped }}{% endif %}
-  · в базу ничего не записано</p>
-<table>
-  <thead><tr><th>Пост</th><th>Значение</th></tr></thead>
-  <tbody>
-  {% for r in rows %}
-    <tr>
-      <td>{% if r.post.url %}<a href="{{ r.post.url }}" target="_blank" rel="noopener">{{ r.post.url }}</a>
-        {% else %}пост №{{ r.post.id }}{% endif %}
-        <div class="meta">{{ r.post.date|local_dt }} · {{ (r.post.text or "")|clip(preview) }}</div></td>
-      <td>{{ r.value }}</td>
-    </tr>
-  {% endfor %}
-  </tbody>
-</table>
+<div class="card-body">
+  <p class="meta">Цена прогона: <b>{{ cost|usd }}</b> · постов: {{ rows|length }}
+    · значений получено: {{ rows|rejectattr("value", "equalto", "нет значения")|list|length }}
+    {% if dropped %}· отброшено ответов модели: {{ dropped }}{% endif %}
+    · в базу ничего не записано</p>
+</div>
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>Пост</th><th>Значение</th></tr></thead>
+    <tbody>
+    {% for r in rows %}
+      <tr>
+        <td>{% if r.post.url %}<a href="{{ r.post.url }}" target="_blank" rel="noopener">{{ r.post.url }}</a>
+          {% else %}пост №{{ r.post.id }}{% endif %}
+          <div class="meta">{{ r.post.date|local_dt }} · {{ (r.post.text or "")|clip(preview) }}</div></td>
+        <td>{{ r.value }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
 {% endif %}
 {% endif %}

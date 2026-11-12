@@ -1,34 +1,42 @@
-{# Trial run of a draft version. view: "form" (whole block) or "result". #}
+{# Trial run of a draft version. view: "form" (whole block) or "result". The card with <h2> is in prompt.html. #}
+{% import "_ui.html" as ui %}
 {% if view == "form" %}
 <div id="draft-trial">
-  <p class="meta">Версия пишет текст поста по сюжету последней сводки без сохранения: черновик не
-    создаётся, ничего не публикуется, в базу ничего не пишется (кроме учёта расхода), это платный
-    вызов DeepSeek.</p>
-  {% if last_digest is none %}
-  <p class="meta">Сводок ещё нет.</p>
-  {% elif not stories %}
-  <p class="meta">В последней сводке нет сюжетов.</p>
-  {% else %}
-  <form hx-post="/prompts/{{ prompt.id }}/trial/draft" hx-target="#draft-trial-result" hx-swap="innerHTML"
-        hx-indicator="#draft-trial-wait" hx-disabled-elt="find button">
-    <label>Сюжет
-      <select name="story_key">
-        {% for s in stories %}
-        <option value="{{ s.key }}"{% if s.key == story_key %} selected{% endif %}>{{ s.title }}</option>
-        {% endfor %}
-      </select>
-    </label>
-    <button type="submit">Запустить (≈ {{ estimate|usd }})</button>
-    <span id="draft-trial-wait" class="htmx-indicator">идёт прогон…</span>
-  </form>
-  {% endif %}
+  <div class="card-body">
+    <p class="meta">Версия пишет текст поста по сюжету последней сводки без сохранения: черновик не
+      создаётся, ничего не публикуется, в базу ничего не пишется (кроме учёта расхода), это платный
+      вызов DeepSeek.</p>
+    {% if last_digest is none %}
+    {{ ui.empty("Сводок ещё нет.") }}
+    {% elif not stories %}
+    {{ ui.empty("В последней сводке нет сюжетов.") }}
+    {% else %}
+    <form hx-post="/prompts/{{ prompt.id }}/trial/draft" hx-target="#draft-trial-result" hx-swap="innerHTML"
+          hx-indicator="#draft-trial-wait" hx-disabled-elt="find button" class="filters">
+      <label>Сюжет
+        <select name="story_key">
+          {% for s in stories %}
+          <option value="{{ s.key }}"{% if s.key == story_key %} selected{% endif %}>{{ s.title }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <button type="submit" class="paid">Запустить (≈ {{ estimate|usd }})</button>
+      <span id="draft-trial-wait" class="htmx-indicator">идёт прогон…</span>
+    </form>
+    {% endif %}
+  </div>
   <div id="draft-trial-result"></div>
 </div>
 {% else %}
 {% if error %}
-<p class="status fail">{{ error }}</p>
+<div class="card-body">
+  <p class="status fail">{{ error }}</p>
+</div>
 {% else %}
-<p class="meta">Сюжет: {{ story_title }} · в базу ничего не записано</p>
+<div class="card-body">
+  <p class="meta">Сюжет: {{ story_title }} · в базу ничего не записано</p>
+</div>
+<div class="table-wrap">
 <table>
   <thead><tr>
     <th>Последний черновик этого сюжета</th>
@@ -40,7 +48,7 @@
         {% if old is none %}
         <p class="meta">Черновиков по этому сюжету ещё нет.</p>
         {% else %}
-        <p class="meta">{{ old.status }} · {{ old.created_at|local_dt }}</p>
+        <p class="meta">{{ ui.status_badge(old.status) }} · {{ old.created_at|local_dt }}</p>
         <pre class="prompt-text">{{ old.text }}</pre>
         {% endif %}
       </td>
@@ -48,5 +56,6 @@
     </tr>
   </tbody>
 </table>
+</div>
 {% endif %}
 {% endif %}

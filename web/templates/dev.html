@@ -1,12 +1,11 @@
 {% extends "base.html" %}
+{% import "_ui.html" as ui %}
 {% block title %}Разработчик — geo-analytics{% endblock %}
 {% block content %}
-<h1>Разработчик</h1>
-<p class="hint">Telegram: аккаунт-коллектор, боты, каналы публикации и чаты уведомлений. Секреты хранятся
-  в базе в зашифрованном виде и здесь не показываются.</p>
+{{ ui.page_header("Разработчик", "Telegram: аккаунт-коллектор, боты, каналы публикации и чаты уведомлений. Секреты хранятся в базе в зашифрованном виде и здесь не показываются.") }}
 {% if notice %}<p class="status ok">{{ notice }}</p>{% endif %}
 
-<p class="hint">
+<p class="banner info">
 {% if env_import %}
   Импорт из .env выполнен {{ env_import.done_at|local_dt }}:
   перенесено {{ env_import.imported|join(", ") if env_import.imported else "ничего" }};

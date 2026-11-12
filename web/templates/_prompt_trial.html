@@ -6,7 +6,7 @@
 {% elif n_posts == 0 %}
   <button type="submit" disabled>Запустить</button> <span class="meta">Нет подходящих постов.</span>
 {% else %}
-  <button type="submit">Запустить (≈ {{ estimate|usd }}, {{ n_posts_text }})</button>
+  <button type="submit" class="paid">Запустить (≈ {{ estimate|usd }}, {{ n_posts_text }})</button>
 {% endif %}
 </span>
 {% endmacro %}
@@ -38,11 +38,12 @@
 
 {% if view == "form" %}
 <div id="prompt-trial">
+  <div class="card-body">
   <p class="meta">Версия прогоняется по выбранным постам без сохранения: в базу ничего не пишется,
     метрики не считаются, это платный вызов DeepSeek. Слева — сохранённое извлечение поста,
     справа — результат этой версии.</p>
   <form hx-post="/prompts/{{ prompt.id }}/trial" hx-target="#trial-result" hx-swap="innerHTML"
-        hx-indicator="#trial-wait" hx-disabled-elt="find button">
+        hx-indicator="#trial-wait" hx-disabled-elt="find button" class="filters">
     <label>Канал
       <select name="channel_id" hx-get="/prompts/{{ prompt.id }}/trial/estimate" hx-trigger="change"
               hx-include="closest form" hx-target="#trial-button" hx-swap="outerHTML">
@@ -62,20 +63,26 @@
     {{ run_button() }}
     <span id="trial-wait" class="htmx-indicator">идёт прогон…</span>
   </form>
+  </div>
   <div id="trial-result"></div>
 </div>
 {% elif view == "button" %}
 {{ run_button() }}
 {% else %}
 {% if error %}
-<p class="status fail">{{ error }}</p>
+<div class="card-body">
+  <p class="status fail">{{ error }}</p>
+</div>
 {% else %}
-{% if warning %}
-<p class="status fail">{{ warning }} Прогон остановлен, показаны обработанные посты{% if not_run %}; не обработано: {{ not_run }}{% endif %}.</p>
-{% endif %}
-<p class="meta">Цена прогона: <b>{{ cost|usd }}</b> · постов: {{ rows|length }}
-  · средняя доля цитат: сейчас {{ share_label(totals.old_share) }}, новая версия {{ share_label(totals.new_share) }}
-  · в базу ничего не записано</p>
+<div class="card-body">
+  {% if warning %}
+  <p class="status fail">{{ warning }} Прогон остановлен, показаны обработанные посты{% if not_run %}; не обработано: {{ not_run }}{% endif %}.</p>
+  {% endif %}
+  <p class="meta">Цена прогона: <b>{{ cost|usd }}</b> · постов: {{ rows|length }}
+    · средняя доля цитат: сейчас {{ share_label(totals.old_share) }}, новая версия {{ share_label(totals.new_share) }}
+    · в базу ничего не записано</p>
+</div>
+<div class="table-wrap">
 <table>
   <thead><tr><th>Пост</th><th>Сейчас</th><th>Новая версия</th></tr></thead>
   <tbody>
@@ -90,5 +97,6 @@
   {% endfor %}
   </tbody>
 </table>
+</div>
 {% endif %}
 {% endif %}

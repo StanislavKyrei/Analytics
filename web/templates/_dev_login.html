@@ -1,19 +1,22 @@
+{% import "_ui.html" as ui %}
 {# Login steps of one account: step is start | code | password | none. The code and the password are
    never echoed: the fields have no value and the answers never contain them. #}
+{% set login_steps = [("phone", "Телефон"), ("code", "Код"), ("password", "Пароль")] %}
 {% if error %}<p class="status fail">{{ error }}</p>{% endif %}
 {% if step == "start" %}
 <form class="inline" hx-post="/dev/accounts/{{ account_id }}/login/start" hx-target="#login-{{ account_id }}"
       hx-swap="innerHTML" hx-disabled-elt="find button"
       hx-confirm="Telegram отправит код входа в приложение на этот номер. Продолжить?"
       method="post" action="/dev/accounts/{{ account_id }}/login/start">
-  <button type="submit">Войти</button>
+  <button type="submit" class="primary">Войти</button>
 </form>
 {% elif step == "code" %}
+{{ ui.steps(login_steps, "code") }}
 <form class="stack" hx-post="/dev/accounts/{{ account_id }}/login/code" hx-target="#login-{{ account_id }}"
       hx-swap="innerHTML" hx-disabled-elt="find button"
       method="post" action="/dev/accounts/{{ account_id }}/login/code">
   <label>Код из Telegram <input type="text" name="code" inputmode="numeric" autocomplete="off" required></label>
-  <button type="submit">Подтвердить код</button>
+  <button type="submit" class="primary">Подтвердить код</button>
   <span class="hint">Код пришёл в приложение Telegram (или по SMS). Он нигде не сохраняется.</span>
 </form>
 <form class="inline" hx-post="/dev/accounts/{{ account_id }}/login/start" hx-target="#login-{{ account_id }}"
@@ -22,11 +25,12 @@
   <button type="submit">Запросить код заново</button>
 </form>
 {% elif step == "password" %}
+{{ ui.steps(login_steps, "password") }}
 <form class="stack" hx-post="/dev/accounts/{{ account_id }}/login/password" hx-target="#login-{{ account_id }}"
       hx-swap="innerHTML" hx-disabled-elt="find button"
       method="post" action="/dev/accounts/{{ account_id }}/login/password">
   <label>Пароль двухфакторной защиты <input type="password" name="password" autocomplete="off" required></label>
-  <button type="submit">Войти</button>
+  <button type="submit" class="primary">Войти</button>
   <span class="hint">Пароль не сохраняется и не попадает в журнал.</span>
 </form>
 {% endif %}

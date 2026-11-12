@@ -1,12 +1,16 @@
 {% extends "base.html" %}
-{% block title %}{{ label }} v{{ prompt.version }} — geo-analytics{% endblock %}
+{% import "_ui.html" as ui %}
+{% block title %}{{ label }} v{{ prompt.version }}{% if prompt.is_active %} (активна){% endif %} — geo-analytics{% endblock %}
 {% block content %}
-<p><a href="/prompts">← Промпты</a></p>
-<h1>{{ label }}, версия {{ prompt.version }}{% if prompt.is_active %} (активна){% endif %}</h1>
-
-<p class="hint">
-  Создана {{ prompt.created_at|local_dt }}{% if prompt.note %}. Заметка: {{ prompt.note }}{% endif %}
-</p>
+{% set head_sub %}{% if prompt.is_active %}{{ ui.badge("активна", "ok") }} {% endif %}Создана {{ prompt.created_at|local_dt }}{% if prompt.note %}. Заметка: {{ prompt.note }}{% endif %}{% endset %}
+{% call ui.page_header(label ~ ", версия " ~ prompt.version, sub=head_sub, crumbs=[("Промпты", "/prompts")]) %}
+  {% if not prompt.is_active %}
+  <form method="post" action="/prompts/{{ prompt.id }}/activate" class="inline">
+    <button type="submit" class="primary">Сделать активной</button>
+  </form>
+  {% endif %}
+  <a class="button" href="/prompts/{{ prompt.kind }}/new">Новая версия</a>
+{% endcall %}
 
 {% if stats %}
 <p>
@@ -16,28 +20,28 @@
 </p>
 {% endif %}
 
-<p>
-  {% if not prompt.is_active %}
-  <form method="post" action="/prompts/{{ prompt.id }}/activate" class="inline">
-    <button type="submit">Сделать активной</button>
-  </form>
+<section class="card">
+  <div class="card-header">
+    <h2>Текст промпта</h2>
+    <button type="button" class="ghost" data-copy="#prompt-text">Копировать текст</button>
+  </div>
+  <div class="card-body">
+    <pre class="prompt-text" id="prompt-text">{{ prompt.text }}</pre>
+  </div>
+</section>
+
+{% if prompt.kind in ("extraction", "digest", "profile", "draft") %}
+<section class="card">
+  <div class="card-header"><h2>Пробный прогон</h2></div>
+  {% if prompt.kind == "extraction" %}
+  {% include "_prompt_trial.html" %}
+  {% elif prompt.kind == "digest" %}
+  {% include "_prompt_trial_digest.html" %}
+  {% elif prompt.kind == "profile" %}
+  {% include "_prompt_trial_profile.html" %}
+  {% else %}
+  {% include "_prompt_trial_draft.html" %}
   {% endif %}
-  <a class="inline" href="/prompts/{{ prompt.kind }}/new">Новая версия</a>
-</p>
-
-<pre class="prompt-text">{{ prompt.text }}</pre>
-
-{% if prompt.kind == "extraction" %}
-<h2>Пробный прогон</h2>
-{% include "_prompt_trial.html" %}
-{% elif prompt.kind == "digest" %}
-<h2>Пробный прогон</h2>
-{% include "_prompt_trial_digest.html" %}
-{% elif prompt.kind == "profile" %}
-<h2>Пробный прогон</h2>
-{% include "_prompt_trial_profile.html" %}
-{% elif prompt.kind == "draft" %}
-<h2>Пробный прогон</h2>
-{% include "_prompt_trial_draft.html" %}
+</section>
 {% endif %}
 {% endblock %}

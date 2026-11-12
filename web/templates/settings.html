@@ -1,11 +1,19 @@
 {% extends "base.html" %}
 {% from "_settings_forms.html" import render %}
+{% import "_ui.html" as ui %}
 {% block title %}Расходы и настройки — geo-analytics{% endblock %}
 {% block content %}
-<h1>Расходы и настройки</h1>
+{{ ui.page_header("Расходы и настройки") }}
 
 {% if message %}<p class="status ok">{{ message }}</p>{% endif %}
 {% if error %}<p class="status fail">{{ error }}</p>{% endif %}
+
+{{ ui.tabs([
+  ("state", "Состояние", "#system-state", None),
+  ("spending", "Расход", "#spending", None),
+  ("settings", "Настройки", "#current-settings", None),
+  ("calls", "Вызовы", "#calls", None),
+], "state") }}
 
 {# Section: system state, written by the worker at the end of every tick. #}
 <section id="system-state">
@@ -13,64 +21,89 @@
   {% if system.ts is none %}
   <p class="hint">Воркер ещё не записал состояние.</p>
   {% else %}
+  <div class="card"><div class="card-body">
   <dl class="info">
     <dt>Последний тик воркера</dt><dd>{{ system.ts|local_dt }}</dd>
     {% for row in system.rows %}
     <dt>{{ row.label }}</dt>
-    <dd>{% if row.ok %}{{ row.value }}{% else %}<span class="status fail">{{ row.value }}</span>{% if row.hint %}<br><span class="hint">{{ row.hint }}</span>{% endif %}{% endif %}</dd>
+    <dd>{% if row.ok %}{{ ui.badge("ок", "ok") }} {{ row.value }}{% else %}{{ ui.badge("ошибка", "fail") }} <span class="status fail">{{ row.value }}</span>{% if row.hint %}<br><span class="hint">{{ row.hint }}</span>{% endif %}{% endif %}</dd>
     {% endfor %}
     <dt>Постов в очереди</dt><dd>{{ system.posts_new if system.posts_new is not none else "—" }}</dd>
     <dt>Постов с ошибкой</dt><dd>{{ system.posts_error if system.posts_error is not none else "—" }}</dd>
     <dt>Последняя ошибка шага</dt>
     <dd>{% if system.last_error %}{{ system.last_error.step }} ({{ system.last_error.at|local_dt }}): {{ system.last_error.text }}{% else %}нет{% endif %}</dd>
   </dl>
+  </div></div>
   {% endif %}
 </section>
 
-{# Section: spending (view only). #}
+{# Section: spending (view only). Bar geometry is in percent: width/x attributes, no inline styles. #}
+{% set limit_ok = budget.limit > 0 %}
+{% set spent_pct = ([budget.spent / budget.limit * 100, 100]|min) if limit_ok else 100 %}
+{% set reserve_pct = ([[(budget.limit - budget.reserve) / budget.limit * 100, 0]|max, 99.2]|min) if limit_ok else 0 %}
 <section id="spending">
   <h2>Расход за месяц</h2>
-  <dl class="info">
-    <dt>Потрачено</dt><dd>{{ budget.spent|usd }}</dd>
-    <dt>Лимит на месяц</dt><dd>{{ budget.limit|usd }}</dd>
-    <dt>Остаток до лимита</dt><dd>{{ budget.left_limit|usd }}</dd>
-    <dt>Резерв</dt><dd>{{ budget.reserve|usd }}</dd>
-    <dt>Остаток до резерва</dt><dd>{{ budget.left_reserve|usd }} <span class="hint">(после него загрузка истории останавливается, ежедневная работа идёт до лимита)</span></dd>
-    <dt>Средняя цена поста (извлечение)</dt><dd>{{ avg_post_cost|usd }}</dd>
-    <dt>Доля кеша (извлечение)</dt><dd>{% if cache_share is none %}—{% else %}{{ (cache_share * 100)|round(1) }}%{% endif %}</dd>
-  </dl>
+  <div class="stats">
+    {{ ui.stat("Потрачено", budget.spent|usd) }}
+    {{ ui.stat("Лимит на месяц", budget.limit|usd) }}
+    {{ ui.stat("Остаток до лимита", budget.left_limit|usd) }}
+    {{ ui.stat("Резерв", budget.reserve|usd) }}
+    {{ ui.stat("Остаток до резерва", budget.left_reserve|usd, "после него загрузка истории останавливается, ежедневная работа идёт до лимита") }}
+    {{ ui.stat("Средняя цена поста (извлечение)", avg_post_cost|usd) }}
+    {{ ui.stat("Доля кеша (извлечение)", "—" if cache_share is none else ((cache_share * 100)|round(1) ~ "%")) }}
+  </div>
 
-  <h3>По назначениям</h3>
-  <table>
-    <thead><tr><th>Назначение</th><th class="num">Расход</th></tr></thead>
-    <tbody>
-    {% for purpose, cost in by_purpose.items() %}
-      <tr><td>{{ purpose_label(purpose) }}</td><td class="num">{{ cost|usd }}</td></tr>
+  <div class="card"><div class="card-body">
+    <svg class="budget-bar{% if not limit_ok or budget.spent >= budget.limit %} over{% endif %}" width="100%" height="8" role="img" aria-label="Потрачено из лимита: {{ spent_pct|round(1) }}%">
+      <rect class="bar-track" x="0" y="0" width="100%" height="100%"/>
+      <rect class="bar-spent" x="0" y="0" width="{{ spent_pct|round(2) }}%" height="100%"/>
+      {% if limit_ok and budget.reserve > 0 %}<rect class="bar-reserve" x="{{ reserve_pct|round(2) }}%" y="0" width="0.8%" height="100%"/>{% endif %}
+    </svg>
+    <p class="hint">Потрачено {{ budget.spent|usd }} из {{ budget.limit|usd }}{% if limit_ok and budget.reserve > 0 %}; отметка на полосе — начало резерва ({{ budget.reserve|usd }} до лимита){% endif %}.</p>
+  </div></div>
+
+  <div class="card">
+    <div class="card-header"><h3>По назначениям</h3></div>
+    <div class="table-wrap">
+    <table>
+      <thead><tr><th>Назначение</th><th class="num">Расход</th></tr></thead>
+      <tbody>
+      {% for purpose, cost in by_purpose.items() %}
+        <tr><td>{{ purpose_label(purpose) }}</td><td class="num">{{ cost|usd }}</td></tr>
+      {% else %}
+        <tr><td colspan="2">В этом месяце вызовов пока не было.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-header"><h3>По дням</h3></div>
+    <div class="card-body">
+    {% if chart.days %}
+    <div id="spend-chart" class="chart"></div>
     {% else %}
-      <tr><td colspan="2">В этом месяце вызовов пока не было.</td></tr>
-    {% endfor %}
-    </tbody>
-  </table>
-
-  <h3>По дням</h3>
-  {% if chart.days %}
-  <div id="spend-chart" style="width: 100%; max-width: 50rem; height: 18rem;"></div>
-  {% else %}
-  <p class="hint">Данных для графика пока нет.</p>
-  {% endif %}
+    {{ ui.empty("Данных для графика пока нет.") }}
+    {% endif %}
+    </div>
+  </div>
 </section>
 
 {# Section: editable settings; every form saves on its own and replaces its block via HTMX. #}
 <section id="current-settings">
   <h2>Настройки</h2>
+  <div class="grid-2 settings-grid">
   {% for name in ("limits", "prices", "peak", "digest_times", "confidence", "roles", "schools") %}
   {{ render(name, sections[name]) }}
   {% endfor %}
+  </div>
 </section>
 
 <section id="calls">
   <h2>Последние вызовы</h2>
-  <table>
+  <div class="table-wrap">
+  <table class="compact">
     <thead>
       <tr>
         <th>Время</th><th>Назначение</th><th>Приоритет</th>
@@ -90,29 +123,29 @@
         <td class="num">{{ c.output_tokens }}</td>
         <td class="num">{{ c.cost_usd|usd }}</td>
         <td>{{ "да" if c.is_peak else "нет" }}</td>
-        <td>{% if c.ok %}ок{% else %}<span class="status fail">ошибка</span>{% if c.error %}<br><span class="hint">{{ c.error|clip(200) }}</span>{% endif %}{% endif %}</td>
+        <td>{% if c.ok %}{{ ui.badge("ок", "ok") }}{% else %}{{ ui.badge("ошибка", "fail") }}{% if c.error %}
+          <details class="call-error"><summary>текст ошибки</summary><p class="hint">{{ c.error|clip(200) }}</p></details>{% endif %}{% endif %}</td>
       </tr>
     {% else %}
       <tr><td colspan="10">Вызовов LLM пока не было.</td></tr>
     {% endfor %}
     </tbody>
   </table>
+  </div>
 </section>
 
 {% if chart.days %}
 <script src="/static/echarts.min.js"></script>
 <script>
-  (function () {
-    var chart = echarts.init(document.getElementById("spend-chart"));
-    chart.setOption({
+  document.addEventListener("DOMContentLoaded", function () {
+    gaChart(document.getElementById("spend-chart"), {
       tooltip: { trigger: "axis", valueFormatter: function (v) { return "$" + v; } },
       grid: { left: 60, right: 20, top: 20, bottom: 30 },
       xAxis: { type: "category", data: {{ chart.days|tojson }} },
       yAxis: { type: "value", name: "$" },
       series: [{ type: "bar", data: {{ chart.costs|tojson }} }]
     });
-    window.addEventListener("resize", function () { chart.resize(); });
-  })();
+  });
 </script>
 {% endif %}
 {% endblock %}

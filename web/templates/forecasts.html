@@ -1,15 +1,24 @@
 {% extends "base.html" %}
+{% import "_ui.html" as ui %}
 {% block title %}Прогнозы — geo-analytics{% endblock %}
 {% block content %}
-<h1>Прогнозы</h1>
+{{ ui.page_header("Прогнозы") }}
 
-<p>
-  {% for key, (title, _fixed) in tabs.items() %}
-  {% if key == tab %}<strong>{{ title }}{% if key == "due" %} ({{ due_count }}){% endif %}</strong>{% else %}<a href="{{ tab_urls[key] }}">{{ title }}{% if key == "due" %} ({{ due_count }}){% endif %}</a>{% endif %}{% if not loop.last %} · {% endif %}
-  {% endfor %}
-</p>
+{# The current tab gets href="#": it is not a link to itself (tests rely on that). The counter stays plain text in the label. #}
+{% set tab_items = [] %}
+{% for key, (title, _fixed) in tabs.items() %}
+{% set _ = tab_items.append((key, title ~ ((" (" ~ due_count ~ ")") if key == "due" else ""), "#" if key == tab else tab_urls[key], none)) %}
+{% endfor %}
+{{ ui.tabs(tab_items, tab) }}
 
 {% if tab == "rating" %}
+{% set shown = ratings|selectattr("shown")|list %}
+{% if shown|length > 1 %}
+{% set best_brier = shown|map(attribute="brier")|min %}
+{% set best_smoothed = shown|map(attribute="smoothed")|min %}
+{% set best_hit = shown|map(attribute="hit_share")|max %}
+{% endif %}
+<div class="table-wrap">
 <table>
   <thead>
     <tr>
@@ -23,11 +32,11 @@
       <td><a href="/channels/{{ r.channel_id }}">{% if r.username %}@{{ r.username }}{% else %}канал {{ r.channel_id }}{% endif %}</a></td>
       <td class="num">{{ r.n }}</td>
       {% if r.shown %}
-      <td class="num">{{ "%.3f"|format(r.brier) }}</td>
-      <td class="num">{{ "%.3f"|format(r.smoothed) }}</td>
-      <td class="num">{{ (r.hit_share * 100)|round|int }}%</td>
+      <td class="num">{% if r.brier == best_brier %}<strong class="best">{{ "%.3f"|format(r.brier) }}</strong>{% else %}{{ "%.3f"|format(r.brier) }}{% endif %}</td>
+      <td class="num">{% if r.smoothed == best_smoothed %}<strong class="best">{{ "%.3f"|format(r.smoothed) }}</strong>{% else %}{{ "%.3f"|format(r.smoothed) }}{% endif %}</td>
+      <td class="num">{% if r.hit_share == best_hit %}<strong class="best">{{ (r.hit_share * 100)|round|int }}%</strong>{% else %}{{ (r.hit_share * 100)|round|int }}%{% endif %}</td>
       {% else %}
-      <td class="num hint" colspan="3">мало данных (n &lt; {{ min_rated }})</td>
+      <td class="num" colspan="3">{{ ui.badge("мало данных (n < " ~ min_rated ~ ")", "muted") }}</td>
       {% endif %}
     </tr>
   {% else %}
@@ -35,9 +44,10 @@
   {% endfor %}
   </tbody>
 </table>
+</div>
 <p class="hint">Точность высказанных прогнозов, а не предсказательная сила. Brier: чем меньше, тем точнее. Сглаженный — Brier, подтянутый к среднему по каналам.</p>
 {% else %}
-<form method="get" action="/forecasts" class="filters">
+<form method="get" action="/forecasts" class="toolbar">
   <input type="hidden" name="tab" value="{{ tab }}">
   <label>Канал
     <select name="channel_id">
@@ -67,6 +77,7 @@
 {% endif %}
 <p class="hint">Найдено: {{ total }}</p>
 
+<div class="table-wrap">
 <table>
   <thead>
     <tr>
@@ -82,6 +93,7 @@
   {% endfor %}
   </tbody>
 </table>
+</div>
 
 <p class="pager">
   {% if prev_url %}<a href="{{ prev_url }}">← назад</a>{% endif %}

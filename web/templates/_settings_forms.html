@@ -7,7 +7,7 @@
   <form method="post" action="{{ action }}" class="stack"
         hx-post="{{ action }}" hx-target="#sec-{{ name }}" hx-swap="outerHTML">
     {{ caller() }}
-    <button type="submit">Сохранить</button>
+    <button type="submit" class="primary">Сохранить</button>
   </form>
   {% if hint %}<p class="hint">{{ hint }}</p>{% endif %}
 </section>
@@ -52,6 +52,7 @@
 {% endcall %}
 {% elif name == "confidence" %}
 {% call frame("confidence", "Шкала уверенности", s, "/settings/confidence", "Вероятность от 0 до 1; с ростом уровня она не должна убывать. По ней код считает вероятность прогноза; оговорки — подсказка для модели, здесь не редактируются.") %}
+  <div class="table-wrap">
   <table>
     <thead><tr><th>Уровень</th><th>Оговорки</th><th>Вероятность</th></tr></thead>
     <tbody>
@@ -64,6 +65,7 @@
     {% endfor %}
     </tbody>
   </table>
+  </div>
 {% endcall %}
 {% elif name == "roles" %}
 {% call frame("roles", "Роли каналов", s, "/settings/roles", "По одной роли в строке. Каналам, у которых уже стоит убранная роль, она остаётся.") %}

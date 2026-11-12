@@ -19,25 +19,32 @@
 
 {% if view == "form" %}
 <div id="digest-trial">
-  <p class="meta">Версия прогоняется по входу последней сводки без сохранения: в базу ничего не
-    пишется (кроме учёта расхода), это платный вызов DeepSeek.</p>
-  {% if last_digest is none %}
-  <p class="meta">Сводок ещё нет.</p>
-  {% else %}
-  <form hx-post="/prompts/{{ prompt.id }}/trial/digest" hx-target="#digest-trial-result" hx-swap="innerHTML"
-        hx-indicator="#digest-trial-wait" hx-disabled-elt="find button">
-    <button type="submit">Запустить (≈ {{ estimate|usd }}, {{ n_posts_text }})</button>
-    <span id="digest-trial-wait" class="htmx-indicator">идёт прогон…</span>
-  </form>
-  {% endif %}
+  <div class="card-body">
+    <p class="meta">Версия прогоняется по входу последней сводки без сохранения: в базу ничего не
+      пишется (кроме учёта расхода), это платный вызов DeepSeek.</p>
+    {% if last_digest is none %}
+    <p class="meta">Сводок ещё нет.</p>
+    {% else %}
+    <form hx-post="/prompts/{{ prompt.id }}/trial/digest" hx-target="#digest-trial-result" hx-swap="innerHTML"
+          hx-indicator="#digest-trial-wait" hx-disabled-elt="find button" class="filters">
+      <button type="submit" class="paid">Запустить (≈ {{ estimate|usd }}, {{ n_posts_text }})</button>
+      <span id="digest-trial-wait" class="htmx-indicator">идёт прогон…</span>
+    </form>
+    {% endif %}
+  </div>
   <div id="digest-trial-result"></div>
 </div>
 {% else %}
 {% if error %}
-<p class="status fail">{{ error }}</p>
+<div class="card-body">
+  <p class="status fail">{{ error }}</p>
+</div>
 {% else %}
-<p class="meta">Цена прогона: <b>{{ cost|usd }}</b> · постов на входе: {{ input_posts }}
-  · в базу ничего не записано</p>
+<div class="card-body">
+  <p class="meta">Цена прогона: <b>{{ cost|usd }}</b> · постов на входе: {{ input_posts }}
+    · в базу ничего не записано</p>
+</div>
+<div class="table-wrap">
 <table>
   <thead><tr>
     <th>Сюжеты сводки от {{ last_digest.created_at|local_dt }}</th>
@@ -50,5 +57,6 @@
     </tr>
   </tbody>
 </table>
+</div>
 {% endif %}
 {% endif %}

@@ -1,57 +1,75 @@
 {% extends "base.html" %}
+{% import "_ui.html" as ui %}
 {% block title %}{{ m.name }} — Метрики — geo-analytics{% endblock %}
 {% block content %}
-<p><a href="/metrics">← Метрики</a></p>
-<h1>{{ m.name }}</h1>
-<p>
-  Код: <code>{{ m.code }}</code> · тип: {{ type_labels.get(m.type, m.type) }} ·
-  статус: {{ status_labels.get(m.status, m.status) }} · версия {{ m.version }} ·
-  где считается: {{ where }} · группа: {{ m.group_name or "без группы" }}
-</p>
-<p><a href="/metrics/{{ m.id }}/edit">Изменить</a></p>
+{% set head_sub %}{{ ui.badge(type_labels.get(m.type, m.type), "info") }} {{ ui.status_badge(m.status, status_labels.get(m.status, m.status)) }} версия {{ m.version }}{% endset %}
+{% call ui.page_header(m.name, sub=head_sub, crumbs=[("Метрики", "/metrics")]) %}<a class="button" href="/metrics/{{ m.id }}/edit">Изменить</a>{% endcall %}
 
-<h2>Инструкция</h2>
-<p style="white-space: pre-wrap">{{ m.instruction }}</p>
-<p>Параметры: <code>{{ params_json }}</code></p>
+<section class="card">
+  <div class="card-header"><h2>Инструкция</h2></div>
+  <div class="card-body">
+    <dl class="info">
+      <dt>Код</dt><dd><code>{{ m.code }}</code></dd>
+      <dt>Тип</dt><dd>{{ type_labels.get(m.type, m.type) }}</dd>
+      <dt>Статус</dt><dd>{{ status_labels.get(m.status, m.status) }}</dd>
+      <dt>Версия</dt><dd>{{ m.version }}</dd>
+      <dt>Где считается</dt><dd>{{ where }}</dd>
+      <dt>Группа</dt><dd>{{ m.group_name or "без группы" }}</dd>
+    </dl>
+    <p class="text">{{ m.instruction }}</p>
+    <p class="meta">Параметры: <code>{{ params_json }}</code></p>
+  </div>
+</section>
 
-<h2 id="compare">Сравнение каналов</h2>
+<section class="card">
+  <div class="card-header"><h2 id="compare">Сравнение каналов</h2></div>
 {% if compare_text %}
-<p>Свободный текст не сравнивается: для него нет осмысленного среднего.</p>
+  <div class="card-body">
+    <p>Свободный текст не сравнивается: для него нет осмысленного среднего.</p>
+  </div>
 {% else %}
-<form method="get" action="/metrics/{{ m.id }}#compare" class="filters">
-  <label>с <input type="date" name="date_from" value="{{ compare_from }}"></label>
-  <label>по <input type="date" name="date_to" value="{{ compare_to }}"></label>
-  <button type="submit">Показать</button>
-  <a href="/metrics/{{ m.id }}#compare">Весь период</a>
-</form>
-<p class="hint">Текущая версия метрики ({{ m.version }}); посты по дате публикации (UTC).</p>
-{% if compare_error %}
-<p class="status fail">{{ compare_error }}</p>
-{% elif compare_rows %}
-<table>
-  <thead>
-    <tr><th>Канал</th><th class="num">Постов</th><th>Значение</th></tr>
-  </thead>
-  <tbody>
-  {% for r in compare_rows %}
-    <tr>
-      <td><a href="/channels/{{ r.channel_id }}">{{ r.name }}</a></td>
-      <td class="num">{{ r.posts }}</td>
-      <td>{{ r.text }}</td>
-    </tr>
-  {% endfor %}
-  </tbody>
-</table>
-<div id="compare-chart" style="width: 100%; height: {{ 120 + compare_rows|length * 36 }}px"></div>
+  <div class="card-body">
+    <form method="get" action="/metrics/{{ m.id }}#compare" class="filters">
+      <label>с <input type="date" name="date_from" value="{{ compare_from }}"></label>
+      <label>по <input type="date" name="date_to" value="{{ compare_to }}"></label>
+      <button type="submit">Показать</button>
+      <a href="/metrics/{{ m.id }}#compare">Весь период</a>
+    </form>
+    <p class="hint">Текущая версия метрики ({{ m.version }}); посты по дате публикации (UTC).</p>
+    {% if compare_error %}
+    <p class="status fail">{{ compare_error }}</p>
+    {% elif not compare_rows %}
+    {{ ui.empty("Нет значений за период.") }}
+    {% endif %}
+  </div>
+  {% if not compare_error and compare_rows %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Канал</th><th class="num">Постов</th><th>Значение</th></tr>
+      </thead>
+      <tbody>
+      {% for r in compare_rows %}
+        <tr>
+          <td><a href="/channels/{{ r.channel_id }}">{{ r.name }}</a></td>
+          <td class="num">{{ r.posts }}</td>
+          <td>{{ r.text }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="card-body">
+    <div id="compare-chart" class="chart" data-height="{{ 120 + compare_rows|length * 36 }}"></div>
+  </div>
 <script src="/static/echarts.min.js"></script>
 <script>
-  (function () {
+  document.addEventListener("DOMContentLoaded", function () {
     var c = {{ compare_chart|tojson }};
-    var chart = echarts.init(document.getElementById("compare-chart"));
     var yAxis = { type: "value", name: c.unit };
     if (c.type === "scale") { yAxis.min = c.params.min; yAxis.max = c.params.max; }
     if (c.type === "boolean" || c.type === "choice") { yAxis.max = 100; }
-    chart.setOption({
+    gaChart(document.getElementById("compare-chart"), {
       tooltip: {
         trigger: "axis",
         formatter: function (items) {
@@ -70,37 +88,43 @@
         return item;
       })
     });
-    window.addEventListener("resize", function () { chart.resize(); });
-  })();
+  });
 </script>
-{% else %}
-<p>Нет значений за период.</p>
+  {% endif %}
 {% endif %}
-{% endif %}
+</section>
 
-<h2>Версии</h2>
-<table>
-  <thead>
-    <tr><th class="num">Версия</th><th>Изменена</th><th>Тип</th><th>Параметры</th><th>Инструкция</th></tr>
-  </thead>
-  <tbody>
-  {% for v in versions %}
-    <tr>
-      <td class="num">{{ v.version }}{% if v.current %} (текущая){% endif %}</td>
-      <td>{{ v.changed_at|local_dt }}</td>
-      <td>{{ type_labels.get(v.type, v.type) }}</td>
-      <td><code>{{ v.params|tojson }}</code></td>
-      <td style="white-space: pre-wrap">{{ v.instruction }}</td>
-    </tr>
-  {% endfor %}
-  </tbody>
-</table>
+<section class="card">
+  <div class="card-header"><h2>Версии</h2></div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th class="num">Версия</th><th>Изменена</th><th>Тип</th><th>Параметры</th><th>Инструкция</th></tr>
+      </thead>
+      <tbody>
+      {% for v in versions %}
+        <tr>
+          <td class="num">{{ v.version }}{% if v.current %} (текущая){% endif %}</td>
+          <td>{{ v.changed_at|local_dt }}</td>
+          <td>{{ type_labels.get(v.type, v.type) }}</td>
+          <td><code>{{ v.params|tojson }}</code></td>
+          <td class="text">{{ v.instruction }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
 
 {% if m.status == "active" %}
-<h2 id="runs">Посчитать для истории</h2>
+<section class="card">
+  <div class="card-header"><h2 id="runs">Посчитать для истории</h2></div>
 {% include "_metric_runs.html" %}
+</section>
 {% endif %}
 
-<h2>Пробный прогон</h2>
+<section class="card">
+  <div class="card-header"><h2>Пробный прогон</h2></div>
 {% include "_metric_trial.html" %}
+</section>
 {% endblock %}

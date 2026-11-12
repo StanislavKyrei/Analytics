@@ -1,75 +1,97 @@
+{% import "_ui.html" as ui %}
 <h2>Аккаунты Telegram</h2>
 {% if accounts %}
-<table>
-  <thead><tr><th>Подпись</th><th>Телефон</th><th>Аккаунт</th><th>Статус</th><th>Активный</th><th>Проверен (Тбилиси)</th><th>Ошибка</th><th>Секреты</th><th></th></tr></thead>
-  <tbody>
+<div class="grid-2 accounts">
   {% for a in accounts %}
-    <tr>
-      <td>{{ a.title }}</td>
-      <td>{{ a.phone }}</td>
-      <td>{{ a.me or "—" }}</td>
-      <td>{{ a.status }}</td>
-      <td>{{ "да" if a.is_active else "нет" }}</td>
-      <td>{{ a.last_check_at|local_dt }}</td>
-      <td>{{ a.last_error or "—" }}</td>
-      <td>{% if a.unreadable %}секрет не читается — введите заново{% else %}{{ "сессия задана" if a.session_set else "сессии нет" }}{% endif %}</td>
-      <td>
-        {% if a.can_activate and not a.is_active %}
-        <form class="inline" hx-post="/dev/accounts/{{ a.id }}/activate" hx-target="#account-result" hx-swap="innerHTML"
-              hx-confirm="Сделать аккаунт «{{ a.title }}» активным? Воркер переключится со следующего тика."
-              method="post" action="/dev/accounts/{{ a.id }}/activate">
-          <button type="submit">Сделать активным</button>
+  {# the view carries the status label only, so the tone code is derived from the flags #}
+  {% if a.can_activate %}{% set status_code = "authorized" %}
+  {% elif not a.can_disable %}{% set status_code = "disabled" %}
+  {% elif a.login_step == "code" %}{% set status_code = "code_sent" %}
+  {% elif a.login_step == "password" %}{% set status_code = "password_needed" %}
+  {% else %}{% set status_code = "new" %}{% endif %}
+  <div class="card">
+    <div class="card-header">
+      <h3>{{ a.title }}</h3>
+      <div>
+        {{ ui.status_badge(status_code, a.status) }}
+        {% if a.is_active %}{{ ui.badge("активный", "ok") }}{% endif %}
+      </div>
+    </div>
+    <div class="card-body">
+      <dl class="info">
+        <dt>Телефон</dt><dd>{{ a.phone }}</dd>
+        <dt>Аккаунт</dt><dd>{{ a.me or "—" }}</dd>
+        <dt>Проверен (Тбилиси)</dt><dd>{{ a.last_check_at|local_dt }}</dd>
+        {% if a.last_error %}<dt>Ошибка</dt><dd>{{ ui.badge("ошибка", "fail") }} {{ a.last_error }}</dd>{% endif %}
+        <dt>Секреты</dt>
+        <dd>
+          {% if a.unreadable %}{{ ui.badge("секрет не читается — введите заново", "fail") }}
+          {% elif a.session_set %}{{ ui.badge("сессия задана", "ok") }}
+          {% else %}{{ ui.badge("сессии нет", "muted") }}{% endif %}
+        </dd>
+      </dl>
+    </div>
+    <div class="card-footer">
+      {% if a.can_activate and not a.is_active %}
+      <form class="inline" hx-post="/dev/accounts/{{ a.id }}/activate" hx-target="#account-result" hx-swap="innerHTML"
+            hx-confirm="Сделать аккаунт «{{ a.title }}» активным? Воркер переключится со следующего тика."
+            method="post" action="/dev/accounts/{{ a.id }}/activate">
+        <button type="submit">Сделать активным</button>
+      </form>
+      {% endif %}
+      {% if not a.is_active %}
+      <div id="login-{{ a.id }}">
+        {% set account_id = a.id %}{% set step = a.login_step %}{% set error = None %}
+        {% include "_dev_login.html" %}
+      </div>
+      {% endif %}
+      {% if a.can_disable %}
+      <form class="inline" hx-post="/dev/accounts/{{ a.id }}/disable" hx-target="#account-result" hx-swap="innerHTML"
+            hx-confirm="Отключить аккаунт «{{ a.title }}»? Сбор из Telegram остановится."
+            method="post" action="/dev/accounts/{{ a.id }}/disable">
+        <button type="submit" class="danger">Отключить</button>
+      </form>
+      {% endif %}
+      {% if not a.is_active %}
+      <form class="inline" hx-post="/dev/accounts/{{ a.id }}/delete" hx-target="#account-result" hx-swap="innerHTML"
+            hx-confirm="Удалить аккаунт «{{ a.title }}» вместе с сессией?"
+            method="post" action="/dev/accounts/{{ a.id }}/delete">
+        <button type="submit" class="danger">Удалить</button>
+      </form>
+      {% endif %}
+      <details>
+        <summary>Изменить</summary>
+        <form class="stack" hx-post="/dev/accounts/{{ a.id }}" hx-target="#account-result" hx-swap="innerHTML"
+              hx-disabled-elt="find button" method="post" action="/dev/accounts/{{ a.id }}">
+          <label>Подпись <input type="text" name="title" value="{{ a.title }}" required maxlength="100"></label>
+          <label>api_id <input type="text" name="api_id" value="{{ a.api_id }}" inputmode="numeric" required></label>
+          <label>api_hash <input type="password" name="api_hash" autocomplete="off"
+                 placeholder="{{ 'задан — введите новый, чтобы заменить' if a.api_hash_set else 'не задан' }}"></label>
+          <label>Телефон <input type="text" name="phone" autocomplete="off"
+                 placeholder="{{ a.phone if a.phone_set else '+995…' }}"></label>
+          <button type="submit">Сохранить</button>
+          <span class="hint">Смена api_id, api_hash или телефона сбрасывает сессию: потребуется новый вход. Пустые поля не меняются. У активного аккаунта можно менять только подпись.</span>
         </form>
-        {% endif %}
-        {% if a.can_disable %}
-        <form class="inline" hx-post="/dev/accounts/{{ a.id }}/disable" hx-target="#account-result" hx-swap="innerHTML"
-              hx-confirm="Отключить аккаунт «{{ a.title }}»? Сбор из Telegram остановится."
-              method="post" action="/dev/accounts/{{ a.id }}/disable">
-          <button type="submit">Отключить</button>
-        </form>
-        {% endif %}
-        {% if not a.is_active %}
-        <div id="login-{{ a.id }}">
-          {% set account_id = a.id %}{% set step = a.login_step %}{% set error = None %}
-          {% include "_dev_login.html" %}
-        </div>
-        <form class="inline" hx-post="/dev/accounts/{{ a.id }}/delete" hx-target="#account-result" hx-swap="innerHTML"
-              hx-confirm="Удалить аккаунт «{{ a.title }}» вместе с сессией?"
-              method="post" action="/dev/accounts/{{ a.id }}/delete">
-          <button type="submit">Удалить</button>
-        </form>
-        {% endif %}
-        <details>
-          <summary>Изменить</summary>
-          <form class="stack" hx-post="/dev/accounts/{{ a.id }}" hx-target="#account-result" hx-swap="innerHTML"
-                hx-disabled-elt="find button" method="post" action="/dev/accounts/{{ a.id }}">
-            <label>Подпись <input type="text" name="title" value="{{ a.title }}" required maxlength="100"></label>
-            <label>api_id <input type="text" name="api_id" value="{{ a.api_id }}" inputmode="numeric" required></label>
-            <label>api_hash <input type="password" name="api_hash" autocomplete="off"
-                   placeholder="{{ 'задан — введите новый, чтобы заменить' if a.api_hash_set else 'не задан' }}"></label>
-            <label>Телефон <input type="text" name="phone" autocomplete="off"
-                   placeholder="{{ a.phone if a.phone_set else '+995…' }}"></label>
-            <button type="submit">Сохранить</button>
-            <span class="hint">Смена api_id, api_hash или телефона сбрасывает сессию: потребуется новый вход. Пустые поля не меняются. У активного аккаунта можно менять только подпись.</span>
-          </form>
-        </details>
-      </td>
-    </tr>
+      </details>
+    </div>
+  </div>
   {% endfor %}
-  </tbody>
-</table>
+</div>
 {% if accounts_more %}<p class="meta">Показаны первые {{ limit }}.</p>{% endif %}
 {% else %}
 <p>Аккаунтов нет.</p>
 {% endif %}
 
-<form class="stack" hx-post="/dev/accounts" hx-target="#account-result" hx-swap="innerHTML"
-      hx-disabled-elt="find button" method="post" action="/dev/accounts">
-  <label>Подпись <input type="text" name="title" required maxlength="100"></label>
-  <label>api_id <input type="text" name="api_id" inputmode="numeric" required></label>
-  <label>api_hash <input type="password" name="api_hash" required autocomplete="off"></label>
-  <label>Телефон <input type="text" name="phone" autocomplete="off" placeholder="+995…"></label>
-  <button type="submit">Добавить аккаунт</button>
-  <span class="hint">api_id и api_hash берутся на my.telegram.org; api_hash сохраняется зашифрованным и больше не показывается. Новый аккаунт не активен: сначала в него нужно войти.</span>
-</form>
+<details>
+  <summary>＋ Добавить аккаунт</summary>
+  <form class="stack" hx-post="/dev/accounts" hx-target="#account-result" hx-swap="innerHTML"
+        hx-disabled-elt="find button" method="post" action="/dev/accounts">
+    <label>Подпись <input type="text" name="title" required maxlength="100"></label>
+    <label>api_id <input type="text" name="api_id" inputmode="numeric" required></label>
+    <label>api_hash <input type="password" name="api_hash" required autocomplete="off"></label>
+    <label>Телефон <input type="text" name="phone" autocomplete="off" placeholder="+995…"></label>
+    <button type="submit" class="primary">Добавить аккаунт</button>
+    <span class="hint">api_id и api_hash берутся на my.telegram.org; api_hash сохраняется зашифрованным и больше не показывается. Новый аккаунт не активен: сначала в него нужно войти.</span>
+  </form>
+</details>
 <div id="account-result"></div>

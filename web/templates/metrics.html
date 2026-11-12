@@ -1,27 +1,31 @@
 {% extends "base.html" %}
+{% import "_ui.html" as ui %}
 {% block title %}Метрики — geo-analytics{% endblock %}
 {% block content %}
-<h1>Метрики</h1>
-<p><a href="/metrics/new">Новая метрика</a></p>
+{% call ui.page_header("Метрики") %}<a class="button primary" href="/metrics/new">Новая метрика</a>{% endcall %}
 
 {% for group, items in groups %}
-<h2>{{ group }}</h2>
-<table>
-  <thead>
-    <tr>
-      <th>Название</th><th>Код</th><th>Тип</th><th>Статус</th>
-      <th class="num">Версия</th><th>Где считается</th><th></th>
-    </tr>
-  </thead>
-  <tbody>
-  {% for m in items %}
-    {% set where = scope_label(m.applies_to) %}
-    {% include "_metric_row.html" %}
-  {% endfor %}
-  </tbody>
-</table>
+<section class="card">
+  <div class="card-header"><h2>{{ group }}</h2></div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Название</th><th>Код</th><th>Тип</th><th>Статус</th>
+          <th class="num">Версия</th><th>Где считается</th><th></th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for m in items %}
+        {% set where = scope_label(m.applies_to) %}
+        {% include "_metric_row.html" %}
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
 {% else %}
-<p>Метрик пока нет. Создайте первую.</p>
+{% call ui.empty("Метрик пока нет. Создайте первую.") %}<a class="button primary" href="/metrics/new">Новая метрика</a>{% endcall %}
 {% endfor %}
 <p class="hint">Включённая метрика попадает в разбор новых постов тех каналов, где она считается. Черновик и выключенная метрика не считаются.</p>
 {% endblock %}

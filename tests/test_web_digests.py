@@ -207,8 +207,8 @@ def test_menu_item_is_active_on_digest_pages(client, db):
     digest = make_digest(db)
     for path in ("/", "/digests", f"/digests/{digest.id}"):
         text = client.get(path).text
-        assert '<a href="/" class="active">Сводка</a>' in text
-    assert '<a href="/" class="active">' not in client.get("/channels").text
+        assert '<a href="/" class="active" aria-current="page">Сводка</a>' in text
+    assert '<a href="/" class="active"' not in client.get("/channels").text
 
 
 # --- story_views ---

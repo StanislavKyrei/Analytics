@@ -4,9 +4,9 @@
 
 ## Точки входа
 - `web/app.py`: `app`, `lifespan`; подключает роутеры из `web/routes/` и `/static`. При старте делает только `sync_prompts_at_startup` (`core/prompts.py`): загрузка `prompts/*` в таблицу, ошибка логируется и приложение не останавливает.
-- `web/templating.py`: единственный `templates` (`Jinja2Templates`), фильтры `local_dt`, `clip`, `usd`, `metric_value`, глобалы `menu`, `status_label`, `budget_banner`, `worker_banner`.
+- `web/templating.py`: единственный `templates` (`Jinja2Templates`), фильтры `local_dt`, `clip`, `usd`, `metric_value`, глобалы `menu`, `menu_groups` (группы сайдбара: `MENU_GROUPS` + названия из `MENU`), `status_label`, `status_tone` (тон бейджа по `STATUS_TONES`, неизвестный -> `muted`), `nav_counts()` (`{"/channels", "/forecasts", "/drafts"}` -> число для бейджей сайдбара), `budget_meter()` (`{"spent", "limit", "share"}`), `budget_banner(meter=None)` (с `meter` не ходит в базу), `worker_banner`.
 - `web/deps.py`: `SessionDep`, `SettingsDep`, `LlmDep` (`get_llm` -> `call_llm`), `SenderDep` (`get_sender` -> `core.bot.send_message`; в `publish` зовётся с `token=` бота цели), `BotApiDep` (`get_bot_api` -> модуль `core.bot`: `get_me`, `get_chat`, `get_chat_member`, `send_message`, `check_publish_target`), `TgLoginDep` (`get_tg_login` -> модуль `core.collector.telegram`: `send_code`, `sign_in_code`, `sign_in_password`; Telethon подгружается при первом вызове). Тесты подменяют их через `app.dependency_overrides` фейками (`SimpleNamespace`).
-- `web/routes/*.py`: по роутеру на раздел (`pages` — `/health` и заглушки). `web/templates/base.html` — каркас и баннеры; `_*.html` — частичные шаблоны, которые роуты отдают на HTMX-запрос; `web/static/` — `htmx.min.js`, `echarts.min.js`, `style.css`.
+- `web/routes/*.py`: по роутеру на раздел (`pages` — `/health` и заглушки). `web/templates/base.html` — каркас и баннеры; `_*.html` — частичные шаблоны, которые роуты отдают на HTMX-запрос; `web/static/` — `htmx.min.js`, `echarts.min.js`, `style.css`, `app.js` (ванильный JS: кнопка меню `.menu-toggle`, копирование `[data-copy="#id"]`, `window.gaChart(el, option)` для графиков ECharts с цветами из CSS-переменных, подсветка вкладок-якорей; грузится в `base.html` с `defer`, поэтому инлайн-скрипт графика ждёт `DOMContentLoaded`).
 
 ## Инварианты
 - Свой `Jinja2Templates` не создавать: только `from web.templating import templates` (иначе пропадут фильтры, меню и баннеры).
@@ -17,18 +17,41 @@
 - Раздел `/dev` (`web/routes/dev.py`, `dev.html`): секреты (api_hash, сессия, токены, состояние входа) в шаблоны не попадают — только «задан/не задан», `@username`, `me`, маска телефона. «Секрет не читается» определяется пробной расшифровкой (`SecretUnreadable`), результат выбрасывается. Таблицы — не больше 50 строк без перехода по страницам, при переполнении подпись «Показаны первые 50».
 - Таблицы и ленты — по 50 строк (`PAGE_SIZE` в `channels`, `digests`, `drafts`; `DEFAULT_PAGE_SIZE` в `core/forecasts.py`; `CALLS_LIMIT` в `settings`) с переходом по страницам.
 - JS — только локальные файлы из `web/static/`, внешних CDN нет. `*.min.js` не читать и не править.
+- `app.js` — только удобства (меню на узком экране, копирование, графики, подсветка вкладок), без запросов к серверу (их делает HTMX). Все страницы и действия обязаны работать без него; класс `js` на `<html>` ставит сам `app.js`, CSS узкого экрана опирается на него.
 - Время в шаблонах — только через `local_dt` (UTC в базе, показ по `app_tz`); деньги — через `usd`.
 - Авторизации нет: админка рассчитана на локальный доступ (корневой `CLAUDE.md`, правило 9).
 
+## Интерфейс
+Постановка — `docs/requests/P6.md`, «Пункт 7»; вид страниц — только через `style.css` и макросы, логику не затрагивает.
+- **Токены** — `:root` в `web/static/style.css`: `--bg`, `--surface`, `--surface-2`, `--border`, `--text`, `--text-muted`, `--accent` (`-soft`, `-contrast`), `--ok`, `--warn`, `--fail`, `--info` (у каждого `-soft`), `--radius`, `--radius-sm`, `--space-1…6` (4/8/12/16/24/32px), `--font`, `--mono`, `--shadow-sm`, `--sidebar-w`. Тёмная тема — те же токены в `@media (prefers-color-scheme: dark)` (переключателя нет). Правило: цвета и отступы только через переменные, в шаблонах нет `style="` (страж в тестах); размер графика — `.chart` или `data-height="N"`, полоса бюджета — SVG с `width`/`x` в процентах.
+- **Компоненты CSS**:
+  - кнопки: любой `button` и `a.button` — вторичный стиль; модификаторы `.primary` (одно на экран), `.danger`, `.ghost`, `.ok`, `.paid` (платный вызов; цена в `span.price`);
+  - блоки: `.card` (`.card-header`, `.card-body`, `.card-footer`), `.page-header` (`.page-sub`, `.actions`, `.crumbs`), `.stats`/`.stat`, `.tabs`/`a.tab`/`.tab.current`, `.toolbar` (и `form.filters`), `.table-wrap`, `.empty`, `.steps`, `.pager`;
+  - статусы: `.badge` + тон `.tone-ok|warn|fail|info|accent|muted`; сообщения `p.status.ok|fail` (плашка), `span.status.*` (цвет текста), `.banner.warn|info`; `.meta`, `.hint`, `.text`; формы `form.stack` (`textarea.wide`);
+  - раскладки: `.layout` (сайдбар + контент), `.grid-2` (две колонки от 1100px; `.asym` — 2fr/1fr), `.aside-sticky`. Сайдбар на ширине < 900px — верхняя панель с `.menu-toggle`.
+- **Макросы `_ui.html`** (`{% import "_ui.html" as ui %}` в каждом шаблоне, включая частичные `_*.html`: их отдают отдельно, импорт из родителя не виден; макросам доступны только глобалы и фильтры, не `request`): `page_header(title, sub, crumbs)` с `caller()` для `.actions` (единственный `<h1>` страницы; `crumbs` — `(label, href)`), `badge(text, tone)`, `status_badge(status, label=None)`, `stat(label, value, hint)`, `empty(text)` с `caller()`, `tabs(items, current)` (`items` — `(key, label, href, count|None)`), `money(value)`, `steps(items, current)`. Новую разметку делать ими, а не копированием.
+- **Глобалы**: `menu_groups` (меню сайдбара), `status_tone(status)` (тон из `STATUS_TONES`; один тон на имя статуса во всех таблицах, неизвестный — `muted`), `nav_counts()` (бейджи сайдбара, показываются при `> 0`), `budget_meter()` (полоса бюджета). Новый статус — добавить в `STATUS_TONES`, иначе бейдж серый (страж: `test_every_status_has_a_tone`).
+- **`app.js`** — удобства, а не логика: меню, копирование, подсветка вкладок-якорей, `window.gaChart(el, option)` (ECharts с цветами из токенов, перерисовка при `resize` и смене темы). Инлайн-скрипт графика только передаёт данные и `option`, обёрнут в `DOMContentLoaded` (`app.js` грузится с `defer`).
+- **Всё работает без JS**: без `app.js` меню просто список сверху, форма «Добавить канал» — `details`, действия — обычные формы или HTMX; новое действие не должно зависеть от `app.js`.
+
 ## Ловушки
+- Разметка, на которую опираются тесты (менять только вместе с тестом):
+  - счётчиковые классы без добавочных на том же элементе: `article.post`, `tr.active-row`, `p.status.fail`, `td.num`, `th.num` (вид — через селекторы CSS); в `channels.html` строки тела — голый `<tr>`; в `metric.html`/`_metric_runs.html` ячейки значений — голый `<td>`;
+  - `<section id="sec-…">` в `_settings_forms.html` — без других атрибутов (карточный вид даёт `section[id^="sec-"]`);
+  - на странице сводки нет ссылок `href="/digests/`, кроме строк таблицы прошлых сводок (крошки ведут на `/`, оглавление — `#story-N`);
+  - на всегда видимые элементы `/dev` не вешать `hx-confirm` (на пустой странице подстроки быть не должно);
+  - цену на платных кнопках, где её проверяют тесты, оставлять сплошным текстом; `<button type="submit">Добавить</button>` в `_channel_review.html` — без `class`;
+  - `id` целей HTMX (`#posts`, `#preview`, `#action-result`, `#build-result`, `#channel-progress`, `#channel-profile`, `#channel-card`, `#channel-rating`) не переименовывать;
+  - в `draft.html` контекстная переменная `status_label` (строка) затеняет глобал: подпись в бейдж передавать явно — `ui.status_badge(draft.status, status_label)`.
+- Известная хрупкость: `account_views` (`routes/dev.py`) отдаёт в `status` подпись, а не код статуса, поэтому `_dev_accounts.html` считает код статуса по флагам (`can_activate`, `can_disable`, `login_step`) и только потом берёт тон через `status_badge`. Менять статусы аккаунтов — смотреть и шаблон.
 - Порт: `docker-compose.yml` публикует `127.0.0.1:8000:8000`, но внутри контейнера `uvicorn` слушает `0.0.0.0`. «Только 127.0.0.1» обеспечивает именно `ports:`; при правке compose не убирать `127.0.0.1:`.
 - `_roles` в `web/routes/channels.py` читает `roles` напрямую из модели `Setting`, минуя `get_setting` (известное нарушение, см. «Настройки» в ARCHITECTURE).
-- `budget_banner` и `worker_banner` ходят в базу на каждую страницу через `session_factory` и глотают ошибки (страница не должна падать). Тесты подменяют `web.templating.session_factory`.
+- `nav_counts`, `budget_meter`, `budget_banner` и `worker_banner` ходят в базу на каждую страницу через `session_factory` (у `budget_meter` и `budget_banner()` без аргумента — по одному походу; `budget_banner(meter)` из готового `meter` базу не трогает, в `base.html` его вызывают так) и глотают ошибки: `{}` или `None`, страница не должна падать. Тесты подменяют `web.templating.session_factory`.
 - Ответ HTMX на успешное действие — `HX-Redirect` (так в `digests`, `drafts`); обычная форма — `RedirectResponse(303)`. Ветка выбирается по заголовку `HX-Request`.
 - Большие файлы: `web/routes/channels.py`, `metrics.py`, `prompts.py` — читать через `grep -n` и диапазоны.
 
 ## Как проверить
-- Файлы: `tests/test_health.py` (`/health`, меню, локальный `htmx.min.js`), `tests/test_web_channels.py`, `test_web_dev.py`, `test_web_digests.py`, `test_web_drafts.py`, `test_web_forecasts.py`, `test_web_metrics.py`, `test_web_posts.py`, `test_web_prompts.py`, `test_web_settings.py`. Команды — в корневом `CLAUDE.md`, «Команды».
+- Файлы: `tests/test_health.py` (`/health`, меню, локальный `htmx.min.js`), `tests/test_web_channels.py`, `test_web_dev.py`, `test_web_digests.py`, `test_web_drafts.py`, `test_web_forecasts.py`, `test_web_metrics.py`, `test_web_posts.py`, `test_web_prompts.py`, `test_web_settings.py`; `tests/test_web_ui.py` — каркас: макросы `_ui.html`, `status_tone`/`menu_groups`, `nav_counts`/`budget_meter` (в т. ч. при сбое базы), дымовой тест всех страниц меню и страниц-деталей, стражи (нет `style="` в шаблонах, `<h1>` только в `_ui.html`, таблицы в `.table-wrap`, «←» только в пагинации), `app.js` отдаётся и подключён с `defer`. Новая страница — добавить в дымовой тест. Команды — в корневом `CLAUDE.md`, «Команды».
 - Тесты используют `TestClient` на реальной базе; DeepSeek, Bot API и вход в Telegram подменяются через `app.dependency_overrides[get_llm]`, `[get_sender]`, `[get_bot_api]`, `[get_tg_login]`, сессия — `[get_session]`.
 - Новый платный роут: добавить тест на отказ бюджета (400, откат, ничего не сохранено).
 

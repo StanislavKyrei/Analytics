@@ -44,7 +44,7 @@ core/                     общий Python-пакет
   bot.py                  Bot API: отправка сообщений, getMe/getChat/getChatMember, проверка канала публикации
   alerts.py               срочные уведомления: события (evaluate), тексты, антиспам и отправка (check_and_send)
 web/                      админка → свой CLAUDE.md
-  app.py routes/ templates/ static/   приложение; роуты (routes/dev.py — раздел «Разработчик»: аккаунты, боты, каналы, маршруты); шаблоны (_*.html — части для HTMX); CSS, htmx, echarts
+  app.py routes/ templates/ static/   приложение; роуты (routes/dev.py — раздел «Разработчик»: аккаунты, боты, каналы, маршруты); шаблоны (_*.html — части для HTMX; _ui.html — макросы интерфейса); CSS, app.js, htmx, echarts
   templating.py           единое окружение Jinja2: фильтры, глобалы, баннер бюджета
 worker/main.py            цикл воркера: тик раз в минуту
 mcp_server/               MCP-сервер для Claude, только чтение → свой CLAUDE.md

@@ -4,7 +4,10 @@
       "Read(./.env)",
       "Read(./secrets/**)",
       "Read(**/*.session)",
-      "Bash(git push *)"
+      "Bash(git push *)",
+      "Read(./web/static/*.min.js)",
+      "Bash(docker compose down -v*)",
+      "Bash(docker compose down --volumes*)"
     ]
   }
 }

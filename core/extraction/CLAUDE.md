@@ -1,0 +1,35 @@
+# core/extraction — извлечение из постов: пре-фильтр, сборка промпта, вызов LLM, проверка ответа и цитат, запись
+
+## Точки входа
+- `core/extraction/step.py`: `extraction_step(session, max_batches, llm)` — шаг воркера (`worker/main.py`, `EXTRACTION_BATCHES_PER_TICK`). Сначала поток `daily` (`is_backfill = false`), потом история (`backfill`), в обоих случаях новые посты первыми. `retry_errors` возвращает `error` в `new` (кнопка в `web/routes/channels.py`).
+- `core/extraction/run.py`: `extract_posts` — вызов LLM и разбор, в базу ничего не пишет; `save_results` — запись снимка, извлечений, прогнозов, значений метрик, статусов постов. Их же зовут `web/routes/posts.py` (повторное извлечение одного поста) и `web/routes/prompts.py` (пробный прогон).
+- `core/extraction/prefilter.py` (`skip_reason`), `build.py` (префикс, хеш, `build_user`), `schema.py` (`parse_batch`, `clean_post`, `schema_description`), `quotes.py` (`annotate_quotes`).
+
+## Инварианты
+- Конвейер: `skip_reason` → `build_prefix` + `build_user` → `extract_posts` → `parse_batch` → `annotate_quotes` → `save_results`. Пачка — до `BATCH_SIZE` постов одного канала и одного приоритета; метрики берутся по каналу первого поста (`metrics_for_posts`).
+- Пре-фильтр работает лениво при сборе пачки (`_take_batch`): отсеянный пост сразу `skipped`, LLM не вызывается; пачка добирается следующими постами.
+- Префикс (`build_prefix`) идёт как `system`, посты — как `user`, и для одинаковых аргументов префикс побайтово тот же: DeepSeek кэширует по префиксу. Любое переменное содержимое в префиксе ломает кэш и меняет хеш. Описание схемы входит в хеш: `test_schema_description_hash_unchanged` падает при его правке — это намеренный сигнал, что хеши всех будущих извлечений сменятся.
+- Снимок (`save_snapshot`, хеш sha256) и модель пишутся у каждого извлечения (правило 7). Снимок сохраняется в `save_results`, не в `extract_posts`: шлюз коммитит сессию после `llm_usage`, поэтому данные извлечения нельзя менять до вызова LLM.
+- `is_current`: новое извлечение поста становится текущим, прежнее остаётся с `is_current = false` вместе со своими прогнозами; старое сначала сбрасывается (`uq_extractions_current` — не больше одного текущего на пост).
+- Проверка ответа мягкая: `clean_post` чинит и пишет предупреждения (в `data["warnings"]`), негодный элемент отбрасывается, а не валит пачку. `ExtractionSchemaError` — только при неверной общей структуре. Пост без годного элемента (`ParsedBatch.missing`) спрашивается ещё раз отдельной пачкой, не вернулся снова — `failed` → `posts.error` = `POST_NOT_RETURNED`.
+- Цитаты: `annotate_quotes` ставит `quote_ok` на каждый claim/event/number (нет цитаты → `False`). Прогнозы (`_forecast_rows` в `run.py`) создаются только для claim `kind = forecast` с `quote_ok`. Числа и события цитату проверяют, но в прогнозы не идут.
+- Значения метрик сохраняются только для кодов, которые были в префиксе (`batch.metrics`); при явном `metrics_block` (пробный прогон) значений нет.
+- Статусы постов и реакции на исключения шлюза — `docs/ARCHITECTURE.md`, «Статусы каналов и постов» и «Шлюз LLM». Здесь только деталь шага: при `LLMRejected` пачка делится `split_on_reject` пополам до одного поста, тот становится `error`, текст ответа API — в `posts.error` (до `ERROR_MAX_LEN`), остальные сохраняются по частям.
+
+## Ловушки
+- `ExtractionFailed` не делит пачку: `call` в `extraction_step` превращает его в результат, и все посты части получают `error` «Модель ответила неверно дважды». Делится только `LLMRejected`.
+- Пачка вместе со всеми половинами считается одной в лимите `max_batches`.
+- `error` посты сами не повторяются, только через `retry_errors` (и она чистит `posts.error`); `save_results` у `done` и `skipped` тоже обнуляет `posts.error`.
+- `quote_ok` — ключ внутри `extractions.data`, не колонка. Его читают `core/digest/input.py` и `core/drafts.py`: утверждение без `quote_ok is True` в сводку и черновик не попадает. Порог `QUOTE_THRESHOLD = 90` (`rapidfuzz.partial_ratio` по нормализованному тексту: регистр, ё/е, кавычки, тире, пробелы).
+- Прогноз без уверенности получает `FORECAST_DEFAULT_CONFIDENCE`; вероятность — `probability_for` по `confidence_scale` из настроек (`core/forecasts.py`); итоги прогнозов переносит `carry_outcomes` при повторном извлечении.
+- Стоимость пачки делится между постами поровну (`ExtractionItem.cost_usd`), платный неудачный вызов в стоимость не входит, но записан в `llm_usage`.
+- `core/profile/stats.py` повторно зовёт `skip_reason` для подсчёта рекламы: смена правил рекламы меняет и профиль.
+
+## Как проверить
+- `tests/test_prefilter.py`, `tests/test_extraction_build.py`, `tests/test_extraction_schema.py`, `tests/test_quotes.py`, `tests/test_extraction_step.py` (шаг, приоритеты, деление пачки, остановки), `tests/test_extraction_run.py` (запись, метрики, прогнозы; искать по `grep -n "def test_"`, целиком не читать). Команды — в корневом `CLAUDE.md`, «Команды».
+- DeepSeek в тестах — только подставной `llm`, реальных вызовов нет.
+
+## Связи
+- `core/llm_gateway/CLAUDE.md`: `call_llm`, исключения, `split_on_reject`; `core/db/CLAUDE.md`: `Extraction`, `Post`, индексы.
+- `core/prompts.py`: `active_prompt`, `save_snapshot`; `core/metrics/store.py`: `active_metrics_for`, `metrics_block`, `save_values`; `core/forecasts.py`: `probability_for`, `carry_outcomes`.
+- `docs/ARCHITECTURE.md`: «Промпты и снимки», «Метрики и версии», «Сводки, профиль, прогнозы, черновики».

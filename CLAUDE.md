@@ -17,36 +17,63 @@
 - Telethon (версия закреплена) — только в `core/collector`
 - LLM: DeepSeek через OpenAI-совместимый SDK — только через `core/llm_gateway`
 - Telegram Bot API — обычные HTTP-запросы через httpx, без библиотек ботов
-- Графики (позже) — ECharts тегом `<script>`
-- Запуск: docker compose. Разработка в Windows (Docker Desktop), репозиторий D:\Project\Analytics, секреты в `.env` в корне репозитория (вне git), файл сессии Telegram — в `secrets/` (вне git). make на хосте нет — команды из Makefile выполняются напрямую через docker compose
+- Графики — ECharts тегом `<script>` (`web/static/echarts.min.js`)
+- Запуск: docker compose. Разработка в Windows (Docker Desktop), репозиторий D:\Project\Analytics, секреты в `.env` в корне репозитория (вне git), файл сессии Telegram — в `secrets/` (вне git)
 
 ## Структура
 ```
-core/               общий Python-пакет
-  config.py         настройки (pydantic-settings)
-  db/               модели SQLAlchemy, сессия; миграции Alembic в migrations/
-  collector/        Telethon: разбор истории и опрос новых постов
-  llm_gateway/      DeepSeek: бюджет, учёт расхода, цены пик/вне пика, повторы
-  extraction/       базовое извлечение + метрики, сборка промпта, проверка цитат
-  metrics/          метрики: типы, валидация значений, пробный прогон
-  digest/           сводки и сюжеты
-  bot.py            отправка сообщений через Bot API
-web/                админка: app.py, routes/, templates/, static/
-worker/             main.py — цикл воркера
-mcp_server/         MCP-сервер для Claude (только чтение)
-prompts/            стартовые тексты промптов (при первом запуске загружаются в таблицу prompts)
-docs/spec/          спецификации — источник истины для задач
-docs/tasks/         задания для Claude Code
-tests/
+core/                     общий Python-пакет
+  config.py               настройки из окружения (pydantic-settings)
+  db/                     модели, сессия, миграции (db/migrations/versions/) → свой CLAUDE.md
+    settings.py           единственный доступ к таблице settings (ключ → JSON)
+  collector/              Telethon: история и опрос новых постов → свой CLAUDE.md
+  llm_gateway/            единственная точка вызова DeepSeek → свой CLAUDE.md
+    split.py errors.py stats.py   деление пачки; исключения; статистика расходов
+  extraction/             prefilter → сборка промпта → извлечение → цитаты → свой CLAUDE.md
+  metrics/                метрики: типы, версии, пробный прогон, пересчёт → свой CLAUDE.md
+  digest/                 сводки по расписанию и сюжеты → свой CLAUDE.md
+  profile/                быстрый анализ канала и профиль → свой CLAUDE.md
+  prompts.py              загрузка промптов из файлов, активная версия, снимки
+  forecasts.py            прогнозы: вероятности, исходы, рейтинг каналов
+  drafts.py               черновики постов для канала автора, одобрение, публикация
+  worker_status.py        блок «Состояние системы» (settings.worker_status)
+  bot.py                  отправка сообщений через Bot API
+web/                      админка → свой CLAUDE.md
+  app.py routes/ templates/ static/   приложение; роуты; шаблоны (_*.html — части для HTMX); CSS, htmx, echarts
+  templating.py           единое окружение Jinja2: фильтры, глобалы, баннер бюджета
+worker/main.py            цикл воркера: тик раз в минуту
+mcp_server/               MCP-сервер для Claude, только чтение → свой CLAUDE.md
+prompts/                  стартовые тексты промптов <kind>_v<N>.md → свой CLAUDE.md
+tests/                    pytest на реальном PostgreSQL → свой CLAUDE.md
+docs/                     ARCHITECTURE.md, CHECKLIST.md, spec/, requests/ (постановки)
+docs/tasks/               планы и STATUS.md; законченные планы — в docs/tasks/archive/
+.claude/                  агенты, команды /task и /auto, settings.json
 ```
+Корень: `Dockerfile`, `docker-compose.yml`, `Makefile`, `alembic.ini`, `pyproject.toml`, `.mcp.json`, `.env.example`.
+
+## Где что читать
+- `docs/ARCHITECTURE.md` — перед любой задачей, затрагивающей больше одного модуля: поток данных, статусы, тик воркера, шлюз LLM, настройки, миграции
+- `CLAUDE.md` папки подгружается сам, когда читаешь файлы из неё: там контракты и ловушки этого модуля
+- `docs/requests/<ID>.md` — постановка (что сделать); `docs/tasks/<ID>-*.md` — план; `docs/tasks/STATUS.md` — что уже сделано
+- `docs/CHECKLIST.md` — шаги автора с ключами (DeepSeek, Telegram, Bot API); `docs/spec/` — продуктовые постановки высокого уровня
+- Противоречие между постановкой, `docs/ARCHITECTURE.md` и кодом — раздел «Спецификации» ниже
+
+## Экономия контекста
+- Никогда не читай `web/static/*.min.js` (`htmx.min.js`, `echarts.min.js`) — это чужая сборка
+- Большие файлы не читай целиком: `grep -n` по имени функции или теста, затем чтение диапазона. Особенно `web/routes/channels.py`, `web/routes/metrics.py`, `web/routes/prompts.py`, `tests/test_web_channels.py`, `tests/test_web_prompts.py`, `tests/test_models.py`
+- Модели таблиц — `core/db/models.py`: ищи класс по имени, не читай весь файл
+- Старые планы в `docs/tasks/archive/` не читай без прямой ссылки
 
 ## Команды
-- `make up` / `make down` / `make logs`
-- `make test` — pytest
-- `make lint` — ruff check + ruff format --check
-- `make migrate` — alembic upgrade head (для ручного запуска: миграции применяются автоматически при старте web)
-- Роль `mcp_reader` создаётся при старте web; `MCP_DB_PASSWORD` необязателен (без него пароль выводится из `POSTGRES_PASSWORD`)
-- `make revision m="..."` — новая миграция
+make на хосте нет (Python тоже); `Makefile` — справка для Linux. Всё выполняется через docker compose.
+- Подъём и пересборка: `docker compose up -d --build`. Код запечён в образ: после любых правок на хосте пересобирай, иначе тесты гоняют старый код. Остановка: `docker compose down` (без `-v`); логи: `docker compose logs -f --tail=100`
+- Все тесты: `docker compose exec -T web pytest -q`; один файл или тест: `docker compose exec -T web pytest -q tests/test_x.py -k name`
+- Линтер: `docker compose exec -T web sh -c "ruff check . && ruff format --check ."`
+- Форматирование — в контейнере, результат копируется на хост: `docker compose exec -T web ruff format .`, затем `docker compose cp web:/app/<файл> <файл>` для каждого изменённого файла
+- Запрос к базе (psql нет): `docker compose exec -T web python -c "from sqlalchemy import text; from core.db.session import SessionLocal; s = SessionLocal(); print(s.execute(text('SELECT 1')).scalar())"`
+- Пути контейнера (`/app`, `/secrets`) в Git Bash пиши с префиксом `MSYS_NO_PATHCONV=1`, иначе путь превратится в Windows-путь
+- Миграции применяются автоматически при старте `web` (`alembic upgrade head`); вручную: `docker compose exec -T web alembic upgrade head`. Новую миграцию пишут вручную — см. `core/db/CLAUDE.md`
+- Роль `mcp_reader` создаётся при старте `web`; `MCP_DB_PASSWORD` необязателен (без него пароль выводится из `POSTGRES_PASSWORD`)
 
 ## Жёсткие правила
 1. Вызовы LLM — только через `core/llm_gateway`. Режим размышления DeepSeek выключен по умолчанию и включается только явным параметром.
@@ -64,11 +91,13 @@ tests/
 13. Время хранится в UTC; показывается по Asia/Tbilisi.
 
 ## Спецификации
-Перед задачей читай файл из `docs/spec/`, на который ссылается промпт. Если спецификация противоречит промпту или коду — остановись и спроси.
+- Перед задачей читай постановку `docs/requests/<ID>.md` и `docs/ARCHITECTURE.md`; если по теме есть файл в `docs/spec/` (продуктовые постановки) — и его
+- Постановка, `docs/ARCHITECTURE.md` и код противоречат друг другу — остановись и спроси, не выбирай сам
+- Подзадача меняет контракт, инвариант, статусы, команду или структуру — обнови соответствующий `CLAUDE.md` и `docs/ARCHITECTURE.md` в той же подзадаче: документация — часть задачи
 
 ## Готово, когда
-- `make test` и `make lint` зелёные, миграции применяются на чистой базе
-- в конце — отчёт: что сделано, список файлов, какие команды запускались и с каким результатом, что упростил, что вызвало сомнения
+- Тесты и линтер зелёные (команды — в разделе «Команды»), миграции применяются на чистой базе
+- В конце — отчёт: что сделано, список файлов, какие команды запускались и с каким результатом, что упростил, что вызвало сомнения
 
 ## Словарь
 канал (channel) · пост (post) · извлечение (extraction) · утверждение (claim) · прогноз (forecast) · метрика (metric) · значение метрики (metric value) · промпт (prompt) · снимок промпта (prompt snapshot) · сводка (digest) · сюжет (story)

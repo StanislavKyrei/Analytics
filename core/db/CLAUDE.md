@@ -1,0 +1,43 @@
+# core/db — модели SQLAlchemy, сессия, доступ к настройкам, миграции Alembic
+
+## Точки входа
+- `core/db/models.py`: все таблицы; списки допустимых значений статусов — константы `CHANNEL_STATUSES`, `POST_STATUSES`, `DRAFT_STATUSES` и др.; `Base` — в `core/db/base.py`.
+- `core/db/session.py`: `engine`, фабрика `SessionLocal` (`expire_on_commit=False`), `db_is_up()`. Сессию берут так: web — через `web/deps.py`, worker — `SessionLocal` передаётся в `worker/main.py`.
+- `core/db/settings.py`: `get_setting(session, key, default)` и `set_setting(session, key, value)` — таблица `settings`. Ключи, дефолты, кто читает и пишет — `docs/ARCHITECTURE.md`, «Настройки (таблица settings)».
+- `core/db/migrations/versions/`: миграции; `env.py` берёт метаданные из `Base.metadata`, адрес базы — из настроек или из `sqlalchemy.url`, который задают тесты.
+
+## Инварианты
+- Схема меняется только миграцией. Миграции применяются при старте web (`alembic upgrade head` в `docker-compose.yml`, сервис `web`); вручную — команда «Команды» в корневом `CLAUDE.md`.
+- Новая миграция — отдельный файл `versions/NNNN_<что>.py`, где `NNNN` — следующий после последнего в `versions/` (сейчас последний `0013_metric_run_cursor.py`). `revision = "NNNN"`, `down_revision` — `revision` предыдущего: цепочка без ветвлений. Образец — самый новый файл (шапка `Revision ID` / `Revises` / `Create Date`, `upgrade`, `downgrade`).
+- `downgrade` есть всегда и обратен `upgrade`; на миграции в `tests/test_models.py` есть тесты `test_migration_NNNN_…downgrades_to_…` (`upgrade` до прошлой версии, данные, `upgrade`, `downgrade`, снова `head`). Данные при откате не теряют молча: `0009` переводит `review` в `rejected`, `0004` удаляет только свои ключи настроек.
+- Модель в `models.py` правят в той же подзадаче, что и миграцию. Расхождение моделей и миграций тесты сами не ловят: схему они строят из миграций, а не из моделей.
+- Время — `DateTime(timezone=True)`, в базе UTC; показ в Asia/Tbilisi (`app_tz` в `core/config.py`) — задача слоя отображения, не этого пакета. `created_at` — `server_default=func.now()`.
+- Настройки читает и пишет только `core/db/settings.py`. `set_setting` не коммитит — коммитит вызывающий.
+- Новые ключи настроек, которые нужны сразу, кладёт миграция с `ON CONFLICT (key) DO NOTHING` (образец — `0004_llm_usage.py`): правка человека не перезаписывается.
+
+### Идемпотентность держится на индексах
+- `uq_posts_channel_msg` (`channel_id`, `tg_msg_id`) — один пост на пару канал + сообщение; повторный сбор делает upsert.
+- `channels.tg_id` `unique` — один канал на Telegram-id; `NULL` допустим и не конфликтует.
+- `uq_channels_username_live` — частичный: `lower(username)` уникален, кроме `status <> 'rejected'`; отклонённый канал можно поставить заново.
+- `uq_prompts_kind_version` (`kind`, `version`) — номер версии промпта не повторяется.
+- `uq_prompts_active_kind` — частичный по `is_active`: одна активная версия на `kind`.
+- `uq_extractions_current` — частичный по `is_current`: одно текущее извлечение на пост.
+- `uq_forecasts_extraction_claim` (`extraction_id`, `claim_local_id`) — один прогноз на утверждение извлечения.
+- `uq_metric_values_post_metric_version` (`post_id`, `metric_id`, `metric_version`) — одно значение метрики на пост и версию.
+- `metrics.code` `unique`; `settings.key` — первичный ключ, на нём построен upsert в `set_setting`.
+
+## Ловушки
+- `alembic revision` (`make revision`) создаёт файл по `script.py.mako` со случайным `revision` и старым стилем `Union[...]`. Приведите вручную: `revision = "NNNN"`, имя файла `NNNN_….py`, `str | None` как в 0013.
+- Частичные индексы и `ix_posts_search` (GIN) живут только в миграциях: `Base.metadata.create_all` их не создаст. Тесты поднимают схему через `alembic upgrade head` (`tests/conftest.py`, `tests/dbutil.py`).
+- `posts.search` — вычисляемый tsvector (`SEARCH_EXPR`, русский + английский), `persisted`. Его не пишут, и в `INSERT` его нет.
+- Допустимые значения статусов записаны дважды: в константах `models.py` и в тексте `CHECK` миграции. Новый статус — это миграция, которая пересоздаёт `ck_*` (образец — `0009_channel_review.py`), плюс правка константы. Забыть одно из двух мест легко.
+- Права `mcp_reader` на новые таблицы выдаёт `ALTER DEFAULT PRIVILEGES` в `mcp_server/db_role.py`; `GRANT` в миграции не нужен.
+
+## Как проверить
+- Тесты: `tests/test_models.py` (ограничения, индексы, откаты миграций), `tests/test_settings_store.py`. Команды — в корневом `CLAUDE.md`, «Команды». Фикстуры базы (`db`, `migrated_db_url`, `temp_database`) — `tests/CLAUDE.md`.
+- Новая таблица или колонка: тест умолчаний, тест каждого `CHECK` / уникального ограничения, тест отката по образцу `test_migration_0013_adds_cursor_columns_and_downgrades_to_0012`.
+
+## Связи
+- `docs/ARCHITECTURE.md`, «Миграции» (таблица 0001–0013), «Настройки (таблица settings)», «Статусы каналов и постов».
+- `mcp_server/db_role.py` — роль только на чтение поверх этих таблиц.
+- Запись и upsert по этим индексам делают `core/collector/`, `core/extraction/`, `core/metrics/`, `core/digest/`.

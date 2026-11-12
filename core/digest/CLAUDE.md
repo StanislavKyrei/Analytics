@@ -1,0 +1,34 @@
+# core/digest — сводка по сюжетам: расписание, отбор постов, сборка и очистка ответа модели
+
+Правила слота, отбора и повторов описаны в `docs/ARCHITECTURE.md`, «Сводки, профиль, прогнозы, черновики» — здесь не повторяются. Тут только то, что нужно знать при правке кода.
+
+## Точки входа
+- `core/digest/schedule.py`: `digest_step` — шаг воркера `digest` (`worker/main.py`, `LLM_STEPS`), не более одной сводки за тик. `due_slot` — чистая функция слота; `last_digest_error` и `format_notification` зовут `web/routes/digests.py` и сам шаг.
+- `core/digest/input.py`: `collect_input` (вход модели и id выбранных постов), `period_for` (период только для показа).
+- `core/digest/build.py`: `build_digest` (боевая сборка; её же зовёт `POST /digests/build` в `web/routes/digests.py`), `trial_digest` (пробный прогон промпта в `web/routes/prompts.py`), `estimate_input_posts` (счётчик на странице сводок), `clean_stories`, `parse_digest`.
+
+## Инварианты
+- Связь пост↔сводка — только `posts.digest_id` (миграция `0012_post_digest.py`; при миграции размечены посты `done`, не `is_backfill`, чья `date` попала в `period_from`..`period_to` уже построенных сводок). Период для отбора не используется (правило 6: повторный запуск не создаёт дублей).
+- `build_digest` и `collect_input` не коммитят: `build_digest` только `flush`, коммитит вызывающий (`digest_step` или маршрут). Вызов LLM идёт раньше записи: шлюз сам коммитит сессию после `llm_usage`.
+- `digest_id` ставится после сохранения сводки и только при успехе: упавшая сборка посты не помечает, они ждут следующей попытки.
+- Ответ модели — только данные: все ссылки (`post_ids`, `channel_id`) сверяются с входом в `clean_stories`. Сортировка сюжетов: больше каналов, потом свежее, потом `key`.
+- `_ask_model` — общий путь боевой и пробной сборки: 2 попытки (`MAX_ATTEMPTS`) на неверный JSON или схему, потом `DigestFailed`; прочие ошибки шлюза (`BudgetExceeded`, `PeakHoursDeferred`, `LLMAuthError`) пробрасываются без повтора. Приоритет вызова `daily`, `purpose` — `digest` или `digest_trial`.
+- `trial_digest` ничего не сохраняет (пишет только шлюз в `llm_usage`): берёт посты последней сводки через `collect_input(..., digest=last)`, без правил ожидания и без `MAX_AGE`.
+- Отказ по попыткам хранится в `settings.digest_attempts`; запись привязана к слоту и сбрасывается успехом. Мусор в записи читается как «попыток не было».
+
+## Ловушки
+- Слот закрывает любая сводка с `created_at` не раньше слота, и ручная `POST /digests/build` тоже: нажатие кнопки за минуту до слота пропускает его, а ручная сводка не уведомляет (`digest_step` в ней не участвует). `last_digest_error` для закрытого слота возвращает `None`.
+- Попытки считает `digest_step`, а не `build_digest`: ручная сборка счётчик не трогает. Одна неудачная попытка шага = до 2 платных вызовов, слот = до 3 попыток, то есть до 6 вызовов.
+- Переизвлечение поста (`save_results` в `core/extraction/run.py`) `digest_id` не сбрасывает: пост не попадёт в сводку второй раз.
+- Посты, отрезанные по `MAX_POSTS`, помечаются тоже и в следующую сводку не переходят; в `content["input_posts"]` лежит число ушедших в модель, а не помеченных.
+- `MAX_AGE` считается от `posts.created_at` (момент сбора), а не от `posts.date`; время слота — локальное, сравнение и хранение — в UTC.
+- Сводка без сюжетов (все отброшены очисткой) сохраняется и помечает посты — это не ошибка, иначе те же посты уходили бы в модель каждый тик.
+
+## Как проверить
+- `tests/test_digest_schedule.py` (слоты, повторы, уведомление, шаг в воркере), `tests/test_digest_input.py` (отбор, `digest_id`, лимиты), `tests/test_digest_build.py` (очистка, пометка постов, пробный прогон). Команды — в корневом `CLAUDE.md`, «Команды».
+- DeepSeek и Bot API в тестах — подставные `llm` и `send`.
+
+## Связи
+- `core/llm_gateway/CLAUDE.md`: `call_llm`, `LLMBadResponse`, `LLMRejected`; `core/db/CLAUDE.md`: `Digest`, `Post.digest_id`, `settings`; `core/extraction/CLAUDE.md`: текущее извлечение, `quote_ok`.
+- `core/prompts.py`: `active_prompt(session, "digest")`; `core/bot.py`: `send_message`; `core/drafts.py` берёт сюжеты сводки.
+- `docs/ARCHITECTURE.md`: «Сводки, профиль, прогнозы, черновики», «Тик воркера».

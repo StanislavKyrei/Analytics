@@ -522,3 +522,51 @@ def test_metric_page_text_metric_has_no_comparison(client, db: Session):
     page = client.get(f"/metrics/{m.id}")
     assert page.status_code == 200
     assert "Свободный текст не сравнивается" in page.text and 'name="date_from"' not in page.text
+
+
+# --- ECharts tooltips: database text goes through encodeHTML ---
+
+XSS_TITLE = "<img src=x onerror=alert(1)>"
+
+
+def test_chart_tooltip_formatters_encode_database_text():
+    import re
+    from pathlib import Path
+
+    folder = Path(__file__).resolve().parent.parent / "web" / "templates"
+    for name in ("channel.html", "metric.html"):
+        source = (folder / name).read_text(encoding="utf-8")
+        assert "formatter" in source
+        uses = re.findall(r".{0,40}(?:\bseriesName|\baxisValue)", source)
+        assert uses, name
+        for use in uses:
+            assert use.endswith(
+                ("encodeHTML(String(it.seriesName", "encodeHTML(String(items[0].axisValue")
+            ), (
+                name,
+                use,
+            )
+
+
+def test_metric_page_chart_data_is_only_inside_tojson(client, db: Session):
+    ch = named_channel(db, 1, XSS_TITLE)
+    m = make_metric(db, "xss", "choice", {"options": ["<b>x</b>", "y"]}, name="Выбор")
+    put(db, make_post(db, ch, 1, d(10)), m, "<b>x</b>")
+    db.commit()
+    page = client.get(f"/metrics/{m.id}")
+    assert page.status_code == 200
+    assert "<img src=x" not in page.text and "<b>x</b>" not in page.text
+    assert "\\u003cimg src=x onerror=alert(1)\\u003e" in page.text  # chart axis
+    assert "\\u003cb\\u003ex\\u003c/b\\u003e" in page.text  # series name
+    assert "&lt;img src=x onerror=alert(1)&gt;" in page.text  # table cell
+
+
+def test_channel_page_chart_data_is_only_inside_tojson(client, db: Session):
+    ch = named_channel(db, 1, XSS_TITLE)
+    m = make_metric(db, "xss", "choice", {"options": ["<b>x</b>", "y"]}, name="Выбор")
+    put(db, make_post(db, ch, 1, d(10)), m, "<b>x</b>")
+    db.commit()
+    page = client.get(f"/channels/{ch.id}")
+    assert page.status_code == 200
+    assert "<img src=x" not in page.text and "<b>x</b>" not in page.text
+    assert "\\u003cb\\u003ex\\u003c/b\\u003e" in page.text

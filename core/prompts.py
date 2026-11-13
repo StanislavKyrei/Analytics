@@ -18,6 +18,9 @@ from core.db.models import PROMPT_KINDS, Prompt, PromptSnapshot
 
 log = logging.getLogger(__name__)
 
+# Upper bound of one prompt version text (characters); longer text is refused by `create_version`.
+PROMPT_TEXT_MAX = 50_000
+
 # `prompts/` in the application root (`/app/prompts` in the image).
 DEFAULT_PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 
@@ -93,13 +96,16 @@ def list_versions(session: Session, kind: str) -> list[Prompt]:
 def create_version(session: Session, kind: str, text: str, note: str | None = None) -> Prompt:
     """Add a new inactive version (max version of the kind + 1, or 1) and return it.
 
-    `ValueError` for an unknown kind or an empty text. A concurrent insert of the same number is
+    `ValueError` for an unknown kind, an empty text or a text longer than `PROMPT_TEXT_MAX`
+    (Russian message for the last one). A concurrent insert of the same number is
     rejected by the `(kind, version)` unique constraint. The caller commits.
     """
     if kind not in PROMPT_KINDS:
         raise ValueError(f"unknown prompt kind {kind!r}")
     if not text or not text.strip():
         raise ValueError("prompt text is empty")
+    if len(text) > PROMPT_TEXT_MAX:
+        raise ValueError(f"Текст промпта не длиннее {PROMPT_TEXT_MAX} символов.")
     top = session.scalar(select(func.max(Prompt.version)).where(Prompt.kind == kind))
     prompt = Prompt(
         kind=kind,

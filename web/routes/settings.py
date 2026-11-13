@@ -244,10 +244,36 @@ def parse_digest_times(raw: str) -> dict:
     return {"digest_times": sorted(times)}
 
 
-def parse_confidence(raw: dict[str, str], scale: list[dict]) -> dict:
+def is_number(value: object) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def valid_scale(scale: object) -> list[dict]:
+    """Rows of a stored confidence scale that have an integer `level` and a numeric `probability`.
+
+    The setting is JSON edited by hand or by other code: a broken row must not break the page.
+    """
+    if not isinstance(scale, list):
+        return []
+    return [
+        row
+        for row in scale
+        if isinstance(row, dict)
+        and isinstance(row.get("level"), int)
+        and not isinstance(row["level"], bool)
+        and is_number(row.get("probability"))
+    ]
+
+
+def parse_confidence(raw: dict[str, str], scale: object) -> dict:
     """Update `probability` of every level (field `p<level>`). Must not decrease with the level."""
+    rows = valid_scale(scale)
+    if not rows:
+        raise ValueError(
+            "Шкала уверенности в настройках повреждена или пуста: сохранить её из формы нельзя."
+        )
     updated = []
-    for row in scale:
+    for row in rows:
         level = row["level"]
         probability = parse_number(raw.get(f"p{level}", ""), f"Уровень {level}")
         if not 0 <= probability <= 1:
@@ -296,15 +322,28 @@ def section_form(session: Session, name: str) -> dict:
             "reserve": fmt_num(float(get_setting(session, "reserve_usd", 8))),
         }
     if name == "prices":
-        prices = get_setting(session, "llm_prices", {}) or {}
-        return {key: fmt_num(float(prices.get(key, 0))) for key, _ in PRICE_FIELDS}
+        prices = get_setting(session, "llm_prices", {})
+        if not isinstance(prices, dict):
+            prices = {}
+        # A missing key shows 0 (as before); a broken value shows an empty field.
+        return {
+            key: fmt_num(float(prices.get(key, 0))) if is_number(prices.get(key, 0)) else ""
+            for key, _ in PRICE_FIELDS
+        }
     if name == "peak":
-        hours = get_setting(session, "peak_hours_utc", []) or []
-        return {"hours": ", ".join(f"{a}-{b}" for a, b in hours)}
+        hours = get_setting(session, "peak_hours_utc", [])
+        if not isinstance(hours, list):
+            hours = []
+        pairs = [
+            h
+            for h in hours
+            if isinstance(h, list | tuple) and len(h) == 2 and all(map(is_number, h))
+        ]
+        return {"hours": ", ".join(f"{fmt_num(a)}-{fmt_num(b)}" for a, b in pairs)}
     if name == "digest_times":
         return {"times": ", ".join(get_setting(session, "digest_times", []) or [])}
     if name == "confidence":
-        scale = get_setting(session, "confidence_scale", []) or []
+        scale = valid_scale(get_setting(session, "confidence_scale", []))
         return {f"p{row['level']}": fmt_num(float(row["probability"])) for row in scale}
     return {"text": "\n".join(get_setting(session, name, []) or [])}
 
@@ -323,7 +362,7 @@ def section_state(
         "message": message,
     }
     if name == "confidence":
-        scale = get_setting(session, "confidence_scale", []) or []
+        scale = valid_scale(get_setting(session, "confidence_scale", []))
         state["scale"] = sorted(scale, key=lambda r: -r["level"])
     return state
 
@@ -424,7 +463,7 @@ def save_confidence(
     p6: str = Form(""),
 ):
     raw = {"p0": p0, "p1": p1, "p2": p2, "p3": p3, "p4": p4, "p5": p5, "p6": p6}
-    scale = get_setting(session, "confidence_scale", []) or []
+    scale = get_setting(session, "confidence_scale", [])
     return apply(request, session, "confidence", raw, lambda: parse_confidence(raw, scale))
 
 

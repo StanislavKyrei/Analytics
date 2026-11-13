@@ -27,7 +27,7 @@
           </select>
         </label>
         <label>Цель (зачем канал в системе)
-          <textarea name="purpose" rows="2">{{ form.purpose }}</textarea>
+          <textarea name="purpose" rows="2" maxlength="{{ purpose_max }}">{{ form.purpose }}</textarea>
         </label>
         <div class="actions-row">
           <button type="submit" name="mode" value="add" class="primary">Добавить</button>

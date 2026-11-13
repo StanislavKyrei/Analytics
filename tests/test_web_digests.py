@@ -457,3 +457,10 @@ def test_home_hides_error_of_another_slot(client, db):
         },
     )
     assert "старая ошибка" not in client.get("/").text
+
+
+@pytest.mark.parametrize("page", ["0", "-1", "10001", str(10**20)])
+def test_page_out_of_range_is_422(client, db, page):
+    digest = make_digest(db)
+    for url in ("/", "/digests", f"/digests/{digest.id}"):
+        assert client.get(url, params={"page": page}).status_code == 422

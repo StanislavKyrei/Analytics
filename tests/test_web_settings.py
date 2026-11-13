@@ -316,6 +316,56 @@ def test_confidence_rejected(client: TestClient, db: Session, override, text):
     assert snapshot(db) == before
 
 
+BROKEN_VALUES = [
+    ("confidence_scale", [{"probability": 0.5}]),
+    ("confidence_scale", [{"level": 1}]),
+    ("confidence_scale", [{"level": 2, "probability": "x"}]),
+    ("confidence_scale", [1, 2]),
+    ("confidence_scale", "x"),
+    ("peak_hours_utc", [[1]]),
+    ("peak_hours_utc", [["a", "b"]]),
+    ("peak_hours_utc", "1-4"),
+    ("llm_prices", {"input": "abc"}),
+    ("llm_prices", "x"),
+]
+
+
+@pytest.mark.parametrize(("key", "value"), BROKEN_VALUES)
+def test_page_survives_broken_setting(client: TestClient, db: Session, key, value):
+    set_setting(db, key, value)
+    db.commit()
+    response = client.get("/settings")
+    assert response.status_code == 200
+    assert "Шкала уверенности" in response.text
+
+
+@pytest.mark.parametrize("value", [v for k, v in BROKEN_VALUES if k == "confidence_scale"])
+def test_confidence_save_with_broken_scale_is_400(client: TestClient, db: Session, value):
+    set_setting(db, "confidence_scale", value)
+    db.commit()
+    response = client.post("/settings/confidence", data=confidence_data())
+    assert response.status_code == 400
+    assert "Шкала уверенности" in response.text
+    assert get_setting(db, "confidence_scale") == value
+
+
+def test_confidence_save_uses_only_valid_rows(client: TestClient, db: Session):
+    scale = [
+        {"level": 1, "probability": 0.2, "hedges": "a"},
+        {"probability": 0.5},
+        "junk",
+        {"level": 2, "probability": 0.6, "hedges": "b"},
+    ]
+    set_setting(db, "confidence_scale", scale)
+    db.commit()
+    response = client.post("/settings/confidence", data=confidence_data(p1="0.3", p2="0.7"))
+    assert response.status_code == 200
+    assert get_setting(db, "confidence_scale") == [
+        {"level": 1, "probability": 0.3, "hedges": "a"},
+        {"level": 2, "probability": 0.7, "hedges": "b"},
+    ]
+
+
 def test_save_roles_and_schools(client: TestClient, db: Session):
     response = client.post("/settings/roles", data={"text": " Аналитик \n\nРепортёр\nАналитик\r\n"})
     assert response.status_code == 200

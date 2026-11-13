@@ -15,7 +15,7 @@
   <div class="card-body">
     <form method="post" action="/prompts/{{ kind }}" class="stack">
       <label>Текст промпта
-        <textarea name="text" rows="24" class="wide" required>{{ form.text }}</textarea>
+        <textarea name="text" rows="24" class="wide" required maxlength="{{ text_limits.prompt_text }}">{{ form.text }}</textarea>
       </label>
       <label>Заметка (что изменено, необязательно)
         <input type="text" name="note" value="{{ form.note }}">

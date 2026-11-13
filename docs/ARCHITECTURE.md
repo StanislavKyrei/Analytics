@@ -144,7 +144,7 @@
 - `sync_prompt_files`: вставляет отсутствующие пары (`kind`, `version`) (`ON CONFLICT DO NOTHING`); существующую версию и активную не трогает. Если у kind нет активной, активной становится наибольшая вставленная. Файл с чужим именем или неизвестным kind пропускается с предупреждением; `README.md` игнорируется.
 - `sync_prompts_at_startup` (своя сессия, исключения не пробрасывает: таблицы может ещё не быть) зовут `web/app.py` и `worker/main.py` при старте.
 - Не больше одной активной версии на kind: частичный уникальный индекс `uq_prompts_active_kind`. `activate` (`POST /prompts/{prompt_id}/activate`) сначала снимает флаг с прежней, затем ставит новый.
-- `create_version` (`POST /prompts/{kind}`): неактивная версия `max(version) + 1`; `ValueError` для неизвестного kind и пустого текста; гонку номеров отбивает `uq_prompts_kind_version` (веб ловит `IntegrityError`). Текст существующей версии не правится.
+- `create_version` (`POST /prompts/{kind}`): неактивная версия `max(version) + 1`; `ValueError` для неизвестного kind, пустого текста и текста длиннее `PROMPT_TEXT_MAX` = 50 000 символов (веб отвечает 400 с сообщением, форма сохраняет ввод); гонку номеров отбивает `uq_prompts_kind_version` (веб ловит `IntegrityError`). Текст существующей версии не правится.
 - Старые версии не удаляются; код ничего не удаляет из `prompts`.
 
 Снимок и хеш (только извлечение):
@@ -155,7 +155,7 @@
 
 ## Метрики и версии
 
-Метрика — строка `metrics`, а не код: `code` (уникален, `CODE_RE`, не меняется), `name`, `instruction`, `type` (`METRIC_TYPES`), `params`, `applies_to`, `group_name`, `status` (`draft` / `active` / `off`), `version`, `history`. Создаёт `create_metric` (версия 1, по умолчанию `draft`), меняет `update_metric` (`core/metrics/store.py`).
+Метрика — строка `metrics`, а не код: `code` (уникален, `CODE_RE`, не меняется), `name`, `instruction`, `type` (`METRIC_TYPES`), `params`, `applies_to`, `group_name`, `status` (`draft` / `active` / `off`), `version`, `history`. Создаёт `create_metric` (версия 1, по умолчанию `draft`), меняет `update_metric` (`core/metrics/store.py`). Длины (после `strip`): `name` не длиннее `METRIC_NAME_MAX` = 200, `instruction` — `METRIC_INSTRUCTION_MAX` = 4000; больше — `ValueError` по-русски до любых изменений (веб — 400). Цель канала (форма «Добавить канал» и карточка) — не длиннее `CHANNEL_PURPOSE_MAX` = 1000 (`web/routes/channels.py`, 400); `maxlength` в полях форм — только удобство.
 
 Версии:
 - Версию повышают только изменения `instruction`, `type`, `params` (`VERSIONED_FIELDS`), и только если значение реально отличается. Прежнее состояние дописывается в `metrics.history` (`version`, `instruction`, `type`, `params`, `changed_at`), `version` растёт на 1. История не удаляется.
@@ -264,6 +264,14 @@
 - Антиспам: `ok → bad` или другой `sig` — сообщение сразу; тот же `bad` — повтор не раньше чем через `ALERT_REPEAT` (6 ч) после `sent_at`; `bad → ok` — одно «восстановлено». `step_error`: одно сообщение на новый `sig`, без повторов и без «восстановлено» (когда ошибка пропала, состояние тихо становится `ok`). Возвращает список отправленного: `event` или `event:recovered`.
 - Маршрут — `notify_target(session, "urgent")`, отправка — `send_via_target` (токен бота цели). Нет маршрута, нечитаемый токен или `BotError` — warning в лог один раз за процесс, исключение не пробрасывается, `alerts_state` не меняется: сообщение уйдёт на следующем тике после исправления.
 - Тексты — 1–3 строки по-русски, без секретов, в конце ссылка `ADMIN_URL` + `/dev` (telegram) или `/settings` (остальное). Коммитит вызывающий (воркер, подзадача 4.3).
+
+## Защита админки
+
+Авторизации нет (правило 9), поэтому чужая страница в браузере автора не должна менять данные (`web/security.py`, подключено в `web/app.py`).
+- `Host` — `TrustedHostMiddleware` (внешний): хост из `ADMIN_URL`, `127.0.0.1`, `localhost`, `testserver`; иначе 400. Защита от DNS-rebinding.
+- `OriginCheckMiddleware`: для методов кроме GET/HEAD/OPTIONS `Origin` должен быть в `allowed_origins` (`ADMIN_URL` без пути, `http://127.0.0.1:8000`, `http://localhost:8000`), иначе 403 (`Origin: null` — тоже 403). Нет `Origin`, но `Sec-Fetch-Site` не `same-origin`/`none` — 403. Нет обоих заголовков (curl, healthcheck, TestClient) — запрос проходит: браузер их шлёт всегда.
+- Всем ответам: `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`.
+- Без логина, сессий и CSRF-токенов; доступ по-прежнему только с `127.0.0.1` (`ports:` в compose).
 
 ## Миграции
 

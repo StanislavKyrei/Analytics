@@ -74,8 +74,8 @@
         trigger: "axis",
         formatter: function (items) {
           var n = c.n[items[0].dataIndex];
-          var lines = items.map(function (it) { return it.marker + it.seriesName + ": " + it.value; });
-          return items[0].axisValue + " (постов: " + n + ")<br>" + lines.join("<br>");
+          var lines = items.map(function (it) { return it.marker + echarts.format.encodeHTML(String(it.seriesName)) + ": " + it.value; });
+          return echarts.format.encodeHTML(String(items[0].axisValue)) + " (постов: " + n + ")<br>" + lines.join("<br>");
         }
       },
       legend: c.series.length > 1 ? { type: "scroll", bottom: 0 } : undefined,

@@ -3,9 +3,9 @@
 import logging
 from datetime import UTC, datetime
 from html import escape
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -145,7 +145,9 @@ def _latest(session: Session) -> Digest | None:
 
 @router.get("/", response_class=HTMLResponse)
 @router.get("/digests", response_class=HTMLResponse)
-def digests_index(request: Request, session: SessionDep, page: int = 1):
+def digests_index(
+    request: Request, session: SessionDep, page: Annotated[int, Query(ge=1, le=10_000)] = 1
+):
     return _render_page(request, session, _latest(session), max(page, 1))
 
 
@@ -180,7 +182,12 @@ def digests_build(request: Request, session: SessionDep, llm: LlmDep):
 
 
 @router.get("/digests/{digest_id}", response_class=HTMLResponse)
-def digest_page(request: Request, digest_id: int, session: SessionDep, page: int = 1):
+def digest_page(
+    request: Request,
+    digest_id: int,
+    session: SessionDep,
+    page: Annotated[int, Query(ge=1, le=10_000)] = 1,
+):
     digest = session.get(Digest, digest_id)
     if digest is None:
         raise HTTPException(404, "Сводка не найдена")

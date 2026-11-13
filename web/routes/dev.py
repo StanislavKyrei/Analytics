@@ -296,7 +296,7 @@ def account_update(
         update_account(
             session,
             account_id,
-            title=title,
+            title=title.strip() or None,
             api_id=number,
             api_hash=api_hash,
             phone=phone.strip() or None,

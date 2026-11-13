@@ -21,7 +21,12 @@ from core.db.models import (
 from core.db.settings import set_setting
 from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMResult, PeakHoursDeferred
 from core.metrics.runs import create_run
-from core.metrics.store import create_metric, set_status
+from core.metrics.store import (
+    METRIC_INSTRUCTION_MAX,
+    METRIC_NAME_MAX,
+    create_metric,
+    set_status,
+)
 from core.prompts import DEFAULT_PROMPTS_DIR, save_snapshot, sync_prompt_files
 from web.app import app
 from web.deps import get_llm, get_session
@@ -200,6 +205,17 @@ def test_create_errors_show_message_and_keep_input(
     assert message in response.text
     assert "Новая метрика" in response.text  # the typed name is shown again
     assert by_code(db, overrides.get("code", "new_metric")) is None
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"name": "я" * (METRIC_NAME_MAX + 1)}, {"instruction": "я" * (METRIC_INSTRUCTION_MAX + 1)}],
+)
+def test_create_too_long_text_is_400(client: TestClient, db: Session, overrides):
+    response = client.post("/metrics", data=form_data(**overrides))
+    assert response.status_code == 400
+    assert "не длиннее" in response.text
+    assert by_code(db, "new_metric") is None
 
 
 def test_create_duplicate_code(client: TestClient, db: Session):

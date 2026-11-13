@@ -421,3 +421,8 @@ def test_channel_page_rating_block_other_channel_not_mixed(client, db):
     html = client.get(f"/channels/{beta.id}").text
     assert "Исходов пока нет." in html
     assert "<dt>Brier</dt>" not in html
+
+
+@pytest.mark.parametrize("page", ["0", "-1", "10001", str(10**20)])
+def test_page_out_of_range_is_422(client, page):
+    assert client.get("/forecasts", params={"page": page}).status_code == 422

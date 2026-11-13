@@ -153,6 +153,9 @@ def create_prompt_version(
         session.rollback()
         error = "Версия с таким номером уже создана одновременно. Попробуйте ещё раз."
         return _render_form(request, session, kind, text, note, error, 400)
+    except ValueError as e:
+        session.rollback()
+        return _render_form(request, session, kind, text, note, str(e), 400)
     return RedirectResponse(f"/prompts/{prompt.id}", status_code=303)
 
 

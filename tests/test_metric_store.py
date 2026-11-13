@@ -6,6 +6,8 @@ from sqlalchemy import select
 
 from core.db.models import Channel, Extraction, Metric, MetricValue, Post, PromptSnapshot
 from core.metrics.store import (
+    METRIC_INSTRUCTION_MAX,
+    METRIC_NAME_MAX,
     active_metrics_for,
     create_metric,
     metrics_block,
@@ -86,7 +88,37 @@ def test_create_rejects_bad_input(db):
         _metric(db, code="ok_code", type_="float")
 
 
+def test_create_text_length_limits(db):
+    m = _metric(
+        db, code="max_ok", name="я" * METRIC_NAME_MAX, instruction="я" * METRIC_INSTRUCTION_MAX
+    )
+    assert (len(m.name), len(m.instruction)) == (METRIC_NAME_MAX, METRIC_INSTRUCTION_MAX)
+
+    with pytest.raises(ValueError, match="не длиннее"):
+        _metric(db, code="long_name", name="я" * (METRIC_NAME_MAX + 1))
+    with pytest.raises(ValueError, match="не длиннее"):
+        _metric(db, code="long_instr", instruction="я" * (METRIC_INSTRUCTION_MAX + 1))
+    codes = set(db.scalars(select(Metric.code)))
+    assert "max_ok" in codes and not codes & {"long_name", "long_instr"}
+
+
 # ---- update_metric ----
+
+
+def test_update_text_length_limits_change_nothing(db):
+    m = _metric(db)
+    update_metric(db, m, name="я" * METRIC_NAME_MAX, instruction="я" * METRIC_INSTRUCTION_MAX)
+    assert m.version == 2
+
+    with pytest.raises(ValueError, match="не длиннее"):
+        update_metric(db, m, name="я" * (METRIC_NAME_MAX + 1))
+    with pytest.raises(ValueError, match="не длиннее"):
+        update_metric(db, m, instruction="я" * (METRIC_INSTRUCTION_MAX + 1))
+    assert (len(m.name), len(m.instruction), m.version) == (
+        METRIC_NAME_MAX,
+        METRIC_INSTRUCTION_MAX,
+        2,
+    )
 
 
 def test_update_instruction_bumps_version_and_writes_history(db):

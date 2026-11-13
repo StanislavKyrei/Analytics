@@ -403,3 +403,8 @@ def test_no_llm_usage_for_non_llm_actions(client, db, digest):  # noqa: F811
     client.post(f"/drafts/{draft.id}/save", data={"text": "x"})
     client.post(f"/drafts/{draft.id}/approve")
     assert db.scalar(select(func.count()).select_from(LlmUsage)) == 0
+
+
+@pytest.mark.parametrize("page", ["0", "-1", "10001", str(10**20)])
+def test_list_page_out_of_range_is_422(client, page):  # noqa: F811
+    assert client.get("/drafts", params={"page": page}).status_code == 422

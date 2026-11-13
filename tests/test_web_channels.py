@@ -15,7 +15,7 @@ from core.db.settings import set_setting
 from core.llm_gateway import BudgetExceeded, LLMError, LLMResult, PeakHoursDeferred
 from web.app import app
 from web.deps import get_app_settings, get_llm, get_session
-from web.routes.channels import channel_costs, progress_percent
+from web.routes.channels import CHANNEL_PURPOSE_MAX, channel_costs, progress_percent
 from web.templating import budget_banner, clip, local_dt, status_label, usd
 
 SETTINGS = Settings(
@@ -366,6 +366,24 @@ def test_add_channel_validation(client, db, data, text):
     assert response.status_code == 400
     assert 'class="status fail"' in response.text and text in response.text
     assert db.scalar(select(Channel)) is None
+
+
+def test_add_channel_purpose_length_limit(client, db):
+    ok = client.post(
+        "/channels",
+        data={"username": "@Chan", "months": "12", "purpose": "я" * CHANNEL_PURPOSE_MAX},
+    )
+    assert ok.status_code == 303
+    assert len(db.scalar(select(Channel.purpose))) == CHANNEL_PURPOSE_MAX
+
+    response = client.post(
+        "/channels",
+        data={"username": "@Other", "months": "12", "purpose": "я" * (CHANNEL_PURPOSE_MAX + 1)},
+    )
+
+    assert response.status_code == 400
+    assert "Цель не длиннее" in response.text
+    assert db.scalars(select(Channel.username)).all() == ["chan"]
 
 
 def test_web_app_does_not_import_telethon():
@@ -1413,6 +1431,22 @@ def card_form(**kw) -> dict:
     } | kw
 
 
+def test_card_save_purpose_length_limit(client, db):
+    ch = card_setup(db)
+
+    ok = client.post(f"/channels/{ch.id}/card", data=card_form(purpose="я" * CHANNEL_PURPOSE_MAX))
+    assert ok.status_code == 200 and "Сохранено" in ok.text
+
+    response = client.post(
+        f"/channels/{ch.id}/card", data=card_form(purpose="я" * (CHANNEL_PURPOSE_MAX + 1))
+    )
+
+    assert response.status_code == 400
+    assert "Цель не длиннее" in response.text and "Сохранено" not in response.text
+    db.refresh(ch)
+    assert ch.purpose == "я" * 200  # the card keeps its own cut; the 400 request changed nothing
+
+
 def test_channel_page_shows_card_form(client, db):
     ch = card_setup(db)
 
@@ -1483,3 +1517,10 @@ def test_card_save_unknown_value_is_400_and_changes_nothing(client, db, field, t
 
 def test_card_save_unknown_channel_is_404(client):
     assert client.post("/channels/9999/card", data=card_form()).status_code == 404
+
+
+@pytest.mark.parametrize("page", ["0", "-1", "10001", str(10**20)])
+def test_feed_page_out_of_range_is_422(client, db, page):
+    ch = make_channel(db)
+    assert client.get(f"/channels/{ch.id}", params={"page": page}).status_code == 422
+    assert client.get(f"/channels/{ch.id}/posts", params={"page": page}).status_code == 422

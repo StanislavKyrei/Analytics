@@ -7,7 +7,7 @@ Making a draft is a paid synchronous call. Publishing happens only by the explic
 from html import escape
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Form, HTTPException, Request
+from fastapi import APIRouter, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -99,7 +99,9 @@ def draft_rows(session: Session, page: int) -> tuple[list[dict[str, Any]], int]:
 
 
 @router.get("/drafts", response_class=HTMLResponse)
-def drafts_index(request: Request, session: SessionDep, page: int = 1):
+def drafts_index(
+    request: Request, session: SessionDep, page: Annotated[int, Query(ge=1, le=10_000)] = 1
+):
     page = max(page, 1)
     rows, total = draft_rows(session, page)
     context = {

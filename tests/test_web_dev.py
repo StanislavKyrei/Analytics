@@ -946,17 +946,33 @@ def test_update_active_account_credentials_is_rejected_but_title_is_allowed(clie
     assert decrypt(account.api_hash_enc) == API_HASH
 
 
-@pytest.mark.parametrize("data", [{"api_id": "abc"}, {"title": ""}])
-def test_update_validates_form(client, db, data):
+def test_update_validates_form(client, db):
     account = make_account(db)
     db.commit()
-    form = {"title": "Основной", "api_id": "12345", "api_hash": "", "phone": ""} | data
+    form = {"title": "Основной", "api_id": "abc", "api_hash": "", "phone": ""}
 
     response = client.post(f"/dev/accounts/{account.id}", data=form)
 
     assert response.status_code == 400
     db.refresh(account)
     assert account.title == "Основной" and account.api_id == 12345
+
+
+@pytest.mark.parametrize("title", ["", "   "])
+def test_update_with_empty_title_keeps_title_and_applies_new_phone(client, db, title):
+    account = make_account(db)
+    db.commit()
+    old_title = account.title
+
+    response = client.post(
+        f"/dev/accounts/{account.id}",
+        data={"title": title, "api_id": "12345", "api_hash": "", "phone": "+995 555 777 888"},
+    )
+
+    assert response.status_code == 303
+    db.refresh(account)
+    assert account.title == old_title
+    assert (account.phone, account.status) == ("+995555777888", "new")
 
 
 def test_update_unknown_account_is_rejected(client):

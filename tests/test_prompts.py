@@ -10,6 +10,7 @@ from core.extraction.schema import CLAIM_KINDS, TOPICS
 from core.llm_gateway.stats import version_stats
 from core.prompts import (
     DEFAULT_PROMPTS_DIR,
+    PROMPT_TEXT_MAX,
     activate,
     active_prompt,
     create_version,
@@ -219,6 +220,15 @@ def test_create_version_validates_input(db):
     with pytest.raises(ValueError):
         create_version(db, "extraction", "   ")
     assert db.scalar(select(func.count()).select_from(Prompt)) == 0
+
+
+def test_create_version_text_length_limit(db):
+    ok = create_version(db, "extraction", "я" * PROMPT_TEXT_MAX)
+    assert len(ok.text) == PROMPT_TEXT_MAX
+
+    with pytest.raises(ValueError, match="не длиннее"):
+        create_version(db, "extraction", "я" * (PROMPT_TEXT_MAX + 1))
+    assert db.scalar(select(func.count()).select_from(Prompt)) == 1
 
 
 def test_activate_leaves_exactly_one_active(db):

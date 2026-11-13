@@ -6,7 +6,7 @@
 
 - 2 vCPU, 4 ГБ ОЗУ, 40 ГБ диска и больше; дата-центр в ЕС.
 - Ubuntu 24.04, доступ по SSH с вашим ключом.
-- Исходящий доступ в интернет: Telegram, DeepSeek, Docker Hub, GitHub, healthchecks.io.
+- Исходящий доступ в интернет: Telegram, API провайдеров LLM (по умолчанию DeepSeek), Docker Hub, GitHub, healthchecks.io.
 
 ## 2. Подготовка сервера
 

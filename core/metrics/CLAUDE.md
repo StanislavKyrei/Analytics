@@ -34,7 +34,7 @@
 
 ## Как проверить
 - `tests/test_metric_types.py`, `tests/test_metric_store.py`, `tests/test_metric_only.py`, `tests/test_metric_aggregate.py` (включая страницы канала и метрики в `web`); `tests/test_metric_runs.py` — 34 теста, искать `grep -n "def test_" tests/test_metric_runs.py`, целиком не читать. Команды — в корневом `CLAUDE.md`, «Команды».
-- DeepSeek в тестах — только подставной `llm`.
+- LLM в тестах — только подставной `llm`.
 
 ## Связи
 - `core/llm_gateway/CLAUDE.md`: `call_llm`, `split_on_reject`, исключения; `core/db/CLAUDE.md`: `Metric`, `MetricValue`, `MetricRun`, миграции; `core/extraction/CLAUDE.md`: блок метрик в префиксе и запись значений.

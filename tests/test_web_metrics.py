@@ -20,6 +20,7 @@ from core.db.models import (
 )
 from core.db.settings import set_setting
 from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMResult, PeakHoursDeferred
+from core.llm_gateway import registry as reg
 from core.metrics.runs import create_run
 from core.metrics.store import (
     METRIC_INSTRUCTION_MAX,
@@ -28,7 +29,7 @@ from core.metrics.store import (
     set_status,
 )
 from core.prompts import DEFAULT_PROMPTS_DIR, save_snapshot, sync_prompt_files
-from tests.test_llm_registry import seed_model_id
+from tests.test_llm_registry import new_model, new_provider, route, seed_model_id
 from web.app import app
 from web.deps import get_llm, get_session
 from web.routes.metrics import (
@@ -493,6 +494,85 @@ def test_trial_run_shows_table_and_writes_nothing(client, db: Session):
     assert db.scalar(select(func.count()).select_from(MetricValue)) == 0
     db.expire_all()
     assert db.get(Metric, metric.id).version == 1
+
+
+def second_model(db: Session):
+    model = new_model(db, new_provider(db), name="other-m", label="Другая модель")
+    db.commit()
+    return model
+
+
+def run_trial_with_model(client, metric, channel, raw):
+    return client.post(
+        f"/metrics/{metric.id}/trial",
+        data={"channel_id": channel.id, "mode": "last10", "model_id": raw},
+    )
+
+
+def test_trial_run_without_model_id_calls_as_before_and_shows_the_model(client, db: Session):
+    metric, channel = trial_setup(db)
+    add_posts(db, channel, 2)
+    db.commit()
+    llm = FakeLLM({"values": {}})
+    use_llm(llm)
+
+    response = run_trial(client, metric, channel)
+    empty = run_trial_with_model(client, metric, channel, "")
+
+    assert response.status_code == empty.status_code == 200
+    assert all("model_id" not in call for call in llm.calls) and len(llm.calls) == 2
+    assert "Модель: <b>DeepSeek Flash</b> (deepseek-flash)" in response.text
+
+
+def test_trial_run_with_model_id_passes_it_to_the_gateway(client, db: Session):
+    metric, channel = trial_setup(db)
+    add_posts(db, channel, 2)
+    model = second_model(db)
+    llm = FakeLLM({"values": {}})
+    use_llm(llm)
+
+    response = run_trial_with_model(client, metric, channel, str(model.id))
+
+    assert response.status_code == 200
+    assert [call["model_id"] for call in llm.calls] == [model.id]
+    assert "Модель: <b>Другая модель</b> (other-m)" in response.text
+    assert "Цена прогона:" in response.text
+
+
+def test_trial_run_disabled_missing_or_bad_model_answers_400_without_a_call(client, db: Session):
+    metric, channel = trial_setup(db)
+    add_posts(db, channel, 2)
+    model = second_model(db)
+    reg.set_model_enabled(db, model.id, False)
+    db.commit()
+    llm = FakeLLM({"values": {}})
+    use_llm(llm)
+
+    for raw, text in [
+        (str(model.id), "выключена"),
+        ("999999", "не найдена"),
+        ("abc", "Неверная модель"),
+    ]:
+        response = run_trial_with_model(client, metric, channel, raw)
+        assert response.status_code == 400, raw
+        assert text in response.text, raw
+    assert llm.calls == []
+
+
+def test_metric_page_model_select_has_enabled_models_and_selects_the_assigned(client, db: Session):
+    metric, channel = trial_setup(db)
+    assigned = second_model(db)
+    off = new_model(db, new_provider(db, name="Third"), name="off-m", label="Выключенная")
+    reg.set_model_enabled(db, off.id, False)
+    reg.save_routes(db, route(db, metric_run=assigned.id))
+    db.commit()
+
+    page = client.get(f"/metrics/{metric.id}").text
+
+    assert 'name="model_id"' in page
+    assert f'<option value="{assigned.id}" selected>Другая модель</option>' in page
+    assert f'<option value="{seed_model_id(db)}">DeepSeek Flash</option>' in page
+    assert "Выключенная" not in page
 
 
 def test_trial_run_boolean_and_list_values(client, db: Session):

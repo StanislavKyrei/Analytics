@@ -43,6 +43,13 @@
           {% endfor %}
         </select>
       </label>
+      <label>Модель
+        <select name="model_id">
+          {% for id, label in models %}
+          <option value="{{ id }}"{% if id == model_selected %} selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      </label>
       <button type="submit" class="paid">Запустить (≈ {{ estimate|usd }})</button>
       <span id="profile-trial-wait" class="htmx-indicator">идёт прогон…</span>
     </form>
@@ -57,7 +64,8 @@
 </div>
 {% else %}
 <div class="card-body">
-  <p class="meta">Канал: {{ channel_name }} · цена прогона: <b>{{ cost|usd }}</b>
+  <p class="meta">Канал: {{ channel_name }} · модель: <b>{{ model.label }}</b> ({{ model.model_name }})
+    · цена прогона: <b>{{ cost|usd }}</b>
     · профиль канала не изменён</p>
 </div>
 <div class="table-wrap">

@@ -60,6 +60,13 @@
         {% endfor %}
       </select>
     </label>
+    <label>Модель
+      <select name="model_id">
+        {% for id, label in models %}
+        <option value="{{ id }}"{% if id == model_selected %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
     {{ run_button() }}
     <span id="trial-wait" class="htmx-indicator">идёт прогон…</span>
   </form>
@@ -78,7 +85,8 @@
   {% if warning %}
   <p class="status fail">{{ warning }} Прогон остановлен, показаны обработанные посты{% if not_run %}; не обработано: {{ not_run }}{% endif %}.</p>
   {% endif %}
-  <p class="meta">Цена прогона: <b>{{ cost|usd }}</b> · постов: {{ rows|length }}
+  <p class="meta">Модель: <b>{{ model.label }}</b> ({{ model.model_name }})
+    · Цена прогона: <b>{{ cost|usd }}</b> · постов: {{ rows|length }}
     · средняя доля цитат: сейчас {{ share_label(totals.old_share) }}, новая версия {{ share_label(totals.new_share) }}
     · в базу ничего не записано</p>
 </div>

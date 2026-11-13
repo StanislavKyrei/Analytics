@@ -1,4 +1,4 @@
-# core/llm_gateway — единственная точка вызова DeepSeek: бюджет, повторы, цена, учёт расхода
+# core/llm_gateway — единственная точка вызова LLM (OpenAI-совместимые API, по умолчанию DeepSeek): выбор модели, бюджет, повторы, цена, учёт расхода
 
 ## Точки входа
 - `core/llm_gateway/client.py`: `call_llm(session, *, purpose, priority, system, user, ..., model_id=None)` → `LLMResult` (`model` — имя модели, `model_id`); `get_client(model, settings, session)` лениво создаёт клиент `openai.OpenAI` провайдера модели (ключ — `registry.provider_api_key`, `max_retries=0`), кеш `_clients` по (`provider_id`, `provider_updated_at`); `parse_usage` разбирает токены ответа; `_strip_fence` снимает обёртку ```` ```json ````.
@@ -8,7 +8,7 @@
 - `core/llm_gateway/stats.py`: чтение `llm_usage` (`month_spent`, `spent_by_purpose`, `avg_cost_per_item`, `cache_share`, `version_stats`, `model_stats`) и `estimate_cost` для оценки в админке; `avg_cost_per_item`, `cache_share`, `estimate_cost` принимают `model_id` (без него `estimate_cost` берёт модель задачи по `registry.routed_model_id`).
 - `core/llm_gateway/registry.py`: провайдеры и модели LLM в базе, без `openai` и сети. Чтение: `llm_routes`, `route_key`, `routed_model_id`, `resolve_model` (→ `ResolvedModel`), `provider_api_key`, `model_ready`, `provider_secrets`. Изменение: `validate_base_url`, `create/update/delete_provider`, `set_provider_key/enabled/check`, `create/update/delete_model`, `set_model_enabled`, `save_routes`. Ошибки ввода и запретов — `LLMSetupError` (русский текст), ошибки выбора модели при вызове — `LLMError`.
 - `core/llm_gateway/purposes.py`: `base_purpose` (`*_trial` → рабочий `purpose`) без импортов; его используют `registry.py` и `stats.py` (`stats` позже импортирует `registry`, поэтому `registry` не импортирует `stats`).
-- `core/llm_gateway/ping.py`: `python -m core.llm_gateway.ping` — ручная проверка ключа, один платный вызов. Не запускать автоматически и не из тестов.
+- `core/llm_gateway/ping.py`: `python -m core.llm_gateway.ping [--model ID]` — ручная проверка ключа, один платный вызов. Без `--model` — модель `default` (`purpose="ping"`); неизвестный или выключенный номер — сообщение в stderr и код 1, без вызова. Печатает «Модель: label (model_name), провайдер X». Не запускать автоматически и не из тестов.
 
 ## Инварианты
 - `openai` импортируется только в `client.py`; остальной код зовёт `call_llm` (корневой `CLAUDE.md`, правило 1).
@@ -38,7 +38,7 @@
 - Проверка бюджета неатомарна: `check_budget` читает траты до вызова, `llm_usage` пишется после ответа. Одновременные вызывающие видят один остаток. Замок на весь вызов LLM держал бы веб и воркер, поэтому его нет — не «чинить».
 - Перерасход не больше числа одновременных вызывающих (воркер + открытые запросы админки) × цена одного вызова; цена ограничена `max_tokens` (плюс вход, в пик — `peak_multiplier`).
 - Таймауты и сбои пишутся с `cost 0`, хотя провайдер мог их посчитать: `month_spent` занижает такие траты.
-- Страховка — жёсткий лимит расходов в кабинете DeepSeek. Подробнее — `docs/ARCHITECTURE.md`, «Шлюз LLM».
+- Страховка — жёсткий лимит расходов в кабинете провайдера (у DeepSeek — platform.deepseek.com). Подробнее — `docs/ARCHITECTURE.md`, «Шлюз LLM».
 
 ## Ловушки
 - JSON-режим (`json_mode=True`, по умолчанию; у модели с `json_mode=true`) требует слово «JSON» в тексте промпта; шлюз это не проверяет. Все текущие инструкции (`USER_INSTRUCTION` в `core/extraction/build.py`, `core/metrics/only.py`) это слово содержат; новый промпт без него может быть отклонён API.

@@ -26,7 +26,7 @@
 
 ## Как проверить
 - `tests/test_profile_quick.py` (быстрый анализ, шаг, порядок в воркере), `tests/test_profile.py` (очистка, выборка, `build_profile`, `profile_step`), `tests/test_profile_stats.py` (статистика). Команды — в корневом `CLAUDE.md`, «Команды».
-- DeepSeek в тестах — подставной `llm`.
+- LLM в тестах — подставной `llm`.
 
 ## Связи
 - `core/llm_gateway/CLAUDE.md`: `call_llm`, `LLMBadResponse`, `LLMRejected`; `core/db/CLAUDE.md`: `Channel.quick`, `Channel.profile`, `CHANNEL_VERDICTS`; `core/collector/CLAUDE.md`: запись `quick["sample"]`; `core/metrics/CLAUDE.md`: `aggregate_rows`.

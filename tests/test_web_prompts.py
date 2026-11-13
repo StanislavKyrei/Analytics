@@ -21,7 +21,9 @@ from core.db.models import (
     PromptSnapshot,
 )
 from core.llm_gateway import BudgetExceeded, LLMError, LLMRejected, LLMResult, PeakHoursDeferred
+from core.llm_gateway import registry as reg
 from core.prompts import PROMPT_TEXT_MAX, activate, create_version, save_snapshot
+from tests.test_llm_registry import new_model, new_provider, route
 from web.app import app
 from web.deps import get_llm, get_session
 from web.routes.prompts import (
@@ -457,6 +459,96 @@ def test_trial_run_shows_comparison_and_writes_nothing(client, db):
     db.expire_all()
     assert counts(db) == before
     assert all(p.status == "done" for p in posts)
+
+
+def second_model(db: Session, **over):
+    """An enabled model of another provider; the commit keeps it across a rolled back request."""
+    model = new_model(db, new_provider(db), name="other-m", label="Другая модель", **over)
+    db.commit()
+    return model
+
+
+def test_trial_run_without_model_id_calls_as_before_and_shows_the_model(client, db):
+    prompt, channel, posts = trial_setup(db)
+    db.commit()
+    llm = FakeLLM()
+    use_llm(llm)
+
+    response = run_trial(client, prompt, channel)
+
+    assert response.status_code == 200
+    assert all("model_id" not in call for call in llm.calls)
+    assert "Модель: <b>DeepSeek Flash</b> (deepseek-flash)" in response.text
+
+
+def test_trial_run_empty_model_id_means_not_set(client, db):
+    prompt, channel, posts = trial_setup(db)
+    db.commit()
+    llm = FakeLLM()
+    use_llm(llm)
+
+    response = client.post(
+        f"/prompts/{prompt.id}/trial",
+        data={"channel_id": channel.id, "mode": "last", "model_id": ""},
+    )
+
+    assert response.status_code == 200
+    assert all("model_id" not in call for call in llm.calls)
+
+
+def test_trial_run_with_model_id_passes_it_to_the_gateway(client, db):
+    prompt, channel, posts = trial_setup(db)
+    model = second_model(db)
+    llm = FakeLLM()
+    use_llm(llm)
+
+    response = client.post(
+        f"/prompts/{prompt.id}/trial",
+        data={"channel_id": channel.id, "mode": "last", "model_id": str(model.id)},
+    )
+
+    assert response.status_code == 200
+    assert llm.calls and all(call["model_id"] == model.id for call in llm.calls)
+    assert "Модель: <b>Другая модель</b> (other-m)" in response.text
+    assert "Цена прогона:" in response.text
+
+
+def test_trial_run_disabled_missing_or_bad_model_answers_400_without_a_call(client, db):
+    prompt, channel, posts = trial_setup(db)
+    model = second_model(db)
+    reg.set_model_enabled(db, model.id, False)
+    db.commit()
+    llm = FakeLLM()
+    use_llm(llm)
+
+    for raw, text in [
+        (str(model.id), "выключена"),
+        ("999999", "не найдена"),
+        ("abc", "Неверная модель"),
+    ]:
+        response = client.post(
+            f"/prompts/{prompt.id}/trial",
+            data={"channel_id": channel.id, "mode": "last", "model_id": raw},
+        )
+        assert response.status_code == 400, raw
+        assert text in response.text, raw
+    assert llm.calls == []
+
+
+def test_prompt_page_model_select_has_enabled_models_and_selects_the_assigned(client, db):
+    prompt, channel, posts = trial_setup(db)
+    assigned = second_model(db)
+    off = new_model(db, new_provider(db, name="Third"), name="off-m", label="Выключенная")
+    reg.set_model_enabled(db, off.id, False)
+    reg.save_routes(db, route(db, extraction=assigned.id))
+    db.commit()
+
+    page = client.get(f"/prompts/{prompt.id}").text
+
+    assert 'name="model_id"' in page
+    assert f'<option value="{assigned.id}" selected>Другая модель</option>' in page
+    assert re.search(r'<option value="\d+">DeepSeek Flash</option>', page)  # not assigned
+    assert "Выключенная" not in page
 
 
 def test_trial_run_review_mode_uses_reviewed_posts(client, db):
@@ -1137,3 +1229,100 @@ def test_profile_and_draft_trial_routes_check_the_prompt_kind(client, db):
     assert client.post("/prompts/999999/trial/profile").status_code == 404
     assert client.post("/prompts/999999/trial/draft").status_code == 404
     assert llm.calls == []
+
+
+# --- Model choice in the digest, profile and draft trial runs ---
+
+
+def trial_case(db: Session, kind: str) -> dict:
+    """A prompt version of the kind, the trial URL, the form data and a fake with a good answer."""
+    if kind == "digest":
+        prompt, channel, posts, digest = digest_trial_setup(db)
+        answer, data = new_digest_answer(channel, posts), {}
+    elif kind == "profile":
+        prompt, channel, posts = profile_trial_setup(db)
+        answer, data = new_profile_answer(), {"channel_id": channel.id}
+    else:
+        digest_trial_setup(db)
+        prompt = make_version(db, kind="draft", text="Промпт черновика")
+        answer, data = {"text": "НОВЫЙ текст поста"}, {"story_key": "old-story"}
+    db.commit()
+    return {
+        "prompt": prompt,
+        "url": f"/prompts/{prompt.id}/trial/{kind}",
+        "data": data,
+        "llm": DigestFakeLLM(answer),
+    }
+
+
+MODEL_LINES = {  # how the result names the model
+    "digest": "Модель: <b>{label}</b> ({name})",
+    "profile": "модель: <b>{label}</b> ({name})",
+    "draft": "модель: <b>{label}</b> ({name})",
+}
+TRIAL_KINDS = ["digest", "profile", "draft"]
+
+
+@pytest.mark.parametrize("kind", TRIAL_KINDS)
+def test_other_trials_without_model_id_call_as_before_and_show_the_model(client, db, kind):
+    case = trial_case(db, kind)
+    use_llm(case["llm"])
+
+    response = client.post(case["url"], data=case["data"])
+    empty = client.post(case["url"], data={**case["data"], "model_id": ""})
+
+    assert response.status_code == 200 and empty.status_code == 200
+    assert len(case["llm"].calls) == 2
+    assert all("model_id" not in call for call in case["llm"].calls)
+    assert MODEL_LINES[kind].format(label="DeepSeek Flash", name="deepseek-flash") in response.text
+    assert "<b>$0.0200</b>" in response.text
+
+
+@pytest.mark.parametrize("kind", TRIAL_KINDS)
+def test_other_trials_with_model_id_pass_it_to_the_gateway(client, db, kind):
+    case = trial_case(db, kind)
+    model = second_model(db)
+    use_llm(case["llm"])
+
+    response = client.post(case["url"], data={**case["data"], "model_id": str(model.id)})
+
+    assert response.status_code == 200
+    assert case["llm"].calls and all(c["model_id"] == model.id for c in case["llm"].calls)
+    assert MODEL_LINES[kind].format(label="Другая модель", name="other-m") in response.text
+    assert "<b>$0.0200</b>" in response.text
+
+
+@pytest.mark.parametrize("kind", TRIAL_KINDS)
+def test_other_trials_disabled_missing_or_bad_model_answers_400_without_a_call(client, db, kind):
+    case = trial_case(db, kind)
+    model = second_model(db)
+    reg.set_model_enabled(db, model.id, False)
+    db.commit()
+    use_llm(case["llm"])
+
+    for raw, text in [
+        (str(model.id), "выключена"),
+        ("999999", "не найдена"),
+        ("abc", "Неверная модель"),
+    ]:
+        response = client.post(case["url"], data={**case["data"], "model_id": raw})
+        assert response.status_code == 400, raw
+        assert text in response.text, raw
+    assert case["llm"].calls == []
+
+
+@pytest.mark.parametrize("kind", TRIAL_KINDS)
+def test_other_trial_forms_have_enabled_models_and_select_the_assigned(client, db, kind):
+    case = trial_case(db, kind)
+    assigned = second_model(db)
+    off = new_model(db, new_provider(db, name="Third"), name="off-m", label="Выключенная")
+    reg.set_model_enabled(db, off.id, False)
+    reg.save_routes(db, route(db, **{kind: assigned.id}))
+    db.commit()
+
+    page = client.get(f"/prompts/{case['prompt'].id}").text
+
+    assert 'name="model_id"' in page
+    assert f'<option value="{assigned.id}" selected>Другая модель</option>' in page
+    assert re.search(r'<option value="\d+">DeepSeek Flash</option>', page)  # not assigned
+    assert "Выключенная" not in page

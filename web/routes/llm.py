@@ -6,6 +6,7 @@ in the answer to an invalid form (see web/CLAUDE.md).
 """
 
 from datetime import UTC, datetime
+from functools import partial
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Form, Request
@@ -216,6 +217,49 @@ def route_views(session: Session, form: dict[str, Any] | None = None) -> list[di
             }
         )
     return views
+
+
+def model_choices(session: Session, purpose: str) -> tuple[list[tuple[int, str]], int | None]:
+    """Models for the "Модель" select of a trial run: `([(id, label)], selected_id)`.
+
+    Only enabled models of enabled providers; the selected one is the model assigned to the
+    task (`purpose` is a working or a `*_trial` purpose), as the gateway would pick it.
+    """
+    rows = session.execute(
+        select(LlmModel.id, LlmModel.label)
+        .join(LlmProvider, LlmProvider.id == LlmModel.provider_id)
+        .where(LlmModel.is_enabled.is_(True), LlmProvider.is_enabled.is_(True))
+        .order_by(LlmModel.id)
+    ).all()
+    return [(row.id, row.label) for row in rows], registry.routed_model_id(session, purpose)
+
+
+def parse_model_id(raw: int | str | None) -> int | None:
+    """Form value of the model select -> id; empty or missing means "not set" (None)."""
+    if raw is None or isinstance(raw, int):
+        return raw
+    text = raw.strip()
+    if not text:
+        return None
+    if not text.isdigit() or len(text) > 9:
+        raise LLMError("Неверная модель.")
+    return int(text)
+
+
+def trial_llm(
+    session: Session, llm: Any, model_id: int | str | None, purpose: str = "default"
+) -> tuple[Any, registry.ResolvedModel]:
+    """The caller of a trial run and the model it will use.
+
+    Without `model_id` the caller is returned as is (the gateway picks the model of `purpose`);
+    with it the model is checked here (`LLMError` in Russian if missing or disabled) and the
+    caller gets `model_id`. The resolved model is for the "Модель: ..." line of the result.
+    """
+    chosen = parse_model_id(model_id)
+    resolved = registry.resolve_model(session, purpose, chosen)
+    if chosen is None:
+        return llm, resolved
+    return partial(llm, model_id=chosen), resolved
 
 
 def _context(

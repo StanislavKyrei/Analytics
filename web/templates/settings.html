@@ -26,7 +26,7 @@
     <dt>Последний тик воркера</dt><dd>{{ system.ts|local_dt }}</dd>
     {% for row in system.rows %}
     <dt>{{ row.label }}</dt>
-    <dd>{% if row.tone == "warn" %}{{ ui.badge("внимание", "warn") }} <span class="status">{{ row.value }}</span>{% elif row.ok %}{{ ui.badge("ок", "ok") }} {{ row.value }}{% else %}{{ ui.badge("ошибка", "fail") }} <span class="status fail">{{ row.value }}</span>{% if row.hint %}<br><span class="hint">{{ row.hint }}</span>{% endif %}{% endif %}</dd>
+    <dd>{% if row.tone == "plain" %}{{ row.value }}{% elif row.tone == "warn" %}{{ ui.badge("внимание", "warn") }} <span class="status">{{ row.value }}</span>{% elif row.ok %}{{ ui.badge("ок", "ok") }} {{ row.value }}{% else %}{{ ui.badge("ошибка", "fail") }} <span class="status fail">{{ row.value }}</span>{% if row.hint %}<br><span class="hint">{{ row.hint }}</span>{% endif %}{% endif %}</dd>
     {% endfor %}
     <dt>Постов в очереди</dt><dd>{{ system.posts_new if system.posts_new is not none else "—" }}</dd>
     <dt>Постов с ошибкой</dt><dd>{{ system.posts_error if system.posts_error is not none else "—" }}</dd>

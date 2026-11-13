@@ -25,6 +25,7 @@ from core.worker_status import (
     ERROR_TEXT_LIMIT,
     TELEGRAM_LABELS,
     build_status,
+    db_size_bytes,
     redact,
     write_status,
 )
@@ -296,6 +297,44 @@ def test_posts_counts(db):
     after = _status(db)
     assert after["posts_new"] - before["posts_new"] == 2
     assert after["posts_error"] - before["posts_error"] == 1
+
+
+def test_status_disk_fields_from_disk_usage(db):
+    seen = []
+
+    def fake(path):
+        seen.append(path)
+        return SimpleNamespace(total=100 * 1024**3, used=0, free=12_345_678_901)
+
+    status = _status(db, disk_usage=fake)
+    assert seen == ["/"]
+    assert status["disk_free_pct"] == 11.5
+    assert status["disk_free_gb"] == 11.5
+
+
+def test_status_disk_failure_gives_none_and_status_is_still_built(db):
+    def broken(path):
+        raise OSError("no disk")
+
+    status = _status(db, disk_usage=broken)
+    assert status["disk_free_pct"] is None and status["disk_free_gb"] is None
+    assert status["telegram"] == "ok"
+    zero = _status(db, disk_usage=lambda p: SimpleNamespace(total=0, used=0, free=0))
+    assert zero["disk_free_pct"] is None
+
+
+def test_status_db_size_is_positive_and_json_serializable(db):
+    status = _status(db)
+    assert isinstance(status["db_size_bytes"], int) and status["db_size_bytes"] > 0
+    json.dumps(status)
+
+
+def test_status_db_size_failure_gives_none(db, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(db, "scalar", boom)
+    assert db_size_bytes(db) is None
 
 
 def test_write_status_upserts_one_row(db):

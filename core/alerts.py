@@ -30,7 +30,8 @@ _logged: set[str] = set()  # failure reasons already logged in this process
 
 ALERT_REPEAT = timedelta(hours=6)  # the same bad event is repeated no sooner than this
 
-EVENTS = ("telegram", "deepseek", "budget", "step_error")
+EVENTS = ("telegram", "deepseek", "budget", "disk", "step_error")
+DISK_FREE_MIN_PCT = 15  # free space below this (percent) is a bad `disk` event
 TELEGRAM_BAD = ("no_account", "not_authorized", "secret_unreadable")
 STEP_SIG_TEXT_LIMIT = 100
 
@@ -39,6 +40,7 @@ EVENT_PATH = {
     "telegram": "/dev",
     "deepseek": "/settings",
     "budget": "/settings",
+    "disk": "/settings",
     "step_error": "/settings",
 }
 
@@ -53,6 +55,7 @@ RECOVERY_TEXTS = {
     "telegram": "Восстановлено: аккаунт Telegram снова работает, сбор постов идёт.",
     "deepseek": "Восстановлено: ключ DeepSeek снова принимается.",
     "budget": "Восстановлено: месячный бюджет DeepSeek больше не исчерпан.",
+    "disk": "Восстановлено: на диске снова достаточно места.",
 }
 
 
@@ -109,6 +112,20 @@ def _budget(session: Session, now: datetime, admin_url: str) -> Check:
     return Check(False, "", "")
 
 
+def _disk(status: dict[str, Any], admin_url: str) -> Check:
+    pct = status.get("disk_free_pct")
+    if isinstance(pct, bool) or not isinstance(pct, int | float) or pct >= DISK_FREE_MIN_PCT:
+        return Check(False, "", "")  # no measurement (or an old status): nothing to report
+    gb = status.get("disk_free_gb")
+    size = f" ({gb:.1f} ГБ)" if isinstance(gb, int | float) and not isinstance(gb, bool) else ""
+    text = (
+        f"Мало места на диске сервера: свободно {pct:.1f}%{size}. "
+        "Освободите место: старые бэкапы, `docker image prune`.\n"
+        f"{_link('disk', admin_url)}"
+    )
+    return Check(True, "low", text)
+
+
 def _step_error(status: dict[str, Any], admin_url: str) -> Check:
     error = status.get("last_error")
     if not isinstance(error, dict) or not error.get("step"):
@@ -134,6 +151,7 @@ def evaluate(
         "telegram": _telegram(status, base),
         "deepseek": _deepseek(status, base),
         "budget": _budget(session, now, base),
+        "disk": _disk(status, base),
         "step_error": _step_error(status, base),
     }
 

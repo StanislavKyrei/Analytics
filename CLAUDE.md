@@ -52,7 +52,8 @@ worker/main.py            цикл воркера: тик раз в минуту
 mcp_server/               MCP-сервер для Claude, только чтение → свой CLAUDE.md
 prompts/                  стартовые тексты промптов <kind>_v<N>.md → свой CLAUDE.md
 tests/                    pytest на реальном PostgreSQL → свой CLAUDE.md
-docs/                     ARCHITECTURE.md, CHECKLIST.md, spec/, requests/ (постановки)
+ops/                      backup.sh, restore-check.sh, deploy.sh — бэкап, проверка восстановления, деплой на сервере (bash, `.env` не читают) → docs/DEPLOY.md
+docs/                     ARCHITECTURE.md, CHECKLIST.md, DEPLOY.md, spec/, requests/ (постановки)
 docs/tasks/               планы и STATUS.md; законченные планы — в docs/tasks/archive/
 .claude/                  агенты, команды /task и /auto, settings.json
 ```
@@ -63,6 +64,7 @@ docs/tasks/               планы и STATUS.md; законченные пла
 - `CLAUDE.md` папки подгружается сам, когда читаешь файлы из неё: там контракты и ловушки этого модуля
 - `docs/requests/<ID>.md` — постановка (что сделать); `docs/tasks/<ID>-*.md` — план; `docs/tasks/STATUS.md` — что уже сделано
 - `docs/CHECKLIST.md` — шаги автора с ключами (DeepSeek, Telegram, Bot API); `docs/spec/` — продуктовые постановки высокого уровня
+- `docs/DEPLOY.md` — переезд на VPS и эксплуатация: настройка Ubuntu, перенос базы, доступ к админке, cron, бэкапы (`ops/`), деплой
 - Противоречие между постановкой, `docs/ARCHITECTURE.md` и кодом — раздел «Спецификации» ниже
 
 ## Экономия контекста
@@ -85,7 +87,7 @@ make на хосте нет (Python тоже); `Makefile` — справка д�
 
 ## Жёсткие правила
 1. Вызовы LLM — только через `core/llm_gateway`. Режим размышления DeepSeek выключен по умолчанию и включается только явным параметром.
-2. Никогда не читать и не выводить `.env`, `*.session` и содержимое папки `secrets/`. Из окружения приходят только `DATABASE_URL`/`POSTGRES_*`, `DEEPSEEK_API_KEY`, `SECRETS_KEY`, `APP_TZ`, `ADMIN_URL`, `MCP_DB_PASSWORD`. Секреты Telegram (api_hash, строка сессии, токены ботов) хранятся в базе только зашифрованными (`core/secrets_box.py`). Значения секретов никогда не показываются в админке, логах, `worker_status`, ответах MCP и сообщениях об ошибках.
+2. Никогда не читать и не выводить `.env`, `*.session` и содержимое папки `secrets/`. Из окружения приходят только `DATABASE_URL`/`POSTGRES_*`, `DEEPSEEK_API_KEY`, `SECRETS_KEY`, `APP_TZ`, `ADMIN_URL`, `MCP_DB_PASSWORD`, `HEALTHCHECK_URL` (адрес внешнего монитора, необязателен; содержит токен). Секреты Telegram (api_hash, строка сессии, токены ботов) хранятся в базе только зашифрованными (`core/secrets_box.py`). Значения секретов никогда не показываются в админке, логах, `worker_status`, ответах MCP и сообщениях об ошибках.
 3. Схема БД меняется только миграцией Alembic.
 4. Новые зависимости — только если промпт это разрешает.
 5. Telegram: только чтение. Пауза между запросами; при FloodWait — ждать указанное время. Аккаунт-коллектор ничего не отправляет. Исключение — только вход в аккаунт (запрос кода, ввод кода, пароль 2FA, `get_me`): в чаты и каналы аккаунт по-прежнему не пишет.

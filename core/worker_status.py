@@ -5,12 +5,13 @@ The bot and the chats come from the database (`core.telegram_setup`), not from `
 `last_error` is kept between ticks until a new step error replaces it; its text is redacted.
 """
 
-from collections.abc import Iterable
+import shutil
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote, quote_plus
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
@@ -23,6 +24,7 @@ from core.telegram_setup import default_publish_target, known_secrets, notify_ro
 SETTING_KEY = "worker_status"
 ERROR_TEXT_LIMIT = 300
 WORKER_STALE = timedelta(minutes=5)  # no tick for this long -> the admin shows a banner
+GB = 1024**3
 
 TELEGRAM_LABELS = {
     "ok": "ок",
@@ -67,6 +69,7 @@ def _secret_values(settings: Settings) -> list[str]:
         settings.postgres_password,
         settings.mcp_db_password,
         settings.secrets_key,
+        settings.healthcheck_url,
     ):
         if secret is None:
             continue
@@ -107,6 +110,28 @@ def _count_posts(session: Session, status: str) -> int:
     return session.scalar(select(func.count()).select_from(Post).where(Post.status == status)) or 0
 
 
+def measure_disk(
+    disk_usage: Callable[[str], Any] = shutil.disk_usage,
+) -> tuple[float | None, float | None]:
+    """(free %, free GB) of the root filesystem, 1 decimal each; (None, None) on failure."""
+    try:
+        usage = disk_usage("/")
+        if not usage.total:
+            return None, None
+        return round(usage.free * 100 / usage.total, 1), round(usage.free / GB, 1)
+    except Exception:  # a failed measurement must not stop the status from being written
+        return None, None
+
+
+def db_size_bytes(session: Session) -> int | None:
+    """Size of the current database; None on failure (a savepoint keeps the transaction usable)."""
+    try:
+        with session.begin_nested():
+            return int(session.scalar(text("SELECT pg_database_size(current_database())")))
+    except Exception:
+        return None
+
+
 def build_status(
     settings: Settings,
     session: Session,
@@ -115,11 +140,12 @@ def build_status(
     auth_failed: bool,
     last_error: tuple[str, str] | None,
     now: datetime,
+    disk_usage: Callable[[str], Any] = shutil.disk_usage,
 ) -> dict[str, Any]:
     """The status dict for `worker_status`.
 
     `last_error` is the (step, text) of a new step error of this tick; without one the previous
-    stored error is kept (it was redacted when it was written).
+    stored error is kept (it was redacted when it was written). `disk_usage` is replaced in tests.
     """
     if last_error is not None:
         error: dict[str, str] | None = {
@@ -132,6 +158,7 @@ def build_status(
         old = previous.get("last_error") if isinstance(previous, dict) else None
         error = old if isinstance(old, dict) else None
     routes = notify_routes(session)
+    disk_free_pct, disk_free_gb = measure_disk(disk_usage)
     return {
         "ts": now.isoformat(),
         "telegram": telegram,
@@ -143,6 +170,9 @@ def build_status(
         "secrets_key_fallback": fallback_key_in_use(settings),
         "posts_new": _count_posts(session, "new"),
         "posts_error": _count_posts(session, "error"),
+        "disk_free_pct": disk_free_pct,
+        "disk_free_gb": disk_free_gb,
+        "db_size_bytes": db_size_bytes(session),
         "last_error": error,
     }
 

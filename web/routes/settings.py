@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from core import worker_status
+from core.alerts import DISK_FREE_MIN_PCT
 from core.db.models import LlmUsage
 from core.db.settings import get_setting, set_setting
 from core.llm_gateway.stats import (
@@ -95,6 +96,50 @@ KEY_FALLBACK_TEXT = (
 )
 
 
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value)
+
+
+def format_size(size_bytes: float) -> str:
+    """Database size: MB below one GB, GB above."""
+    gb = size_bytes / worker_status.GB
+    if gb >= 1:
+        return f"{gb:.1f} ГБ"
+    return f"{size_bytes / 1024**2:.0f} МБ"
+
+
+def _disk_rows(status: dict) -> list[dict]:
+    """Rows 'Диск' and 'Размер базы'; a missing or unmeasured field (old status) gives no row."""
+    rows = []
+    pct = _number(status.get("disk_free_pct"))
+    if pct is not None:
+        gb = _number(status.get("disk_free_gb"))
+        low = pct < DISK_FREE_MIN_PCT
+        rows.append(
+            {
+                "label": "Диск",
+                "value": f"свободно {pct:.1f}%" + (f" ({gb:.1f} ГБ)" if gb is not None else ""),
+                "ok": not low,
+                "tone": "warn" if low else None,
+                "hint": None,
+            }
+        )
+    size = _number(status.get("db_size_bytes"))
+    if size is not None:
+        rows.append(
+            {
+                "label": "Размер базы",
+                "value": format_size(size),
+                "ok": True,
+                "tone": "plain",
+                "hint": None,
+            }
+        )
+    return rows
+
+
 def system_state(session: Session) -> dict:
     """The 'system state' block: rows (label, value, ok, hint) from `settings.worker_status`."""
     status = get_setting(session, worker_status.SETTING_KEY)
@@ -138,6 +183,7 @@ def system_state(session: Session) -> dict:
                 "hint": None,
             }
         )
+    rows.extend(_disk_rows(status))
     last_error = status.get("last_error")
     if isinstance(last_error, dict):
         last_error = {

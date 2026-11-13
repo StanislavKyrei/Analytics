@@ -612,6 +612,54 @@ def test_system_block_explicit_secrets_key_is_set(client: TestClient, db: Sessio
     assert "запасной" not in client.get("/settings").text
 
 
+def disk_rows(db: Session) -> dict:
+    rows = {r["label"]: r for r in build_context(db)["system"]["rows"]}
+    return {k: rows.get(k) for k in ("Диск", "Размер базы")}
+
+
+def test_system_block_shows_disk_and_db_size(client: TestClient, db: Session):
+    put_status(
+        db,
+        status_dict(
+            datetime.now(UTC), disk_free_pct=42.5, disk_free_gb=17.3, db_size_bytes=250 * 1024**2
+        ),
+    )
+    rows = disk_rows(db)
+    assert rows["Диск"]["value"] == "свободно 42.5% (17.3 ГБ)"
+    assert rows["Диск"]["ok"] is True and rows["Диск"]["tone"] is None
+    assert rows["Размер базы"]["value"] == "250 МБ" and rows["Размер базы"]["tone"] == "plain"
+    text = client.get("/settings").text
+    assert "Диск" in text and "свободно 42.5% (17.3 ГБ)" in text
+    assert "Размер базы" in text and "250 МБ" in text
+
+
+def test_system_block_db_size_in_gb(db: Session):
+    put_status(db, status_dict(datetime.now(UTC), db_size_bytes=3 * 1024**3))
+    assert disk_rows(db)["Размер базы"]["value"] == "3.0 ГБ"
+
+
+@pytest.mark.parametrize(("pct", "warn"), [(14.9, True), (15.0, False)])
+def test_system_block_disk_warns_below_15_percent(
+    client: TestClient, db: Session, pct: float, warn: bool
+):
+    put_status(db, status_dict(datetime.now(UTC), disk_free_pct=pct, disk_free_gb=3.0))
+    row = disk_rows(db)["Диск"]
+    assert (row["tone"] == "warn") is warn
+    assert row["ok"] is (not warn)
+    assert ("внимание" in client.get("/settings").text) is warn
+
+
+def test_old_status_and_failed_measurements_have_no_disk_rows(client: TestClient, db: Session):
+    put_status(db, status_dict(datetime.now(UTC)))
+    assert disk_rows(db) == {"Диск": None, "Размер базы": None}
+    put_status(
+        db,
+        status_dict(datetime.now(UTC), disk_free_pct=None, disk_free_gb=None, db_size_bytes=None),
+    )
+    assert disk_rows(db) == {"Диск": None, "Размер базы": None}
+    assert "Размер базы" not in client.get("/settings").text
+
+
 def test_old_status_without_secrets_key_field_has_no_key_row(client: TestClient, db: Session):
     put_status(db, status_dict(datetime.now(UTC)))
     assert key_row(db) is None

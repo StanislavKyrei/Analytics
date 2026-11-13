@@ -1,0 +1,90 @@
+{% import "_ui.html" as ui %}
+{% if message %}<p class="status ok">{{ message }}</p>{% endif %}
+{% if error %}<p class="status fail">{{ error }}</p>{% endif %}
+{% if providers %}
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Имя</th><th>Тип</th><th>Адрес API</th><th>Ключ</th><th>Состояние</th><th>Последняя проверка</th><th></th></tr></thead>
+  <tbody>
+  {% for p in providers %}
+    {% set editing = form.get("id") == p.id %}
+    <tr>
+      <td>{{ p.name }}</td>
+      <td>{{ p.kind_label }}</td>
+      <td class="meta">{{ p.base_url }}</td>
+      <td>
+        {% if p.key_state == "set" %}{{ ui.badge("задан", "ok") }}
+        {% elif p.key_state == "env" %}{{ ui.badge("из окружения", "info") }}
+        {% elif p.key_state == "unreadable" %}{{ ui.badge("не читается — введите заново", "fail") }}
+        {% else %}{{ ui.badge("нет", "warn") }}{% endif %}
+      </td>
+      <td>{% if p.is_enabled %}{{ ui.badge("включён", "ok") }}{% else %}{{ ui.badge("выключен", "muted") }}{% endif %}</td>
+      <td>
+        {% if p.last_check_at %}
+          <span class="meta">{{ p.last_check_at|local_dt }}</span>
+          {% if p.last_check_result %}<br>{{ p.last_check_result }}{% endif %}
+        {% else %}—{% endif %}
+      </td>
+      <td>
+        <div class="btn-group">
+          {% if p.is_enabled %}
+          <form class="inline" hx-post="/llm/providers/{{ p.id }}/disable" hx-target="#llm-providers" hx-swap="innerHTML"
+                method="post" action="/llm/providers/{{ p.id }}/disable">
+            <button type="submit">Выключить</button>
+          </form>
+          {% else %}
+          <form class="inline" hx-post="/llm/providers/{{ p.id }}/enable" hx-target="#llm-providers" hx-swap="innerHTML"
+                method="post" action="/llm/providers/{{ p.id }}/enable">
+            <button type="submit" class="ok">Включить</button>
+          </form>
+          {% endif %}
+          <form class="inline" hx-post="/llm/providers/{{ p.id }}/delete" hx-target="#llm-providers" hx-swap="innerHTML"
+                hx-confirm="Удалить провайдера «{{ p.name }}»?" method="post" action="/llm/providers/{{ p.id }}/delete">
+            <button type="submit" class="danger">Удалить</button>
+          </form>
+        </div>
+        <details{% if editing %} open{% endif %}>
+          <summary>Изменить</summary>
+          <form class="stack" hx-post="/llm/providers/{{ p.id }}" hx-target="#llm-providers" hx-swap="innerHTML"
+                hx-disabled-elt="find button" method="post" action="/llm/providers/{{ p.id }}">
+            <label>Имя <input type="text" name="name" required maxlength="200" value="{{ form.name if editing else p.name }}"></label>
+            <label>Адрес API <input type="text" name="base_url" required maxlength="300" value="{{ form.base_url if editing else p.base_url }}"></label>
+            <button type="submit">Сохранить</button>
+            <span class="hint">Смена адреса сотрёт ключ: он не должен уйти на другой сервер.</span>
+          </form>
+          <form class="stack" hx-post="/llm/providers/{{ p.id }}/key" hx-target="#llm-providers" hx-swap="innerHTML"
+                hx-disabled-elt="find button" method="post" action="/llm/providers/{{ p.id }}/key">
+            <label>Новый ключ <input type="password" name="api_key" required maxlength="500" autocomplete="off"></label>
+            <button type="submit">Заменить ключ</button>
+            <span class="hint">Ключ хранится в базе зашифрованным и больше не показывается.</span>
+          </form>
+        </details>
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% if providers_more %}<p class="meta">Показаны первые {{ provider_limit }}.</p>{% endif %}
+{% else %}
+<p>Провайдеров нет.</p>
+{% endif %}
+
+<details{% if form.get("add") %} open{% endif %}>
+  <summary>＋ Добавить провайдера</summary>
+  <form class="stack" hx-post="/llm/providers" hx-target="#llm-providers" hx-swap="innerHTML"
+        hx-disabled-elt="find button" method="post" action="/llm/providers">
+    <label>Имя <input type="text" name="name" required maxlength="200" value="{{ form.name if form.get('add') else '' }}"></label>
+    <label>Тип
+      <select name="kind">
+        {% for value, title in kinds %}
+        <option value="{{ value }}"{% if form.get("add") and form.kind == value %} selected{% endif %}>{{ title }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Адрес API (base URL) <input type="text" name="base_url" required maxlength="300" placeholder="https://api.example.com/v1" value="{{ form.base_url if form.get('add') else '' }}"></label>
+    <label>Ключ <input type="password" name="api_key" maxlength="500" autocomplete="off"></label>
+    <button type="submit" class="primary">Добавить провайдера</button>
+    <span class="hint">Только https:// (http:// — для localhost, 127.0.0.1 и host.docker.internal). Ключ можно не вводить только у типа DeepSeek: тогда берётся DEEPSEEK_API_KEY из окружения. У OpenAI-совместимого провайдера ключ обязателен (для локального Ollama подойдёт любая строка).</span>
+  </form>
+</details>

@@ -23,27 +23,6 @@
     <input type="text" name="reserve" value="{{ s.form.reserve }}" inputmode="decimal" required>
   </label>
 {% endcall %}
-{% elif name == "prices" %}
-{% call frame("prices", "Цены, $ за 1 млн токенов", s, "/settings/prices", "Сверьте с прайсом провайдера. В пиковые часы цена умножается на множитель.") %}
-  <label>Вход
-    <input type="text" name="input" value="{{ s.form.input }}" inputmode="decimal" required>
-  </label>
-  <label>Вход из кеша
-    <input type="text" name="input_cached" value="{{ s.form.input_cached }}" inputmode="decimal" required>
-  </label>
-  <label>Выход
-    <input type="text" name="output" value="{{ s.form.output }}" inputmode="decimal" required>
-  </label>
-  <label>Множитель в пик (не меньше 1)
-    <input type="text" name="peak_multiplier" value="{{ s.form.peak_multiplier }}" inputmode="decimal" required>
-  </label>
-{% endcall %}
-{% elif name == "peak" %}
-{% call frame("peak", "Пиковые часы (UTC)", s, "/settings/peak", "Интервалы через запятую, например «1-4, 6-10»: час начала включается, час конца — нет; часы от 0 до 24. Пусто — пиковых часов нет.") %}
-  <label>Интервалы
-    <input type="text" name="hours" value="{{ s.form.hours }}" placeholder="1-4, 6-10">
-  </label>
-{% endcall %}
 {% elif name == "digest_times" %}
 {% call frame("digest_times", "Расписание сводок (Asia/Tbilisi)", s, "/settings/digest-times", "Время ЧЧ:ММ через запятую, например «08:30, 19:00».") %}
   <label>Время

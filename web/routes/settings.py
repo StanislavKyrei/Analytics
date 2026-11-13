@@ -370,7 +370,9 @@ def parse_lines(raw: str, name: str) -> list[str]:
 
 # --- Section state for the templates ---
 
-SECTIONS = ("limits", "prices", "peak", "digest_times", "confidence", "roles", "schools")
+SECTIONS = ("limits", "digest_times", "confidence", "roles", "schools")
+# Prices and peak hours are edited on the model card (/llm); parse_prices, parse_peak_hours and
+# PRICE_FIELDS are shared with it.
 PRICE_FIELDS = (
     ("input", "Вход"),
     ("input_cached", "Вход из кеша"),
@@ -387,25 +389,6 @@ def section_form(session: Session, name: str) -> dict:
             "limit": fmt_num(float(get_setting(session, "monthly_limit_usd", 20))),
             "reserve": fmt_num(float(get_setting(session, "reserve_usd", 8))),
         }
-    if name == "prices":
-        prices = get_setting(session, "llm_prices", {})
-        if not isinstance(prices, dict):
-            prices = {}
-        # A missing key shows 0 (as before); a broken value shows an empty field.
-        return {
-            key: fmt_num(float(prices.get(key, 0))) if is_number(prices.get(key, 0)) else ""
-            for key, _ in PRICE_FIELDS
-        }
-    if name == "peak":
-        hours = get_setting(session, "peak_hours_utc", [])
-        if not isinstance(hours, list):
-            hours = []
-        pairs = [
-            h
-            for h in hours
-            if isinstance(h, list | tuple) and len(h) == 2 and all(map(is_number, h))
-        ]
-        return {"hours": ", ".join(f"{fmt_num(a)}-{fmt_num(b)}" for a, b in pairs)}
     if name == "digest_times":
         return {"times": ", ".join(get_setting(session, "digest_times", []) or [])}
     if name == "confidence":
@@ -484,29 +467,6 @@ def save_limits(
 ):
     raw = {"limit": limit, "reserve": reserve}
     return apply(request, session, "limits", raw, lambda: parse_limits(limit, reserve))
-
-
-@router.post("/settings/prices", response_class=HTMLResponse)
-def save_prices(
-    request: Request,
-    session: SessionDep,
-    input: str = Form(""),
-    input_cached: str = Form(""),
-    output: str = Form(""),
-    peak_multiplier: str = Form(""),
-):
-    raw = {
-        "input": input,
-        "input_cached": input_cached,
-        "output": output,
-        "peak_multiplier": peak_multiplier,
-    }
-    return apply(request, session, "prices", raw, lambda: parse_prices(raw))
-
-
-@router.post("/settings/peak", response_class=HTMLResponse)
-def save_peak(request: Request, session: SessionDep, hours: str = Form("")):
-    return apply(request, session, "peak", {"hours": hours}, lambda: parse_peak_hours(hours))
 
 
 @router.post("/settings/digest-times", response_class=HTMLResponse)

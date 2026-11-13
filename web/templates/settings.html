@@ -93,8 +93,9 @@
 {# Section: editable settings; every form saves on its own and replaces its block via HTMX. #}
 <section id="current-settings">
   <h2>Настройки</h2>
+  <p class="hint">Цены и часы пик — в карточке модели: <a href="/llm">«Модели LLM»</a> (/llm).</p>
   <div class="grid-2 settings-grid">
-  {% for name in ("limits", "prices", "peak", "digest_times", "confidence", "roles", "schools") %}
+  {% for name in ("limits", "digest_times", "confidence", "roles", "schools") %}
   {{ render(name, sections[name]) }}
   {% endfor %}
   </div>
@@ -106,7 +107,7 @@
   <table class="compact">
     <thead>
       <tr>
-        <th>Время</th><th>Назначение</th><th>Приоритет</th>
+        <th>Время</th><th>Назначение</th><th>Модель</th><th>Приоритет</th>
         <th class="num">Постов</th><th class="num">Вход</th><th class="num">Кеш</th><th class="num">Выход</th>
         <th class="num">Цена</th><th>Пик</th><th>Результат</th>
       </tr>
@@ -116,6 +117,7 @@
       <tr>
         <td>{{ c.ts|local_dt }}</td>
         <td>{{ purpose_label(c.purpose) }}</td>
+        <td>{{ c.model }}</td>
         <td>{{ c.priority }}</td>
         <td class="num">{{ c.items if c.items is not none else "—" }}</td>
         <td class="num">{{ c.input_tokens }}</td>
@@ -127,7 +129,7 @@
           <details class="call-error"><summary>текст ошибки</summary><p class="hint">{{ c.error|clip(200) }}</p></details>{% endif %}{% endif %}</td>
       </tr>
     {% else %}
-      <tr><td colspan="10">Вызовов LLM пока не было.</td></tr>
+      <tr><td colspan="11">Вызовов LLM пока не было.</td></tr>
     {% endfor %}
     </tbody>
   </table>

@@ -120,7 +120,7 @@
 - Часы пик — у модели (`llm_models.peak_hours_utc`, `[]` — пиков нет): часы UTC, начало включительно, конец нет; интервал с началом больше конца переходит через полночь. Ключ `settings.peak_hours_utc` шлюз больше не читает.
 - Цены — у модели (`llm_models.prices`): USD за 1 млн токенов — `input`, `input_cached`, `output`, `peak_multiplier` (в пик цена × множитель). Ключ `settings.llm_prices` шлюз больше не читает; запасных цен в коде нет.
 - Кеш входа: `prompt_tokens_details.prompt_cache_hit_tokens` (DeepSeek), иначе `usage.prompt_cache_hit_tokens`, иначе `prompt_tokens_details.cached_tokens` (OpenAI).
-- Границы ввода в админке (`web/routes/settings.py`): `monthly_limit_usd` > 0 и ≤ `MAX_MONTHLY_LIMIT_USD` (100; выше — поднимать константу в коде), `reserve_usd` от 0 до лимита; цены `input` и `output` строго > 0, `input_cached` ≥ 0, `peak_multiplier` ≥ 1.
+- Границы ввода в админке: `monthly_limit_usd` > 0 и ≤ `MAX_MONTHLY_LIMIT_USD` (100; выше — поднимать константу в коде), `reserve_usd` от 0 до лимита (`web/routes/settings.py`). Цены и часы пик вводятся только в форме модели на `/llm`: `input` и `output` строго > 0, `input_cached` ≥ 0, `peak_multiplier` ≥ 1; разбор — `parse_prices` и `parse_peak_hours` из `web/routes/settings.py` (форм цен и пиков на `/settings` нет).
 - `check_budget` (`core/llm_gateway/pricing.py`): `daily` — `BudgetExceeded`, если траты ≥ `monthly_limit_usd`, пик не мешает; `backfill` — `BudgetExceeded`, если траты ≥ `monthly_limit_usd - reserve_usd` (резерв только для `daily`), иначе `PeakHoursDeferred` в пик. Бюджет проверяется раньше пика.
 
 Допустимый перерасход (проверка бюджета неатомарна):
@@ -211,8 +211,8 @@
 |---|---|---|---|
 | `monthly_limit_usd` | месячный лимит расходов, USD | 20 | читает `core/llm_gateway/client.py`, `web/routes/settings.py`, `web/templating.py`; пишет `web/routes/settings.py` (`save_limits`); правила — «Шлюз LLM» |
 | `reserve_usd` | резерв для `daily` | 8 | как `monthly_limit_usd` |
-| `peak_hours_utc` | часы пик UTC | `[[1, 4], [6, 10]]` | читает `client.py`, `web/routes/settings.py`; пишет `save_peak`; «Шлюз LLM»; после 0016 не читаются (часы пик теперь у модели, `llm_models.peak_hours_utc`; миграция 0016 перенесла значение в сидовую модель) |
-| `llm_prices` | цены за 1 млн токенов | `_DEFAULT_PRICES` | читает `client.py`, `web/routes/settings.py`; пишет `save_prices`; «Шлюз LLM»; после 0016 не читаются (цены теперь у модели, `llm_models.prices`) |
+| `peak_hours_utc` | часы пик UTC (устарел) | `[[1, 4], [6, 10]]` | никто не читает и не пишет (часы пик — у модели, `llm_models.peak_hours_utc`, форма на `/llm`); миграция 0016 перенесла значение в сидовую модель; ключ остаётся в базе |
+| `llm_prices` | цены за 1 млн токенов (устарел) | нет | никто не читает и не пишет (цены — у модели, `llm_models.prices`, форма на `/llm`); миграция 0016 перенесла значение в сидовую модель; ключ остаётся в базе |
 | `llm_routes` | назначение моделей на задачи: `{"default": id модели, "extraction" \| "metric_run" \| "digest" \| "draft" \| "channel_quick" \| "profile": id \| null}`; `null` — значит `default` | миграция 0016: `default` = сидовая модель `deepseek-flash`, остальные `null` | читает и пишет `core/llm_gateway/registry.py` |
 | `confidence_scale` | уровень уверенности прогноза → вероятность: список `{level, hedges, probability}` | `[]` (миграция: уровни 0–6) | читает `core/extraction/run.py` (`save_results`), `web/routes/settings.py`; пишет `save_confidence` (меняются только вероятности) |
 | `digest_times` | слоты сводки, `HH:MM` по Asia/Tbilisi | `[]` (`["08:30", "19:00"]`) | читает `core/digest/schedule.py`, `web/routes/digests.py`, `web/routes/settings.py`; пишет `save_digest_times` |

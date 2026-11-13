@@ -22,6 +22,7 @@ from core.db.models import (
 )
 from core.db.settings import set_setting
 from core.forecasts import FORECAST_STATUSES, local_today
+from core.llm_gateway import registry as reg
 from tests.test_forecasts import add_forecast, make_channel, make_extraction
 from tests.test_web_channels import add_extraction as channels_extraction
 from tests.test_web_channels import make_channel as channels_make
@@ -473,6 +474,14 @@ def test_forecasts_tabs_render(client, db, tab):
 def test_settings_page_with_data_renders(client, db):
     add_usage(db, 1.5)
     assert_page(client.get("/settings"))
+
+
+def test_llm_page_with_data_renders(client, db):
+    provider = reg.create_provider(
+        db, name="Smoke", kind="openai_compat", base_url="https://s.example/v1", api_key="sk-smoke"
+    )
+    reg.set_provider_check(db, provider.id, "ок", datetime.now(UTC))
+    assert_page(client.get("/llm"))
 
 
 @pytest.mark.parametrize("status", ["authorized", "code_sent", "password_needed", "disabled"])

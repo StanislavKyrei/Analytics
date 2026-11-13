@@ -152,7 +152,7 @@ def post_reextract(request: Request, post_id: int, session: SessionDep, llm: Llm
         save_results(session, batch)  # a post in `batch.failed` becomes `error` with the reason
         session.commit()
     except BudgetExceeded:
-        return fail("Месячный лимит расходов на DeepSeek исчерпан.")
+        return fail("Месячный лимит расходов на LLM исчерпан.")
     except PeakHoursDeferred:
         return fail("Сейчас часы пик: вызов отложен, попробуйте позже.")
     except ExtractionFailed as e:
@@ -165,7 +165,7 @@ def post_reextract(request: Request, post_id: int, session: SessionDep, llm: Llm
         session.refresh(post)
         return _render_block(request, session, post, status_code=400, error=str(e))
     except LLMError as e:
-        return fail(f"Ошибка обращения к DeepSeek: {e}")
+        return fail(f"Ошибка обращения к LLM: {e}")
     except LookupError:
         return fail("Нет активного промпта извлечения.")
     session.refresh(post)

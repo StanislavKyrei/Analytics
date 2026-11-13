@@ -76,7 +76,8 @@ def test_telegram_ok_and_missing(db):
 def test_deepseek(db):
     bad = run(db, status(deepseek="rejected"))["deepseek"]
     assert bad.bad
-    assert_text(bad.text, "/settings")
+    assert_text(bad.text, "/llm")
+    assert bad.text.startswith("Ключ LLM не принят")
     assert not run(db, status(deepseek="no_key"))["deepseek"].bad
     assert not run(db, status(deepseek="ok"))["deepseek"].bad
 
@@ -90,6 +91,7 @@ def test_budget_over_limit(db):
     assert check.bad
     assert_text(check.text, "/settings")
     assert "$5.00" in check.text
+    assert check.text.startswith("Месячный бюджет LLM исчерпан")
 
 
 def test_budget_counts_only_current_month(db):
@@ -104,6 +106,24 @@ def test_budget_default_limit(db):
     assert not run(db, status())["budget"].bad
     usage(db, 0.1)
     assert run(db, status())["budget"].bad
+
+
+def test_disk_threshold(db):
+    low = run(db, status(disk_free_pct=14.9, disk_free_gb=5.5))["disk"]
+    assert low.bad and low.sig == "low"
+    assert "свободно 14.9% (5.5 ГБ)" in low.text
+    assert "docker image prune" in low.text
+    assert_text(low.text, "/settings")
+    assert not run(db, status(disk_free_pct=15, disk_free_gb=5.5))["disk"].bad
+    assert not run(db, status(disk_free_pct=15.0))["disk"].bad
+    assert not run(db, status(disk_free_pct=None))["disk"].bad
+    assert not run(db, status())["disk"].bad  # old status without the field
+    assert not run(db, status(disk_free_pct="3"))["disk"].bad
+    assert run(db, status(disk_free_pct=0))["disk"].bad
+
+
+def test_disk_text_without_gb(db):
+    assert "свободно 9.0%." in run(db, status(disk_free_pct=9))["disk"].text
 
 
 def test_step_error_sig_and_text(db):
@@ -157,12 +177,24 @@ def test_default_admin_url_from_settings(db, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("event", "path"), [("telegram", "/dev"), ("deepseek", "/settings"), ("budget", "/settings")]
+    ("event", "path"),
+    [
+        ("telegram", "/dev"),
+        ("deepseek", "/llm"),
+        ("budget", "/settings"),
+        ("disk", "/settings"),
+    ],
 )
 def test_recovery_text(event, path):
     text = recovery_text(event, URL)
     assert text.startswith("Восстановлено")
+    assert "DeepSeek" not in text
     assert_text(text, path)
+
+
+def test_recovery_texts_say_llm():
+    assert recovery_text("deepseek", URL).startswith("Восстановлено: ключ LLM снова принимается.")
+    assert "бюджет LLM" in recovery_text("budget", URL)
 
 
 def test_recovery_text_step_error_has_none():
@@ -174,9 +206,19 @@ def test_texts_have_no_secrets(db):
     # the step text is already redacted by the worker; the alert adds only fixed words and the link
     err = {"step": "collector", "text": "bad ***", "at": NOW.isoformat()}
     set_setting(db, "monthly_limit_usd", 0)
-    result = run(db, status(telegram="not_authorized", deepseek="rejected", last_error=err))
+    result = run(
+        db,
+        status(
+            telegram="not_authorized",
+            deepseek="rejected",
+            disk_free_pct=1.0,
+            disk_free_gb=0.4,
+            last_error=err,
+        ),
+    )
     assert all(c.bad for c in result.values())
     for check in result.values():
+        assert "DeepSeek" not in check.text
         assert "api_hash" not in check.text
         assert "session" not in check.text.lower()
         assert len(check.text.split("\n")) <= 3
@@ -313,6 +355,23 @@ def test_budget_event(db, target):
     assert_text(send.calls[0][1], "/settings")
     set_setting(db, "monthly_limit_usd", 20)
     assert go(db, send, status(), NOW + H) == ["budget:recovered"]
+
+
+def test_disk_event_antispam_and_recovery(db, target):
+    send = Sender()
+    low = status(disk_free_pct=10.0, disk_free_gb=4.0)
+    assert go(db, send, low) == ["disk"]
+    assert go(db, send, low, NOW + H) == []
+    assert go(db, send, low, NOW + ALERT_REPEAT - timedelta(seconds=1)) == []
+    assert go(db, send, low, NOW + 6 * H) == ["disk"]
+    assert len(send.calls) == 2
+    assert go(db, send, status(disk_free_pct=40.0), NOW + 7 * H) == ["disk:recovered"]
+    assert send.calls[-1][1].startswith("Восстановлено: на диске снова достаточно места.")
+    assert state(db)["disk"]["state"] == "ok"
+    assert go(db, send, status(disk_free_pct=40.0), NOW + 8 * H) == []
+    # an unmeasured disk is not a problem and sends nothing
+    assert go(db, send, status(disk_free_pct=None), NOW + 9 * H) == []
+    assert len(send.calls) == 3
 
 
 def test_step_error_once_per_sig_no_repeat_no_recovery(db, target):

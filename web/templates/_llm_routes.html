@@ -1,0 +1,17 @@
+{% if route_message %}<p class="status ok">{{ route_message }}</p>{% endif %}
+{% if route_error %}<p class="status fail">{{ route_error }}</p>{% endif %}
+<form class="stack" hx-post="/llm/routes" hx-target="#llm-routes" hx-swap="innerHTML"
+      hx-disabled-elt="find button" method="post" action="/llm/routes">
+  {% for r in routes %}
+  <label>{{ r.label }}
+    <select name="route_{{ r.key }}">
+      {% if not r.is_default %}<option value=""{% if r.chosen == "" %} selected{% endif %}>как по умолчанию</option>{% endif %}
+      {% for mid, mlabel in r.options %}
+      <option value="{{ mid }}"{% if r.chosen == mid|string %} selected{% endif %}>{{ mlabel }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  {% endfor %}
+  <button type="submit" class="primary">Сохранить назначения</button>
+  <span class="hint">В списках только включённые модели. «Как по умолчанию» — задача использует модель из строки «По умолчанию». Назначенную модель нельзя выключить или удалить, пока она назначена.</span>
+</form>

@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     # Optional key for encrypting secrets in the DB (core/secrets_box.py). Without it the key is
     # derived from postgres_password. Changing it makes stored secrets unreadable.
     secrets_key: SecretStr | None = None
+    # Optional external monitor URL (healthchecks.io style), pinged at the end of every worker
+    # tick; the URL contains a secret token, so it is redacted like other secrets.
+    healthcheck_url: SecretStr | None = None
 
 
 @lru_cache

@@ -27,7 +27,7 @@
 
 ## Как проверить
 - `tests/test_digest_schedule.py` (слоты, повторы, уведомление, шаг в воркере), `tests/test_digest_input.py` (отбор, `digest_id`, лимиты), `tests/test_digest_build.py` (очистка, пометка постов, пробный прогон). Команды — в корневом `CLAUDE.md`, «Команды».
-- DeepSeek и Bot API в тестах — подставные `llm` и `send` (`send(chat_id, text, *, token)`); для уведомления в базе нужны бот, цель `notify` и маршрут `digest` (фикстура `routed`).
+- LLM и Bot API в тестах — подставные `llm` и `send` (`send(chat_id, text, *, token)`); для уведомления в базе нужны бот, цель `notify` и маршрут `digest` (фикстура `routed`).
 
 ## Связи
 - `core/llm_gateway/CLAUDE.md`: `call_llm`, `LLMBadResponse`, `LLMRejected`; `core/db/CLAUDE.md`: `Digest`, `Post.digest_id`, `settings`; `core/extraction/CLAUDE.md`: текущее извлечение, `quote_ok`.

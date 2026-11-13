@@ -30,7 +30,7 @@
 <div id="profile-trial">
   <div class="card-body">
     <p class="meta">Версия строит профиль выбранного канала без сохранения: профиль канала не
-      меняется, в базу ничего не пишется (кроме учёта расхода), это платный вызов DeepSeek.</p>
+      меняется, в базу ничего не пишется (кроме учёта расхода), это платный вызов LLM.</p>
     {% if not channels %}
     {{ ui.empty("Нет каналов с профилем или активных.") }}
     {% else %}
@@ -40,6 +40,13 @@
         <select name="channel_id">
           {% for c in channels %}
           <option value="{{ c.id }}"{% if c.id == channel_id %} selected{% endif %}>{{ c.title or c.username or c.id }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>Модель
+        <select name="model_id">
+          {% for id, label in models %}
+          <option value="{{ id }}"{% if id == model_selected %} selected{% endif %}>{{ label }}</option>
           {% endfor %}
         </select>
       </label>
@@ -57,7 +64,8 @@
 </div>
 {% else %}
 <div class="card-body">
-  <p class="meta">Канал: {{ channel_name }} · цена прогона: <b>{{ cost|usd }}</b>
+  <p class="meta">Канал: {{ channel_name }} · модель: <b>{{ model.label }}</b> ({{ model.model_name }})
+    · цена прогона: <b>{{ cost|usd }}</b>
     · профиль канала не изменён</p>
 </div>
 <div class="table-wrap">

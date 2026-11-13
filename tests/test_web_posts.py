@@ -14,6 +14,7 @@ from core.extraction.build import prefix_hash
 from core.extraction.run import ExtractionBatch, ExtractionItem, save_results
 from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMError, LLMRejected, LLMResult
 from core.prompts import sync_prompt_files
+from tests.test_llm_registry import seed_model_id
 from web.app import app
 from web.deps import get_app_settings, get_llm, get_session
 
@@ -196,6 +197,7 @@ def test_block_estimate_uses_usage_history(client, db):
             purpose="extraction",
             priority="daily",
             model="m",
+            model_id=seed_model_id(db),
             input_tokens=1,
             cached_tokens=0,
             output_tokens=1,
@@ -346,7 +348,7 @@ def test_reextract_error_status_post_becomes_done(client, db):
     "error, text",
     [
         (BudgetExceeded("limit"), "лимит"),
-        (LLMError("boom"), "Ошибка обращения к DeepSeek"),
+        (LLMError("boom"), "Ошибка обращения к LLM"),
         (LLMBadResponse("not json"), "дважды"),
     ],
 )

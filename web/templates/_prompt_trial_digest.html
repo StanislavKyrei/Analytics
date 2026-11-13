@@ -21,12 +21,19 @@
 <div id="digest-trial">
   <div class="card-body">
     <p class="meta">Версия прогоняется по входу последней сводки без сохранения: в базу ничего не
-      пишется (кроме учёта расхода), это платный вызов DeepSeek.</p>
+      пишется (кроме учёта расхода), это платный вызов LLM.</p>
     {% if last_digest is none %}
     <p class="meta">Сводок ещё нет.</p>
     {% else %}
     <form hx-post="/prompts/{{ prompt.id }}/trial/digest" hx-target="#digest-trial-result" hx-swap="innerHTML"
           hx-indicator="#digest-trial-wait" hx-disabled-elt="find button" class="filters">
+      <label>Модель
+        <select name="model_id">
+          {% for id, label in models %}
+          <option value="{{ id }}"{% if id == model_selected %} selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      </label>
       <button type="submit" class="paid">Запустить (≈ {{ estimate|usd }}, {{ n_posts_text }})</button>
       <span id="digest-trial-wait" class="htmx-indicator">идёт прогон…</span>
     </form>
@@ -41,7 +48,8 @@
 </div>
 {% else %}
 <div class="card-body">
-  <p class="meta">Цена прогона: <b>{{ cost|usd }}</b> · постов на входе: {{ input_posts }}
+  <p class="meta">Модель: <b>{{ model.label }}</b> ({{ model.model_name }})
+    · Цена прогона: <b>{{ cost|usd }}</b> · постов на входе: {{ input_posts }}
     · в базу ничего не записано</p>
 </div>
 <div class="table-wrap">

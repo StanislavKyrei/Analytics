@@ -16,7 +16,7 @@
 <div id="metric-trial">
   <div class="card-body">
     <p class="meta">Метрика считается по выбранным постам без сохранения: в базу значения не пишутся,
-      это платный вызов DeepSeek.</p>
+      это платный вызов LLM.</p>
     <form hx-post="/metrics/{{ m.id }}/trial" hx-target="#trial-result" hx-swap="innerHTML"
           hx-indicator="#trial-wait" hx-disabled-elt="find button" class="filters">
       <label>Канал
@@ -35,6 +35,13 @@
           {% endfor %}
         </select>
       </label>
+      <label>Модель
+        <select name="model_id">
+          {% for id, label in models %}
+          <option value="{{ id }}"{% if id == model_selected %} selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      </label>
       {{ run_button() }}
       <span id="trial-wait" class="htmx-indicator">идёт прогон…</span>
     </form>
@@ -50,7 +57,8 @@
 </div>
 {% else %}
 <div class="card-body">
-  <p class="meta">Цена прогона: <b>{{ cost|usd }}</b> · постов: {{ rows|length }}
+  <p class="meta">Модель: <b>{{ model.label }}</b> ({{ model.model_name }})
+    · Цена прогона: <b>{{ cost|usd }}</b> · постов: {{ rows|length }}
     · значений получено: {{ rows|rejectattr("value", "equalto", "нет значения")|list|length }}
     {% if dropped %}· отброшено ответов модели: {{ dropped }}{% endif %}
     · в базу ничего не записано</p>

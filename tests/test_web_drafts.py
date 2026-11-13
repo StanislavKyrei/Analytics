@@ -128,7 +128,7 @@ def test_create_htmx_redirect(client, db, digest):  # noqa: F811
     [
         (BudgetExceeded("x"), "лимит"),
         (PeakHoursDeferred("x"), "часы пик"),
-        (LLMError("сбой"), "Ошибка обращения к DeepSeek: сбой"),
+        (LLMError("сбой"), "Ошибка обращения к LLM: сбой"),
     ],
 )
 def test_create_llm_errors_are_400(client, db, digest, error, text):  # noqa: F811

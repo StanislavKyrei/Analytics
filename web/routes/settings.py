@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from core import worker_status
+from core.alerts import DISK_FREE_MIN_PCT
 from core.db.models import LlmUsage
 from core.db.settings import get_setting, set_setting
 from core.llm_gateway.stats import (
@@ -68,21 +69,17 @@ def recent_calls(session: Session, n: int = CALLS_LIMIT) -> list[LlmUsage]:
     )
 
 
-CHECKLIST = "docs/CHECKLIST.md"
-
-# Hints for what is not set / not working. DeepSeek is configured in `.env` (the checklist is
-# named by path: the admin does not serve repository files); Telegram, the bot and the chats live
-# in the database and are set up in the developer section. Secret values are never shown.
+# Hints for what is not set / not working. LLM providers and models are set up in the "LLM models"
+# section (/llm); Telegram, the bot and the chats live in the database and are set up in the
+# developer section. Secret values are never shown.
 DEV_SECTION = "в разделе «Разработчик» (/dev)"
 TELEGRAM_HINTS = {
     "no_account": f"Добавьте аккаунт и сделайте его активным {DEV_SECTION}",
     "not_authorized": f"Аккаунт не авторизован: войдите заново {DEV_SECTION}",
     "secret_unreadable": f"Секрет не читается: введите данные заново {DEV_SECTION}",
 }
-DEEPSEEK_HINTS = {
-    "no_key": f"Заполните DEEPSEEK_API_KEY в .env — см. {CHECKLIST}",
-    "rejected": f"Проверьте DEEPSEEK_API_KEY в .env: ключ не принят — см. {CHECKLIST}",
-}
+LLM_HINT = "Проверьте ключ и включённость назначенных моделей в разделе «Модели LLM» (/llm)"
+DEEPSEEK_HINTS = {"no_key": LLM_HINT, "rejected": LLM_HINT}
 FLAG_ROWS = (
     ("bot", "Бот"),
     ("urgent_chat", "Срочные уведомления"),
@@ -93,6 +90,50 @@ FLAG_HINT = f"Настройте {DEV_SECTION}"
 KEY_FALLBACK_TEXT = (
     "запасной (из POSTGRES_PASSWORD) — задайте SECRETS_KEY и выполните перешифрование"
 )
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value)
+
+
+def format_size(size_bytes: float) -> str:
+    """Database size: MB below one GB, GB above."""
+    gb = size_bytes / worker_status.GB
+    if gb >= 1:
+        return f"{gb:.1f} ГБ"
+    return f"{size_bytes / 1024**2:.0f} МБ"
+
+
+def _disk_rows(status: dict) -> list[dict]:
+    """Rows 'Диск' and 'Размер базы'; a missing or unmeasured field (old status) gives no row."""
+    rows = []
+    pct = _number(status.get("disk_free_pct"))
+    if pct is not None:
+        gb = _number(status.get("disk_free_gb"))
+        low = pct < DISK_FREE_MIN_PCT
+        rows.append(
+            {
+                "label": "Диск",
+                "value": f"свободно {pct:.1f}%" + (f" ({gb:.1f} ГБ)" if gb is not None else ""),
+                "ok": not low,
+                "tone": "warn" if low else None,
+                "hint": None,
+            }
+        )
+    size = _number(status.get("db_size_bytes"))
+    if size is not None:
+        rows.append(
+            {
+                "label": "Размер базы",
+                "value": format_size(size),
+                "ok": True,
+                "tone": "plain",
+                "hint": None,
+            }
+        )
+    return rows
 
 
 def system_state(session: Session) -> dict:
@@ -111,7 +152,7 @@ def system_state(session: Session) -> dict:
             "hint": TELEGRAM_HINTS.get(telegram),
         },
         {
-            "label": "DeepSeek",
+            "label": "LLM",
             "value": worker_status.DEEPSEEK_LABELS.get(deepseek, deepseek),
             "ok": deepseek == "ok",
             "hint": DEEPSEEK_HINTS.get(deepseek),
@@ -138,6 +179,7 @@ def system_state(session: Session) -> dict:
                 "hint": None,
             }
         )
+    rows.extend(_disk_rows(status))
     last_error = status.get("last_error")
     if isinstance(last_error, dict):
         last_error = {
@@ -328,7 +370,9 @@ def parse_lines(raw: str, name: str) -> list[str]:
 
 # --- Section state for the templates ---
 
-SECTIONS = ("limits", "prices", "peak", "digest_times", "confidence", "roles", "schools")
+SECTIONS = ("limits", "digest_times", "confidence", "roles", "schools")
+# Prices and peak hours are edited on the model card (/llm); parse_prices, parse_peak_hours and
+# PRICE_FIELDS are shared with it.
 PRICE_FIELDS = (
     ("input", "Вход"),
     ("input_cached", "Вход из кеша"),
@@ -345,25 +389,6 @@ def section_form(session: Session, name: str) -> dict:
             "limit": fmt_num(float(get_setting(session, "monthly_limit_usd", 20))),
             "reserve": fmt_num(float(get_setting(session, "reserve_usd", 8))),
         }
-    if name == "prices":
-        prices = get_setting(session, "llm_prices", {})
-        if not isinstance(prices, dict):
-            prices = {}
-        # A missing key shows 0 (as before); a broken value shows an empty field.
-        return {
-            key: fmt_num(float(prices.get(key, 0))) if is_number(prices.get(key, 0)) else ""
-            for key, _ in PRICE_FIELDS
-        }
-    if name == "peak":
-        hours = get_setting(session, "peak_hours_utc", [])
-        if not isinstance(hours, list):
-            hours = []
-        pairs = [
-            h
-            for h in hours
-            if isinstance(h, list | tuple) and len(h) == 2 and all(map(is_number, h))
-        ]
-        return {"hours": ", ".join(f"{fmt_num(a)}-{fmt_num(b)}" for a, b in pairs)}
     if name == "digest_times":
         return {"times": ", ".join(get_setting(session, "digest_times", []) or [])}
     if name == "confidence":
@@ -442,29 +467,6 @@ def save_limits(
 ):
     raw = {"limit": limit, "reserve": reserve}
     return apply(request, session, "limits", raw, lambda: parse_limits(limit, reserve))
-
-
-@router.post("/settings/prices", response_class=HTMLResponse)
-def save_prices(
-    request: Request,
-    session: SessionDep,
-    input: str = Form(""),
-    input_cached: str = Form(""),
-    output: str = Form(""),
-    peak_multiplier: str = Form(""),
-):
-    raw = {
-        "input": input,
-        "input_cached": input_cached,
-        "output": output,
-        "peak_multiplier": peak_multiplier,
-    }
-    return apply(request, session, "prices", raw, lambda: parse_prices(raw))
-
-
-@router.post("/settings/peak", response_class=HTMLResponse)
-def save_peak(request: Request, session: SessionDep, hours: str = Form("")):
-    return apply(request, session, "peak", {"hours": hours}, lambda: parse_peak_hours(hours))
 
 
 @router.post("/settings/digest-times", response_class=HTMLResponse)

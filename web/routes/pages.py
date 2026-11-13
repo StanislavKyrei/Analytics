@@ -13,6 +13,7 @@ IMPLEMENTED = {
     "/forecasts",
     "/drafts",
     "/settings",
+    "/llm",
     "/dev",
 }
 

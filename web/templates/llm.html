@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% block title %}Модели LLM — geo-analytics{% endblock %}
+{% block content %}
+{{ ui.page_header("Модели LLM", "Провайдеры, модели и назначение моделей на задачи. Ключи хранятся в базе зашифрованными и здесь не показываются.") }}
+
+<section class="card">
+  <div class="card-header"><h2>Провайдеры</h2></div>
+  <div class="card-body">
+    <div id="llm-providers">
+    {% include "_llm_providers.html" %}
+    </div>
+  </div>
+</section>
+
+<section class="card">
+  <div class="card-header"><h2>Модели</h2></div>
+  <div class="card-body">
+    <div id="llm-models">
+    {% include "_llm_models.html" %}
+    </div>
+  </div>
+</section>
+
+<section class="card">
+  <div class="card-header"><h2>Назначения</h2></div>
+  <div class="card-body">
+    <div id="llm-routes">
+    {% include "_llm_routes.html" %}
+    </div>
+  </div>
+</section>
+{% endblock %}

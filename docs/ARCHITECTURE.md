@@ -75,14 +75,17 @@
 2. Шаги LLM `LLM_STEPS` по порядку: `channel_quick` → `extraction` → `metric_runs` → `digest` → `profile` (каждый в своей сессии и своём `try`).
 3. `record_status` — запись состояния системы.
 4. Срочные уведомления: `_send_alerts(status)` — `core/alerts.check_and_send` по только что записанному статусу, в своей сессии с `commit`; без статуса (запись не удалась) шаг пропускается; любое исключение логируется, тик не падает. В лог попадают только имена отправленных событий.
+5. Пинг внешнего монитора: `ping_healthcheck(settings, status)` — если задан `HEALTHCHECK_URL`, GET на него, а при `status is None`, `telegram != "ok"` или `deepseek != "ok"` — на `<url>/fail` (в т. ч. `flood_wait`); таймаут 5 с; любое исключение глотается, в лог — только имя класса (URL содержит токен). Без `HEALTHCHECK_URL` запросов нет.
+
+Пульс: `touch_heartbeat()` (`worker/main.py`) обновляет mtime файла `HEARTBEAT_PATH` (`/tmp/heartbeat`; ошибки глотаются) после сбора, после каждого шага LLM (внутри `run_llm_steps`, параметр `heartbeat`, в том числе после упавшего шага) и после `record_status`. Healthcheck контейнера `worker` (`docker-compose.yml`): `python -c` проверяет, что mtime `/tmp/heartbeat` не старше 30 мин (1800 с); файла нет или он старше — `unhealthy` (`interval` 60 с, `timeout` 10 с, `retries` 3, `start_period` 120 с). Сам Docker контейнер не перезапускает — это делает cron на сервере (`docs/DEPLOY.md`). Логи всех сервисов ротируются драйвером `json-file` (`max-size` 10m, `max-file` 5; якорь `x-logging` в compose).
 
 Лимиты за тик:
 - `EXTRACTION_BATCHES_PER_TICK` = 10 пачек извлечения (в пачке до `BATCH_SIZE` = 8 постов; сначала поток (`is_backfill=false`), затем история).
 - `METRIC_RUN_BATCHES_PER_TICK` = 10 пачек пересчёта метрик (на все заявки вместе).
 - `quick_analysis_step` и `profile_step` — по 5 каналов (`max_channels`); `digest_step` — не более одной сводки.
 
-`run_llm_steps(settings, session_factory, steps=None)` возвращает `LLMStepsResult` (`results`, `auth_failed`, `last_error`):
-- Без `DEEPSEEK_API_KEY` все шаги пропускаются; предупреждение один раз за процесс (`_warned_no_key`).
+`run_llm_steps(settings, session_factory, steps=None, heartbeat=touch_heartbeat)` возвращает `LLMStepsResult` (`results`, `auth_failed`, `last_error`):
+- Перед шагами в своей сессии проверяется модель каждого шага (`registry.model_ready`; маршрут шага — `STEP_ROUTES`: `channel_quick`, `extraction`, `metric_runs` → `metric_run`, `digest`, `profile`; нет своей модели — `default`). Модель не готова (нет ключа, выключена модель или провайдер) — пропускается только этот шаг, остальные идут; `log.warning` один раз за процесс на пару (шаг, причина) (`_warned`). Сбой самой проверки (нет базы) — `log.exception`, все шаги пропущены. `DEEPSEEK_API_KEY` годится только как запасной ключ провайдера `kind = deepseek` без ключа в базе.
 - `LLMAuthError` — предупреждение, `auth_failed=True`, оставшиеся шаги тика пропускаются; следующий тик пробует снова.
 - `BudgetExceeded` — предупреждение, шаг стоит до следующего тика; остальные шаги идут. `PeakHoursDeferred` — info, то же самое. Ни то, ни другое не пишется в `last_error`.
 - Любое другое исключение — `log.exception`, `last_error = (шаг, текст)`, следующие шаги идут.
@@ -94,11 +97,15 @@
 
 ## Шлюз LLM
 
-Единственная точка вызова DeepSeek — `call_llm` в `core/llm_gateway/client.py` (`openai` импортируется только там). Повторы и фейковый `client` — в `core/llm_gateway/CLAUDE.md`.
+Единственная точка вызова LLM — `call_llm` в `core/llm_gateway/client.py` (`openai` импортируется только там). Повторы и фейковый `client` — в `core/llm_gateway/CLAUDE.md`.
 
-`call_llm(session, *, purpose, priority, system, user, json_mode=True, thinking=False, items=None, max_tokens=None, ...)` → `LLMResult` (`text`, `data`, `cost_usd`, `usage`, `model`). `priority` — `daily` или `backfill`; `items` — число постов в пачке (для средней цены); `thinking` по умолчанию выключен.
+Выбор модели: `resolve_model` (`core/llm_gateway/registry.py`) берёт явный `model_id`, иначе модель маршрута `purpose` из `settings.llm_routes` (`base_purpose`, неизвестный и `ping` — `default`; `null` — тоже `default`). Нет модели, она или её провайдер выключены — `LLMError` без записи в `llm_usage`; на другую модель шлюз сам не переключается. Цены, часы пик, `json_mode`, `max_output_tokens`, адрес и ключ — у модели и её провайдера (`llm_models`, `llm_providers`); `thinking` передаётся только провайдеру `kind=deepseek`. Бюджет (лимит и резерв) — общий для всех моделей. Клиенты `openai` кешируются по (провайдер, `updated_at` провайдера): смена ключа или адреса даёт новый клиент.
 
-Лимит ответа `max_tokens` (ограничивает цену «убежавшего» ответа) шлюз передаёт всегда: явный параметр, иначе по `base_purpose` из `MAX_TOKENS` (`core/llm_gateway/client.py`), иначе `DEFAULT_MAX_TOKENS`. У `*_trial` лимит рабочего `purpose`.
+Пробные прогоны в админке (извлечение, метрика, сводка, профиль, черновик) принимают необязательное поле `model_id`: роут проверяет модель (`resolve_model`, ошибка — 400) и зовёт ядро с `functools.partial(llm, model_id=...)`; без поля берётся модель задачи. Это способ сравнить модели на одних и тех же постах; результат показывает модель и цену прогона (`web/routes/llm.py`: `model_choices`, `trial_llm`). `python -m core.llm_gateway.ping --model <id>` проверяет конкретную модель.
+
+`call_llm(session, *, purpose, priority, system, user, json_mode=True, thinking=False, items=None, max_tokens=None, model_id=None, ...)` → `LLMResult` (`text`, `data`, `cost_usd`, `usage`, `model` — имя модели у провайдера, `model_id`). `priority` — `daily` или `backfill`; `items` — число постов в пачке (для средней цены); `thinking` по умолчанию выключен. `llm_usage.model` — имя модели, `llm_usage.model_id` — её номер. `json_mode=True` просит JSON: `response_format` уходит, только если `json_mode` включён и у модели; ответ разбирается после снятия обёртки ```` ```json ````, невалидный — `LLMBadResponse`.
+
+Лимит ответа `max_tokens` (ограничивает цену «убежавшего» ответа) шлюз передаёт всегда: явный параметр, иначе по `base_purpose` из `MAX_TOKENS` (`core/llm_gateway/client.py`), иначе `DEFAULT_MAX_TOKENS`; если у модели задан `max_output_tokens`, берётся меньшее. У `*_trial` лимит рабочего `purpose`.
 
 | base purpose | `max_tokens` |
 |---|---|
@@ -110,18 +117,19 @@
 
 Ответ, обрезанный по лимиту (`finish_reason == "length"`), — `LLMBadResponse` «ответ обрезан по max_tokens»; строка `llm_usage` пишется (`ok=false`, `error="truncated by max_tokens"`, настоящая цена). Вызывающие обрабатывают его как любой негодный ответ.
 
-Бюджет (ключи `settings`, чтение — `get_setting`):
+Бюджет (ключи `settings`, чтение — `get_setting`) общий для всех моделей:
 - `monthly_limit_usd` (20) и `reserve_usd` (8): траты месяца (UTC) считает `month_spent` по `llm_usage`.
-- `peak_hours_utc` (`[[1, 4], [6, 10]]`): часы UTC, начало включительно, конец нет; интервал с началом больше конца переходит через полночь.
-- `llm_prices`: USD за 1 млн токенов — `input`, `input_cached`, `output`, `peak_multiplier` (в пик цена × множитель); без ключа берутся запасные цены из `_DEFAULT_PRICES`.
-- Границы ввода в админке (`web/routes/settings.py`): `monthly_limit_usd` > 0 и ≤ `MAX_MONTHLY_LIMIT_USD` (100; выше — поднимать константу в коде), `reserve_usd` от 0 до лимита; цены `input` и `output` строго > 0, `input_cached` ≥ 0, `peak_multiplier` ≥ 1.
+- Часы пик — у модели (`llm_models.peak_hours_utc`, `[]` — пиков нет): часы UTC, начало включительно, конец нет; интервал с началом больше конца переходит через полночь. Ключ `settings.peak_hours_utc` шлюз больше не читает.
+- Цены — у модели (`llm_models.prices`): USD за 1 млн токенов — `input`, `input_cached`, `output`, `peak_multiplier` (в пик цена × множитель). Ключ `settings.llm_prices` шлюз больше не читает; запасных цен в коде нет.
+- Кеш входа: `prompt_tokens_details.prompt_cache_hit_tokens` (DeepSeek), иначе `usage.prompt_cache_hit_tokens`, иначе `prompt_tokens_details.cached_tokens` (OpenAI).
+- Границы ввода в админке: `monthly_limit_usd` > 0 и ≤ `MAX_MONTHLY_LIMIT_USD` (100; выше — поднимать константу в коде), `reserve_usd` от 0 до лимита (`web/routes/settings.py`). Цены и часы пик вводятся только в форме модели на `/llm`: `input` и `output` строго > 0, `input_cached` ≥ 0, `peak_multiplier` ≥ 1; разбор — `parse_prices` и `parse_peak_hours` из `web/routes/settings.py` (форм цен и пиков на `/settings` нет).
 - `check_budget` (`core/llm_gateway/pricing.py`): `daily` — `BudgetExceeded`, если траты ≥ `monthly_limit_usd`, пик не мешает; `backfill` — `BudgetExceeded`, если траты ≥ `monthly_limit_usd - reserve_usd` (резерв только для `daily`), иначе `PeakHoursDeferred` в пик. Бюджет проверяется раньше пика.
 
 Допустимый перерасход (проверка бюджета неатомарна):
 - `check_budget` читает траты до вызова, а строка `llm_usage` пишется после ответа. Если несколько вызывающих проверили бюджет одновременно, каждый видит один и тот же остаток и все вызывают LLM. Замок на весь вызов LLM заблокировал бы веб и воркер на время ответа, поэтому не ставим: это сознательное допущение.
 - Верхняя граница перерасхода: число одновременных вызывающих (воркер + открытые запросы админки) × цена одного вызова. Цена одного вызова ограничена `max_tokens` (таблица выше) плюс вход; в пик цена умножается на `peak_multiplier`.
 - Неудачные вызовы (сеть, таймаут, 429, 5xx, `LLMRejected`) пишутся с `cost 0`, хотя провайдер мог их посчитать: в `llm_usage` такие траты не видны, и `month_spent` их занижает.
-- Страховка от обоих эффектов — жёсткий лимит расходов в кабинете DeepSeek: месячный лимит в админке остаётся мягким.
+- Страховка от обоих эффектов — жёсткий лимит расходов в кабинете провайдера (у DeepSeek — platform.deepseek.com): месячный лимит в админке остаётся мягким.
 
 Запись и коммит:
 - Шлюз сам пишет строку `llm_usage` и делает `session.commit()` — в том числе коммитит всё, что вызывающий успел добавить в сессию.
@@ -138,22 +146,22 @@
 | `extraction_trial`, `metric_trial`, `digest_trial`, `profile_trial`, `draft_trial` | пробные прогоны в админке | `daily` |
 | `ping` | `python -m core.llm_gateway.ping` | `daily` |
 
-`base_purpose` (`core/llm_gateway/stats.py`) сводит `*_trial` к рабочему (`metric_trial` → `metric_run`): цена пробного прогона считается по истории настоящего.
+`base_purpose` (`core/llm_gateway/purposes.py`, реэкспорт в `stats.py`) сводит `*_trial` к рабочему (`metric_trial` → `metric_run`): цена пробного прогона считается по истории настоящего.
 
 Исключения (все — подклассы `LLMError`; шаги воркера ловит `run_llm_steps`, см. «Тик воркера»):
 
 | Исключение | Когда | Что в `llm_usage` | Что делает вызывающий |
 |---|---|---|---|
-| `BudgetExceeded` | `check_budget`: лимит (`daily`) или лимит минус резерв (`backfill`) | ничего | `extraction_step`, `metric_runs_step` (`core/extraction/step.py`, `core/metrics/runs.py`): шаг кончается, посты `new`, заявка `running`; `web/routes/*`: откат, 400 «Месячный лимит…»; пробный прогон извлечения (`web/routes/prompts.py`): готовые строки + предупреждение |
-| `PeakHoursDeferred` | `backfill` в `peak_hours_utc` | ничего | `extraction_step`: пропускает только историю (поток уже обработан); `metric_runs_step`: шаг кончается; веб зовёт только `daily` и ловит его для порядка |
-| `LLMRejected` | HTTP 4xx, кроме 401/403/429; без повторов | `ok=false`, токены 0, `error` с текстом API | `split_on_reject`: пачка делится пополам до одного поста — `extraction_step` ставит ему `error`, `metric_runs_step` пропускает, курсор идёт дальше; `quick_analysis_step`/`profile_step`: ошибка сохраняется в канале, повтор только кнопкой; `digest_step`: попытка в `digest_attempts`; `post_reextract`: пост `error`, 400; прочие `web/routes/*`: «Ошибка обращения к DeepSeek» |
-| `LLMAuthError` | HTTP 401/403; без повторов; текст API не пишется (в нём может быть ключ) | `ok=false`, `error` = `LLMAuthError: HTTP <код>` | шаги пробрасывают; `run_llm_steps`: `auth_failed`, остальные шаги тика пропущены; веб: «Ошибка обращения к DeepSeek» |
+| `BudgetExceeded` | `check_budget`: лимит (`daily`) или лимит минус резерв (`backfill`) | ничего | `extraction_step`, `metric_runs_step` (`core/extraction/step.py`, `core/metrics/runs.py`): шаг кончается, посты `new`, заявка `running`; `web/routes/*`: откат, 400 «Месячный лимит расходов на LLM исчерпан.»; пробный прогон извлечения (`web/routes/prompts.py`): готовые строки + предупреждение |
+| `PeakHoursDeferred` | `backfill` в часы пик модели | ничего | `extraction_step`: пропускает только историю (поток уже обработан); `metric_runs_step`: шаг кончается; веб зовёт только `daily` и ловит его для порядка |
+| `LLMRejected` | HTTP 4xx, кроме 401/403/429; без повторов | `ok=false`, токены 0, `error` с текстом API | `split_on_reject`: пачка делится пополам до одного поста — `extraction_step` ставит ему `error`, `metric_runs_step` пропускает, курсор идёт дальше; `quick_analysis_step`/`profile_step`: ошибка сохраняется в канале, повтор только кнопкой; `digest_step`: попытка в `digest_attempts`; `post_reextract`: пост `error`, 400; прочие `web/routes/*`: «Ошибка обращения к LLM: …» |
+| `LLMAuthError` | HTTP 401/403; без повторов; текст API не пишется (в нём может быть ключ) | `ok=false`, `error` = `LLMAuthError: HTTP <код>`; в тексте исключения — имя провайдера | шаги пробрасывают; `run_llm_steps`: `auth_failed`, остальные шаги тика пропущены; веб: «Ошибка обращения к LLM: …» |
 | `LLMBadResponse` | пустой ответ, не JSON, не объект; ещё `run_metric_only` — нет `values` | `ok=false`, **настоящие** токены и цена, `error` с причиной; для «нет `values`» шлюз пишет `ok=true` | `extract_posts`, `build_digest`, `create_draft`, `build_profile`, `analyze_quick` повторяют до `MAX_ATTEMPTS` = 2, затем `ExtractionFailed` (посты `error`), `DigestFailed` (попытка слота), `DraftFailed`, ошибка в канале; `metric_runs_step` — одна повторная попытка той же пачки сразу, второй негодный ответ — пачка пропускается (курсор вперёд, `done` растёт, значений нет, `log.warning`) |
-| `LLMError` | нет `DEEPSEEK_API_KEY`; повторы исчерпаны (сеть, 429, 5xx); иная ошибка API | нет ключа — ничего; иначе `ok=false`, токены 0 | `extraction_step`, `metric_runs_step`: шаг кончается, `log.error`; шаги профиля, быстрого анализа, сводки: пробрасывают, `run_llm_steps` пишет `last_error`; веб: 400 «Ошибка обращения к DeepSeek» |
+| `LLMError` | нет ключа у провайдера модели; модель или провайдер выключены или не найдены; повторы исчерпаны (сеть, 429, 5xx); иная ошибка API | нет ключа, модель не выбрана — ничего; иначе `ok=false`, токены 0 | `extraction_step`, `metric_runs_step`: шаг кончается, `log.error`; шаги профиля, быстрого анализа, сводки: пробрасывают, `run_llm_steps` пишет `last_error`; веб: 400 «Ошибка обращения к LLM: …» |
 
 `split_on_reject(items, call, on_result, on_reject)` (`core/llm_gateway/split.py`): при `LLMRejected` делит пачку пополам и повторяет каждую половину; удачная часть сразу уходит в `on_result` (вызывающий сохраняет и коммитит), отвергнутый одиночный пост — в `on_reject`. Остальные исключения летят наружу, уже обработанные части не теряются. Используют `extraction_step`, `metric_runs_step`, пробный прогон извлечения.
 
-Оценка в админке: `estimate_cost(session, purpose, n_posts)` = `n_posts` × `avg_cost_per_item` (сумма цен ÷ сумма `items` по успешным вызовам `base_purpose`). Без истории — запасные цены за пост: `FALLBACK_COST_EXTRACTION` 0.0005 (всё, кроме двух ниже), `FALLBACK_COST_METRIC_ONLY` 0.0001 (`metric_run`), `FALLBACK_COST_DIGEST` 0.0005 (`digest`, за пост на входе).
+Оценка в админке: `estimate_cost(session, purpose, n_posts, model_id=None)` = `n_posts` × `avg_cost_per_item(session, purpose, model_id)` (сумма цен ÷ сумма `items` по успешным вызовам `base_purpose`). Без `model_id` берётся модель, назначенная на задачу (`registry.routed_model_id`); история считается только по ней (`llm_usage.model_id`). У модели без истории — запасные цены за пост, даже если есть история другой модели: `FALLBACK_COST_EXTRACTION` 0.0005 (всё, кроме двух ниже), `FALLBACK_COST_METRIC_ONLY` 0.0001 (`metric_run`), `FALLBACK_COST_DIGEST` 0.0005 (`digest`, за пост на входе). `cache_share(session, purpose, model_id=None)` фильтрует так же. `model_stats(session, now, days=30)` — по каждой модели с вызовами за окно: `calls`, `ok_share`, `cost`, `avg_post_cost` (только `extraction`, ok, `items > 0`), `avg_input` (`input_tokens + cached_tokens`) и `avg_output` по успешным вызовам; модели без вызовов в словаре нет.
 
 ## Промпты и снимки
 
@@ -205,8 +213,9 @@
 |---|---|---|---|
 | `monthly_limit_usd` | месячный лимит расходов, USD | 20 | читает `core/llm_gateway/client.py`, `web/routes/settings.py`, `web/templating.py`; пишет `web/routes/settings.py` (`save_limits`); правила — «Шлюз LLM» |
 | `reserve_usd` | резерв для `daily` | 8 | как `monthly_limit_usd` |
-| `peak_hours_utc` | часы пик UTC | `[[1, 4], [6, 10]]` | читает `client.py`, `web/routes/settings.py`; пишет `save_peak`; «Шлюз LLM» |
-| `llm_prices` | цены за 1 млн токенов | `_DEFAULT_PRICES` | читает `client.py`, `web/routes/settings.py`; пишет `save_prices`; «Шлюз LLM» |
+| `peak_hours_utc` | часы пик UTC (устарел) | `[[1, 4], [6, 10]]` | никто не читает и не пишет (часы пик — у модели, `llm_models.peak_hours_utc`, форма на `/llm`); миграция 0016 перенесла значение в сидовую модель; ключ остаётся в базе |
+| `llm_prices` | цены за 1 млн токенов (устарел) | нет | никто не читает и не пишет (цены — у модели, `llm_models.prices`, форма на `/llm`); миграция 0016 перенесла значение в сидовую модель; ключ остаётся в базе |
+| `llm_routes` | назначение моделей на задачи: `{"default": id модели, "extraction" \| "metric_run" \| "digest" \| "draft" \| "channel_quick" \| "profile": id \| null}`; `null` — значит `default` | миграция 0016: `default` = сидовая модель `deepseek-flash`, остальные `null` | читает и пишет `core/llm_gateway/registry.py` |
 | `confidence_scale` | уровень уверенности прогноза → вероятность: список `{level, hedges, probability}` | `[]` (миграция: уровни 0–6) | читает `core/extraction/run.py` (`save_results`), `web/routes/settings.py`; пишет `save_confidence` (меняются только вероятности) |
 | `digest_times` | слоты сводки, `HH:MM` по Asia/Tbilisi | `[]` (`["08:30", "19:00"]`) | читает `core/digest/schedule.py`, `web/routes/digests.py`, `web/routes/settings.py`; пишет `save_digest_times` |
 | `roles` | список ролей каналов | `[]` (6 ролей) | читает `core/collector/channels.py` (`update_card`), `core/profile/quick.py`, `core/profile/profile.py`, `web/routes/metrics.py`, `web/routes/channels.py`; пишет `save_roles` |
@@ -223,7 +232,7 @@
 - Админка (`web/routes/settings.py`) пишет ключи группами: `apply` проверяет ввод и сохраняет всё одной транзакцией; ошибка ввода ничего не меняет.
 - Новый ключ: читать только через `get_setting` с дефолтом в коде, добавить строку в таблицу. Начальное значение — миграцией.
 - Известное нарушение: `_roles` в `web/routes/channels.py` читает `roles` через модель `Setting`, минуя `get_setting`.
-- Секреты в `settings` не хранятся: `DEEPSEEK_API_KEY` и `SECRETS_KEY` — в окружении, секреты Telegram — в `tg_accounts`/`tg_bots` зашифрованными (`core/secrets_box.py`, доступ — `core/telegram_setup.py`).
+- Секреты в `settings` не хранятся: `SECRETS_KEY` — в окружении (`DEEPSEEK_API_KEY` — запасной ключ провайдера `deepseek` без ключа в базе), ключи провайдеров LLM — в `llm_providers.api_key_enc` зашифрованными, секреты Telegram — в `tg_accounts`/`tg_bots` зашифрованными (`core/secrets_box.py`, доступ — `core/telegram_setup.py`).
 
 ## Сводки, профиль, прогнозы, черновики
 
@@ -277,17 +286,18 @@
 
 Воркер в конце каждого тика пишет `settings.worker_status` (`record_status` → `build_status`/`write_status`, `core/worker_status.py`); админка только читает (`system_state` в `web/routes/settings.py`, `worker_banner` в `web/templating.py`).
 - Поля: `ts` (ISO, UTC), `telegram`, `deepseek`, `bot` (в базе есть хоть один бот), `urgent_chat`, `digest_chat` (задан маршрут `notify_routes`), `publish_chat` (есть default-цель `publish`) — последние четыре только «задан/нет», `secrets_key_fallback` (`core.secrets_box.fallback_key_in_use`: `SECRETS_KEY` пуст, ключ выводится из `POSTGRES_PASSWORD`; админка показывает строку «Ключ шифрования секретов» с тоном `warn` и текстом про `SECRETS_KEY` и перешифрование, при явном ключе — «задан», в старом статусе без поля строки нет; воркер пишет `log.warning` один раз при старте, `warn_if_fallback_key`), `posts_new`, `posts_error`, `last_error` (`step`, `text`, `at`). Всё по таблицам P5, не по `.env`; `notify_chat` убран (старый статус без новых полей показывает «не задан» до следующего тика). Значение секрета в статус не попадает.
-- `redact(text, settings, extra=())` заменяет значения `DEEPSEEK_API_KEY`, `POSTGRES_PASSWORD`, `MCP_DB_PASSWORD`, `SECRETS_KEY`, производные секреты (материал ключа шифрования `core.secrets_box.key_material` — в том числе выведенный из `POSTGRES_PASSWORD`; пароль из `DATABASE_URL` как есть, через `quote(safe="")` и `quote_plus`; пароль роли `mcp_reader` — `reader_password`) и `extra` на `***` **до** обрезки до 300 символов (обрезанный секрет не утечёт). `build_status` передаёт `extra=known_secrets(session)` (`api_hash`, строки сессий, состояния входа и токены ботов из базы; нечитаемые пропускаются); `TG_API_HASH` и `BOT_TOKEN` из окружения не редактируются — их никто не читает. Новый секрет из `.env` добавлять в `_secret_values`, секрет из базы — в `known_secrets`.
-- `telegram` — код из `run_tick`: `ok`, `no_account`, `not_authorized`, `secret_unreadable`, `flood_wait` (пауза до `telegram_flood_until`; не срочное событие уведомлений) (`no_credentials` и `no_session` убраны: учётные данные и сессия — в базе). Подсказки админки для Telegram, бота и чатов ведут в раздел «Разработчик» (`/dev`; `TELEGRAM_HINTS`, `FLAG_ROWS` в `web/routes/settings.py`); `deepseek`: `ok`, `no_key`, `rejected` (`auth_failed` за тик). Подписи — `TELEGRAM_LABELS`, `DEEPSEEK_LABELS`; неизвестный код показывается как есть.
+- Диск и база: `disk_free_pct` (свободно, %, 1 знак), `disk_free_gb` (ГБ, 1 знак) — `shutil.disk_usage('/')` внутри контейнера воркера (`build_status(..., disk_usage=...)` подменяется в тестах), `db_size_bytes` — `pg_database_size(current_database())`. Сбой измерения — `None`, статус всё равно пишется. Админка показывает строки «Диск» («свободно N% (M ГБ)», `ok` при ≥ `DISK_FREE_MIN_PCT` = 15, ниже — тон `warn`) и «Размер базы» (МБ/ГБ, без тона); у старого статуса без полей (или с `None`) строк нет.
+- `redact(text, settings, extra=())` заменяет значения `DEEPSEEK_API_KEY`, `POSTGRES_PASSWORD`, `MCP_DB_PASSWORD`, `SECRETS_KEY`, `HEALTHCHECK_URL`, производные секреты (материал ключа шифрования `core.secrets_box.key_material` — в том числе выведенный из `POSTGRES_PASSWORD`; пароль из `DATABASE_URL` как есть, через `quote(safe="")` и `quote_plus`; пароль роли `mcp_reader` — `reader_password`) и `extra` на `***` **до** обрезки до 300 символов (обрезанный секрет не утечёт). `build_status` передаёт `extra=[*known_secrets(session), *provider_secrets(session)]` (`api_hash`, строки сессий, состояния входа и токены ботов из базы; ключи провайдеров LLM — `registry.provider_secrets`; нечитаемые пропускаются); `TG_API_HASH` и `BOT_TOKEN` из окружения не редактируются — их никто не читает. Новый секрет из `.env` добавлять в `_secret_values`, секрет из базы — в `known_secrets`.
+- `telegram` — код из `run_tick`: `ok`, `no_account`, `not_authorized`, `secret_unreadable`, `flood_wait` (пауза до `telegram_flood_until`; не срочное событие уведомлений) (`no_credentials` и `no_session` убраны: учётные данные и сессия — в базе). Подсказки админки для Telegram, бота и чатов ведут в раздел «Разработчик» (`/dev`; `TELEGRAM_HINTS`, `FLAG_ROWS` в `web/routes/settings.py`); `deepseek` — состояние LLM (имя поля прежнее): `no_key` — хоть одна модель из `llm_routes` (`default` и назначенные) не готова по `registry.model_ready` (нет ключа, выключена модель или провайдер; нет `default` — тоже), `rejected` — `auth_failed` за тик, иначе `ok` (`_deepseek_code(settings, session, auth_failed)`; `no_key` важнее `rejected`). Подписи — `TELEGRAM_LABELS`, `DEEPSEEK_LABELS` (`no_key` — «модель не готова (нет ключа или выключена)»), подсказки ведут в «Модели LLM» (`/llm`); неизвестный код показывается как есть.
 - `last_error` живёт, пока его не заменит новая ошибка шага: «здоровый» тик его не стирает. Ошибки бюджета и пика сюда не попадают.
 - Баннер «Воркер не работает» — если `parse_ts` не вернул время (статуса нет) или с тика прошло больше `WORKER_STALE` = 5 минут. Сбой чтения статуса баннер не показывает и страницу не ломает.
 
 ## Срочные уведомления
 
-`core/alerts.py`: `evaluate(session, status, now)` считает события (`telegram` — код `no_account` / `not_authorized` / `secret_unreadable`; `deepseek` — `rejected`; `budget` — `month_spent >= monthly_limit_usd`; `step_error` — `last_error` из статуса, `sig` = шаг + первые 100 символов текста, где каждая группа цифр заменена на `#`, чтобы меняющиеся id, время и счётчики не давали новое сообщение; в сообщении текст исходный), `check_and_send(session, status, *, send, now)` сравнивает их с `settings.alerts_state` и шлёт сообщения.
+`core/alerts.py`: `evaluate(session, status, now)` считает события (`telegram` — код `no_account` / `not_authorized` / `secret_unreadable`; `deepseek` — `rejected`, текст «Ключ LLM не принят: извлечение и сводки остановлены.», ссылка на `/llm`, «восстановлено» — «Восстановлено: ключ LLM снова принимается.» (код `no_key` не событие); `budget` — «Месячный бюджет LLM исчерпан…», «Восстановлено: месячный бюджет LLM больше не исчерпан» — `month_spent >= monthly_limit_usd`; `disk` — `disk_free_pct` из статуса — число и `< DISK_FREE_MIN_PCT` (15), `sig = "low"`, `None` или нет поля — не событие; текст «Мало места на диске сервера: свободно N% (M ГБ)…», ссылка на `/settings`, есть «восстановлено»; `step_error` — `last_error` из статуса, `sig` = шаг + первые 100 символов текста, где каждая группа цифр заменена на `#`, чтобы меняющиеся id, время и счётчики не давали новое сообщение; в сообщении текст исходный), `check_and_send(session, status, *, send, now)` сравнивает их с `settings.alerts_state` и шлёт сообщения.
 - Антиспам: `ok → bad` или другой `sig` — сообщение сразу; тот же `bad` — повтор не раньше чем через `ALERT_REPEAT` (6 ч) после `sent_at`; `bad → ok` — одно «восстановлено». `step_error`: одно сообщение на новый `sig`, без повторов и без «восстановлено» (когда ошибка пропала, состояние тихо становится `ok`). Возвращает список отправленного: `event` или `event:recovered`.
 - Маршрут — `notify_target(session, "urgent")`, отправка — `send_via_target` (токен бота цели). Нет маршрута, нечитаемый токен или `BotError` — warning в лог один раз за процесс, исключение не пробрасывается, `alerts_state` не меняется: сообщение уйдёт на следующем тике после исправления.
-- Тексты — 1–3 строки по-русски, без секретов, в конце ссылка `ADMIN_URL` + `/dev` (telegram) или `/settings` (остальное). Коммитит вызывающий (воркер, подзадача 4.3).
+- Тексты — 1–3 строки по-русски, без секретов, в конце ссылка `ADMIN_URL` + `/dev` (telegram), `/llm` (deepseek) или `/settings` (остальное); слова «DeepSeek» в текстах нет — «LLM». Коммитит вызывающий (воркер, подзадача 4.3).
 
 ## Защита админки
 
@@ -299,7 +309,7 @@
 
 ## Миграции
 
-Файлы — `core/db/migrations/versions/`, цепочка без ветвлений `0001` → `0015`; у каждой есть `downgrade`. `alembic upgrade head` выполняет web при старте (`make migrate` — ручной запуск). Как писать новую миграцию — в `core/db/CLAUDE.md`.
+Файлы — `core/db/migrations/versions/`, цепочка без ветвлений `0001` → `0016`; у каждой есть `downgrade`. `alembic upgrade head` выполняет web при старте (`make migrate` — ручной запуск). Как писать новую миграцию — в `core/db/CLAUDE.md`.
 
 | № | файл | что меняет |
 |---|---|---|
@@ -318,6 +328,7 @@
 | 0013 | `0013_metric_run_cursor.py` | `metric_runs.cursor_date`, `cursor_post_id`, `values_saved` |
 | 0014 | `0014_telegram_setup.py` | `tg_accounts` (CHECK `ck_tg_accounts_status`, `uq_tg_accounts_active`, `uq_tg_accounts_phone`), `tg_bots`, `tg_targets` (CHECK `ck_tg_targets_kind`, `ck_tg_targets_default_publish`, `uq_tg_targets_kind_chat`, `uq_tg_targets_default_publish`; FK на бота `RESTRICT`), `drafts.target_id` (FK `tg_targets.id`, `SET NULL`); секреты в таблицах — только шифротекст |
 | 0015 | `0015_draft_publishing.py` | `ck_drafts_status` с новым статусом `publishing` (черновик взят в публикацию); `downgrade` переводит `publishing` в `approved` |
+| 0016 | `0016_llm_models.py` | `llm_providers` (CHECK `ck_llm_providers_kind`, `uq_llm_providers_name`; ключ — шифротекст `api_key_enc`), `llm_models` (`uq_llm_models_provider_model`; FK на провайдера `RESTRICT`; цены и часы пик модели в JSONB), `llm_usage.model_id` (FK `llm_models.id`, `SET NULL`, `ix_llm_usage_model_id`); сид: провайдер `DeepSeek` и модель `deepseek-flash` (цены и пики — из `llm_prices`, `peak_hours_utc`, а при повреждённых значениях запасные), старым строкам `llm_usage` с `model = 'deepseek-flash'` проставлен `model_id`; ключ `llm_routes` (`ON CONFLICT DO NOTHING`); `downgrade` убирает таблицы, колонку и `llm_routes`, `llm_prices` и `peak_hours_utc` остаются |
 
 - Тесты строят схему через `alembic upgrade head` (`tests/conftest.py`, `tests/dbutil.py`), не через `create_all`: частичные индексы и `search` живут только в миграциях.
 

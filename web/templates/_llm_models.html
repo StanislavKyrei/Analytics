@@ -1,0 +1,119 @@
+{% import "_ui.html" as ui %}
+{% macro fields(v) %}
+    <label>Название <input type="text" name="label" required maxlength="200" value="{{ v.get('label', '') }}"></label>
+    <label>Цена входа, $ за 1 млн токенов <input type="text" name="price_input" required inputmode="decimal" value="{{ v.get('price_input', '') }}"></label>
+    <label>Цена входа из кеша <input type="text" name="price_input_cached" required inputmode="decimal" value="{{ v.get('price_input_cached', '') }}"></label>
+    <label>Цена выхода <input type="text" name="price_output" required inputmode="decimal" value="{{ v.get('price_output', '') }}"></label>
+    <label>Множитель цены в пик <input type="text" name="price_peak_multiplier" required inputmode="decimal" value="{{ v.get('price_peak_multiplier', '1') }}"></label>
+    <label>Часы пик (UTC) <input type="text" name="peak_hours" placeholder="1-4, 6-10" value="{{ v.get('peak_hours', '') }}"></label>
+    <label><input type="checkbox" name="json_mode" value="on"{% if v.get('json_mode', true) %} checked{% endif %}> JSON-режим (response_format)</label>
+    <label>Лимит ответа, токенов <input type="text" name="max_output_tokens" inputmode="numeric" placeholder="пусто — без лимита" value="{{ v.get('max_output_tokens', '') }}"></label>
+    <label>Примечание <input type="text" name="note" maxlength="1000" value="{{ v.get('note', '') }}"></label>
+{% endmacro %}
+{% if model_message %}<p class="status ok">{{ model_message }}</p>{% endif %}
+{% if model_error %}<p class="status fail">{{ model_error }}</p>{% endif %}
+{% if models %}
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Название</th><th>Провайдер</th><th>Цены, $ за 1 млн</th><th>Часы пик (UTC)</th><th>JSON</th><th>Лимит ответа</th><th>Где используется</th><th>Состояние</th><th></th></tr></thead>
+  <tbody>
+  {% for m in models %}
+    {% set editing = form.get("mid") == m.id %}
+    <tr>
+      <td>{{ m.label }}<br><span class="meta">{{ m.model_name }}</span>{% if m.note %}<br><span class="meta">{{ m.note }}</span>{% endif %}</td>
+      <td>{{ m.provider_name }}</td>
+      <td class="meta">вход {{ m.fv.price_input }}<br>кеш {{ m.fv.price_input_cached }}<br>выход {{ m.fv.price_output }}<br>в пик ×{{ m.fv.price_peak_multiplier }}</td>
+      <td>{{ m.peaks_text }}</td>
+      <td>{% if m.json_mode %}да{% else %}нет{% endif %}</td>
+      <td>{{ m.max_output_tokens if m.max_output_tokens else "—" }}</td>
+      <td>{% if m.used_for %}{{ m.used_for|join(", ") }}{% else %}—{% endif %}</td>
+      <td>{% if m.is_enabled %}{{ ui.badge("включена", "ok") }}{% else %}{{ ui.badge("выключена", "muted") }}{% endif %}</td>
+      <td>
+        <div class="btn-group">
+          <form class="inline" hx-post="/llm/models/{{ m.id }}/check" hx-target="#llm-models" hx-swap="innerHTML"
+                hx-confirm="Платный вызов LLM: короткий запрос к модели «{{ m.label }}» (около $0.0001). Продолжить?"
+                hx-disabled-elt="find button" method="post" action="/llm/models/{{ m.id }}/check">
+            <button type="submit" class="paid">Проверить</button>
+          </form>
+          {% if m.is_enabled %}
+          <form class="inline" hx-post="/llm/models/{{ m.id }}/disable" hx-target="#llm-models" hx-swap="innerHTML"
+                method="post" action="/llm/models/{{ m.id }}/disable">
+            <button type="submit">Выключить</button>
+          </form>
+          {% else %}
+          <form class="inline" hx-post="/llm/models/{{ m.id }}/enable" hx-target="#llm-models" hx-swap="innerHTML"
+                method="post" action="/llm/models/{{ m.id }}/enable">
+            <button type="submit" class="ok">Включить</button>
+          </form>
+          {% endif %}
+          <form class="inline" hx-post="/llm/models/{{ m.id }}/delete" hx-target="#llm-models" hx-swap="innerHTML"
+                hx-confirm="Удалить модель «{{ m.label }}»?" method="post" action="/llm/models/{{ m.id }}/delete">
+            <button type="submit" class="danger">Удалить</button>
+          </form>
+        </div>
+        <details{% if editing %} open{% endif %}>
+          <summary>Изменить</summary>
+          <form class="stack" hx-post="/llm/models/{{ m.id }}" hx-target="#llm-models" hx-swap="innerHTML"
+                hx-disabled-elt="find button" method="post" action="/llm/models/{{ m.id }}">
+            {{ fields(form if editing else m.fv) }}
+            <button type="submit">Сохранить</button>
+            <span class="hint">Провайдер и имя модели не меняются: по ним хранится история вызовов.</span>
+          </form>
+        </details>
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% if models_more %}<p class="meta">Показаны первые {{ model_limit }}.</p>{% endif %}
+
+<h3>Статистика за 30 дней</h3>
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Модель</th><th class="num">Вызовов</th><th class="num">Успешных</th><th class="num">Расход</th><th class="num">Цена поста (извлечение)</th><th class="num">Вход, токенов</th><th class="num">Выход, токенов</th></tr></thead>
+  <tbody>
+  {% for m in models %}
+    <tr>
+      <td>{{ m.label }}</td>
+      {% if m.stats %}
+      <td class="num">{{ m.stats.calls }}</td>
+      <td class="num">{{ m.stats.ok_text }}</td>
+      <td class="num">{{ m.stats.cost|usd }}</td>
+      <td class="num">{{ m.stats.avg_post_cost|usd }}</td>
+      <td class="num">{{ m.stats.avg_input_text }}</td>
+      <td class="num">{{ m.stats.avg_output_text }}</td>
+      {% else %}
+      <td class="num">0</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td>
+      {% endif %}
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}
+<p>Моделей нет.</p>
+{% endif %}
+
+<details{% if form.get("madd") %} open{% endif %}>
+  <summary>＋ Добавить модель</summary>
+  {% if provider_choices %}
+  <form class="stack" hx-post="/llm/models" hx-target="#llm-models" hx-swap="innerHTML"
+        hx-disabled-elt="find button" method="post" action="/llm/models">
+    {% set v = form if form.get("madd") else {} %}
+    <label>Провайдер
+      <select name="provider_id">
+        {% for pid, pname in provider_choices %}
+        <option value="{{ pid }}"{% if v.get("provider_id") == pid %} selected{% endif %}>{{ pname }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Имя модели у провайдера (model) <input type="text" name="model_name" required maxlength="200" value="{{ v.get('model_name', '') }}"></label>
+    {{ fields(v) }}
+    <button type="submit" class="primary">Добавить модель</button>
+    <span class="hint">Цены — в долларах за 1 млн токенов, по прайсу провайдера; вход и выход больше нуля. Часы пик — полуоткрытые интервалы в UTC, например «1-4, 6-10»; пусто — пиков нет. Лимит ответа ограничивает max_tokens для этой модели.</span>
+  </form>
+  {% else %}
+  <p class="meta">Сначала добавьте провайдера.</p>
+  {% endif %}
+</details>

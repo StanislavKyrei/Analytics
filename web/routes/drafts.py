@@ -137,13 +137,13 @@ def draft_create(
     except StoryNotFound as e:
         return _fail(session, str(e))
     except BudgetExceeded:
-        return _fail(session, "Месячный лимит расходов на DeepSeek исчерпан.")
+        return _fail(session, "Месячный лимит расходов на LLM исчерпан.")
     except PeakHoursDeferred:
         return _fail(session, "Сейчас часы пик: вызов отложен, попробуйте позже.")
     except DraftFailed as e:
         return _fail(session, str(e))
     except LLMError as e:
-        return _fail(session, f"Ошибка обращения к DeepSeek: {e}")
+        return _fail(session, f"Ошибка обращения к LLM: {e}")
     except LookupError:
         return _fail(session, "Нет активного промпта черновика.")
     session.commit()

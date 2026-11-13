@@ -40,7 +40,7 @@
 <div id="prompt-trial">
   <div class="card-body">
   <p class="meta">Версия прогоняется по выбранным постам без сохранения: в базу ничего не пишется,
-    метрики не считаются, это платный вызов DeepSeek. Слева — сохранённое извлечение поста,
+    метрики не считаются, это платный вызов LLM. Слева — сохранённое извлечение поста,
     справа — результат этой версии.</p>
   <form hx-post="/prompts/{{ prompt.id }}/trial" hx-target="#trial-result" hx-swap="innerHTML"
         hx-indicator="#trial-wait" hx-disabled-elt="find button" class="filters">
@@ -57,6 +57,13 @@
               hx-include="closest form" hx-target="#trial-button" hx-swap="outerHTML">
         {% for key, label in modes.items() %}
         <option value="{{ key }}"{% if key == mode %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Модель
+      <select name="model_id">
+        {% for id, label in models %}
+        <option value="{{ id }}"{% if id == model_selected %} selected{% endif %}>{{ label }}</option>
         {% endfor %}
       </select>
     </label>
@@ -78,7 +85,8 @@
   {% if warning %}
   <p class="status fail">{{ warning }} Прогон остановлен, показаны обработанные посты{% if not_run %}; не обработано: {{ not_run }}{% endif %}.</p>
   {% endif %}
-  <p class="meta">Цена прогона: <b>{{ cost|usd }}</b> · постов: {{ rows|length }}
+  <p class="meta">Модель: <b>{{ model.label }}</b> ({{ model.model_name }})
+    · Цена прогона: <b>{{ cost|usd }}</b> · постов: {{ rows|length }}
     · средняя доля цитат: сейчас {{ share_label(totals.old_share) }}, новая версия {{ share_label(totals.new_share) }}
     · в базу ничего не записано</p>
 </div>

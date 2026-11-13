@@ -26,6 +26,7 @@ from core.metrics.only import METRIC_ONLY_BATCH, run_metric_only
 from core.metrics.runs import count_pending, create_run
 from core.metrics.store import create_metric, set_status, update_metric
 from web.deps import LlmDep, SessionDep
+from web.routes.llm import model_choices, trial_llm
 from web.templating import format_metric_value, templates
 
 NO_GROUP = "Без группы"
@@ -480,6 +481,7 @@ def _trial_context(
     if channel_id is None and channels:
         channel_id = channels[0].id
     n_posts = len(trial_posts(session, channel_id, mode)) if channel_id is not None else 0
+    models, assigned = model_choices(session, "metric_trial")
     return {
         "m": metric,
         "channels": channels,
@@ -488,7 +490,10 @@ def _trial_context(
         "mode": mode,
         "n_posts": n_posts,
         "n_posts_text": plural_posts(n_posts),
-        "estimate": estimate_cost(session, "metric_trial", n_posts),
+        "models": models,
+        "model_selected": assigned,
+        # the price is for the assigned model: the select does not recalculate it (no JS)
+        "estimate": estimate_cost(session, "metric_trial", n_posts, model_id=assigned),
         **extra,
     }
 
@@ -530,6 +535,7 @@ def trial_run(
     metric_id: int,
     channel_id: int | None = Form(None),
     mode: str = Form("last10"),
+    model_id: str = Form(""),
 ):
     """Run the metric on the sample synchronously; the result is a table, nothing is saved."""
     metric = _get_metric(session, metric_id)
@@ -539,6 +545,10 @@ def trial_run(
         session.rollback()
         return _render_trial(request, session, metric, "result", channel_id, mode, error=text)
 
+    try:
+        llm, model = trial_llm(session, llm, model_id, "metric_trial")
+    except LLMError as e:
+        return fail(str(e))
     channel = session.get(Channel, channel_id) if channel_id is not None else None
     if channel is None:
         return fail("Выберите канал.")
@@ -548,11 +558,11 @@ def trial_run(
     try:
         result = run_metric_only(session, metric, posts, "daily", "metric_trial", llm=llm)
     except BudgetExceeded:
-        return fail("Месячный лимит расходов на DeepSeek исчерпан.")
+        return fail("Месячный лимит расходов на LLM исчерпан.")
     except PeakHoursDeferred:
         return fail("Сейчас часы пик: вызов отложен, попробуйте позже.")
     except LLMError as e:
-        return fail(f"Ошибка обращения к DeepSeek: {e}")
+        return fail(f"Ошибка обращения к LLM: {e}")
     except LookupError:
         return fail("Нет активного промпта metric_only.")
     rows = [
@@ -570,6 +580,7 @@ def trial_run(
         cost=result.cost_usd,
         dropped=result.dropped,
         preview=POST_PREVIEW,
+        model=model,
     )
 
 

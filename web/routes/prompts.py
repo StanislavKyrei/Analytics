@@ -28,6 +28,7 @@ from web.deps import LlmDep, SessionDep
 from web.routes.channels import VERDICT_LABELS
 from web.routes.digests import story_views
 from web.routes.drafts import STATUS_LABELS as DRAFT_STATUS_LABELS
+from web.routes.llm import model_choices, trial_llm
 from web.routes.metrics import plural_posts
 from web.templating import templates
 
@@ -261,6 +262,7 @@ def _trial_context(
     if channel_id is None and channels:
         channel_id = channels[0].id
     n_posts = len(trial_posts(session, channel_id, mode)) if channel_id is not None else 0
+    models, assigned = model_choices(session, "extraction_trial")
     return {
         "prompt": prompt,
         "channels": channels,
@@ -269,7 +271,10 @@ def _trial_context(
         "mode": mode,
         "n_posts": n_posts,
         "n_posts_text": plural_posts(n_posts),
-        "estimate": estimate_cost(session, "extraction_trial", n_posts),
+        "models": models,
+        "model_selected": assigned,
+        # the price is for the assigned model: the select does not recalculate it (no JS)
+        "estimate": estimate_cost(session, "extraction_trial", n_posts, model_id=assigned),
         **extra,
     }
 
@@ -340,6 +345,7 @@ def trial_run(
     prompt_id: int,
     channel_id: int | None = Form(None),
     mode: str = Form("last"),
+    model_id: str = Form(""),
 ):
     """Extract the sample with this version synchronously (batches of up to 8 posts) and show
     the saved current extraction next to the new one. Nothing is written.
@@ -358,6 +364,10 @@ def trial_run(
         session.rollback()
         return _render_trial(request, session, prompt, "result", channel_id, mode, error=text)
 
+    try:
+        llm, model = trial_llm(session, llm, model_id, "extraction_trial")
+    except LLMError as e:
+        return fail(str(e))
     channel = session.get(Channel, channel_id) if channel_id is not None else None
     if channel is None:
         return fail("Выберите канал.")
@@ -405,11 +415,11 @@ def trial_run(
         try:
             split_on_reject(posts[start : start + BATCH_SIZE], call, on_result, on_reject)
         except BudgetExceeded:
-            warning = "Месячный лимит расходов на DeepSeek исчерпан."
+            warning = "Месячный лимит расходов на LLM исчерпан."
         except PeakHoursDeferred:
             warning = "Сейчас часы пик: вызов отложен, попробуйте позже."
         except LLMError as e:
-            warning = f"Ошибка обращения к DeepSeek: {e}"
+            warning = f"Ошибка обращения к LLM: {e}"
         if warning:
             break
     if warning and not processed:
@@ -446,6 +456,7 @@ def trial_run(
         warning=warning,
         not_run=len(posts) - len(processed),
         preview=POST_PREVIEW,
+        model=model,
     )
 
 
@@ -462,18 +473,28 @@ def _digest_trial_context(session: Session, view: str, **extra: object) -> dict:
     n_posts = 0
     if last is not None:
         n_posts = len(collect_input(session, last.created_at, digest=last)[0]["posts"])
+    models, assigned = model_choices(session, "digest_trial")
     return {
         "view": view,
         "last_digest": last,
         "n_posts": n_posts,
         "n_posts_text": plural_posts(n_posts),
-        "estimate": estimate_cost(session, "digest_trial", n_posts),
+        "models": models,
+        "model_selected": assigned,
+        # the price is for the assigned model: the select does not recalculate it (no JS)
+        "estimate": estimate_cost(session, "digest_trial", n_posts, model_id=assigned),
         **extra,
     }
 
 
 @router.post("/prompts/{prompt_id:int}/trial/digest", response_class=HTMLResponse)
-def trial_digest_run(request: Request, session: SessionDep, llm: LlmDep, prompt_id: int):
+def trial_digest_run(
+    request: Request,
+    session: SessionDep,
+    llm: LlmDep,
+    prompt_id: int,
+    model_id: str = Form(""),
+):
     """Run this digest version over the input of the latest digest and show the stories of that
     digest next to the new ones. Only `llm_usage` is written (by the gateway); the session is
     rolled back afterwards. Errors are shown as text in the block (400)."""
@@ -491,23 +512,28 @@ def trial_digest_run(request: Request, session: SessionDep, llm: LlmDep, prompt_
         return render(error=text)
 
     try:
+        llm, model = trial_llm(session, llm, model_id, "digest_trial")
+    except LLMError as e:
+        return fail(str(e))
+    try:
         result = trial_digest(session, prompt, llm=llm)
     except LookupError as e:
         return fail(str(e))
     except DigestFailed as e:
         return fail(str(e))
     except BudgetExceeded:
-        return fail("Месячный лимит расходов на DeepSeek исчерпан.")
+        return fail("Месячный лимит расходов на LLM исчерпан.")
     except PeakHoursDeferred:
         return fail("Сейчас часы пик: вызов отложен, попробуйте позже.")
     except LLMError as e:
-        return fail(f"Ошибка обращения к DeepSeek: {e}")
+        return fail(f"Ошибка обращения к LLM: {e}")
     session.rollback()
     return render(
         old=story_views(session, {"stories": result["old"]}),
         new=story_views(session, {"stories": result["new"]}),
         cost=result["cost_usd"],
         input_posts=result["input_posts"],
+        model=model,
     )
 
 
@@ -551,11 +577,15 @@ def _profile_trial_context(
     channels = _profile_trial_channels(session)
     if channel_id is None and channels:
         channel_id = channels[0].id
+    models, assigned = model_choices(session, "profile_trial")
     return {
         "view": view,
         "channels": channels,
         "channel_id": channel_id,
-        "estimate": estimate_cost(session, "profile_trial", 1),
+        "models": models,
+        "model_selected": assigned,
+        # the price is for the assigned model: the select does not recalculate it (no JS)
+        "estimate": estimate_cost(session, "profile_trial", 1, model_id=assigned),
         **extra,
     }
 
@@ -567,6 +597,7 @@ def trial_profile_run(
     llm: LlmDep,
     prompt_id: int,
     channel_id: int | None = Form(None),
+    model_id: str = Form(""),
 ):
     """Build the profile of the channel with this version and show the saved profile next to the
     new one. `channels.profile` is not changed; only `llm_usage` is written (by the gateway) and
@@ -587,6 +618,10 @@ def trial_profile_run(
         session.rollback()
         return render(error=text)
 
+    try:
+        llm, model = trial_llm(session, llm, model_id, "profile_trial")
+    except LLMError as e:
+        return fail(str(e))
     channel = session.get(Channel, channel_id) if channel_id is not None else None
     if channel is None:
         return fail("Выберите канал." if _profile_trial_channels(session) else "Нет каналов.")
@@ -599,11 +634,11 @@ def trial_profile_run(
     except LLMBadResponse as e:
         return fail(f"Модель ответила неверно: {e}")
     except BudgetExceeded:
-        return fail("Месячный лимит расходов на DeepSeek исчерпан.")
+        return fail("Месячный лимит расходов на LLM исчерпан.")
     except PeakHoursDeferred:
         return fail("Сейчас часы пик: вызов отложен, попробуйте позже.")
     except LLMError as e:
-        return fail(f"Ошибка обращения к DeepSeek: {e}")
+        return fail(f"Ошибка обращения к LLM: {e}")
     session.rollback()
     if not profile.get("answer"):
         return fail("У канала нет разобранных постов: профиль строить не из чего.")
@@ -612,6 +647,7 @@ def trial_profile_run(
         new=profile_view(profile),
         cost=profile.get("cost_usd") or 0.0,
         channel_name=channel_name,
+        model=model,
     )
 
 
@@ -627,12 +663,16 @@ def _draft_trial_context(
     stories = [s for s in stories if s["key"]]
     if story_key is None and stories:
         story_key = stories[0]["key"]
+    models, assigned = model_choices(session, "draft_trial")
     return {
         "view": view,
         "last_digest": last,
         "stories": stories,
         "story_key": story_key,
-        "estimate": estimate_cost(session, "draft_trial", 1),
+        "models": models,
+        "model_selected": assigned,
+        # the price is for the assigned model: the select does not recalculate it (no JS)
+        "estimate": estimate_cost(session, "draft_trial", 1, model_id=assigned),
         **extra,
     }
 
@@ -644,6 +684,7 @@ def trial_draft_run(
     llm: LlmDep,
     prompt_id: int,
     story_key: str = Form(""),
+    model_id: str = Form(""),
 ):
     """Make the text of a draft for the story of the latest digest with this version and show it
     next to the latest saved draft of that story (if any). Only `llm_usage` is written (by the
@@ -664,6 +705,10 @@ def trial_draft_run(
         session.rollback()
         return render(error=text)
 
+    try:
+        llm, model = trial_llm(session, llm, model_id, "draft_trial")
+    except LLMError as e:
+        return fail(str(e))
     digest = _last_digest(session)
     if digest is None:
         return fail("Сводок ещё нет: черновик делается из сюжета сводки.")
@@ -686,19 +731,27 @@ def trial_draft_run(
         if last_draft
         else None
     )
+    costs: list[float] = []  # generate_draft_text returns only the text: sum the calls here
+    chosen_llm = llm
+
+    def counting_llm(*args, **kwargs):
+        result = chosen_llm(*args, **kwargs)
+        costs.append(result.cost_usd)
+        return result
+
     try:
         text = generate_draft_text(
-            session, digest, story_key, prompt=prompt, purpose="draft_trial", llm=llm
+            session, digest, story_key, prompt=prompt, purpose="draft_trial", llm=counting_llm
         )
     except StoryNotFound as e:
         return fail(str(e))
     except DraftFailed as e:
         return fail(str(e))
     except BudgetExceeded:
-        return fail("Месячный лимит расходов на DeepSeek исчерпан.")
+        return fail("Месячный лимит расходов на LLM исчерпан.")
     except PeakHoursDeferred:
         return fail("Сейчас часы пик: вызов отложен, попробуйте позже.")
     except LLMError as e:
-        return fail(f"Ошибка обращения к DeepSeek: {e}")
+        return fail(f"Ошибка обращения к LLM: {e}")
     session.rollback()
-    return render(old=old, new=text, story_title=story["title"])
+    return render(old=old, new=text, story_title=story["title"], model=model, cost=sum(costs))

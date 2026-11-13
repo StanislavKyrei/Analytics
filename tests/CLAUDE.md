@@ -1,4 +1,4 @@
-# tests — pytest на реальном PostgreSQL, Telegram, DeepSeek и Bot API подменены
+# tests — pytest на реальном PostgreSQL, Telegram, LLM и Bot API подменены
 
 Тестов много (около 50 файлов, ~17 тыс. строк): большие файлы не читать целиком, искать `grep -n "def test_" tests/<файл>` и читать диапазон.
 
@@ -26,7 +26,7 @@
 
 ## Инварианты
 - Схема тестовой базы строится из миграций, не из моделей (`Base.metadata.create_all` не используется): ограничения и индексы проверяются в том виде, в каком они в проде (`tests/test_models.py`).
-- Telegram, DeepSeek и Bot API — только моки, сети в тестах нет (корневой `CLAUDE.md`, правило 11). Образцы:
+- Telegram, LLM и Bot API — только моки, сети в тестах нет (корневой `CLAUDE.md`, правило 11). Образцы:
   - LLM-клиент (SDK): `FakeClient` и `make_response` — `tests/test_llm_client.py::test_retry_then_success_on_third_attempt`; паузы повторов подменяются `sleep=pauses.append`.
   - Вызов `call_llm` из кода-потребителя: `FakeLLM` с очередью ответов или исключений — `tests/test_extraction_step.py::test_batch_has_posts_of_one_channel`.
   - Telethon: `FakeClient` с `get_entity` и `get_messages` — `tests/test_telegram.py::test_get_channel_info`.

@@ -31,6 +31,7 @@ MENU = [
     ("/forecasts", "Прогнозы"),
     ("/drafts", "Редакция"),
     ("/settings", "Расходы и настройки"),
+    ("/llm", "Модели LLM"),
     ("/dev", "Разработчик"),
 ]
 
@@ -47,7 +48,7 @@ STATUS_LABELS = {
 MENU_GROUPS = [
     ("Анализ", ["/", "/channels", "/forecasts", "/metrics"]),
     ("Публикация", ["/drafts"]),
-    ("Система", ["/prompts", "/settings", "/dev"]),
+    ("Система", ["/prompts", "/settings", "/llm", "/dev"]),
 ]
 
 # Badge tone of every status; same name in different tables means the same tone.
@@ -201,7 +202,7 @@ def budget_banner(meter: dict | None = None) -> str | None:
         return None
     return (
         f"Лимит исчерпан: за месяц потрачено {usd(spent)} из {usd(limit)}. "
-        "Вызовы DeepSeek остановлены до следующего месяца или до повышения лимита."
+        "Вызовы LLM остановлены до следующего месяца или до повышения лимита."
     )
 
 

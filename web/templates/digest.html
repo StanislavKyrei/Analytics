@@ -10,7 +10,7 @@
 {% call ui.page_header("Сводка", sub=period_sub) %}
 <form hx-post="/digests/build" hx-target="#build-result" hx-swap="innerHTML"
       hx-indicator="#build-wait" hx-disabled-elt="find button"
-      hx-confirm="Построить сводку сейчас? Это платный вызов DeepSeek.">
+      hx-confirm="Построить сводку сейчас? Это платный вызов LLM.">
   <button type="submit" class="paid">Построить сейчас (≈ {{ estimate|usd }}, {{ n_posts_text }})</button>
   <span id="build-wait" class="htmx-indicator">идёт построение…</span>
 </form>
@@ -86,7 +86,7 @@
       {% if story.key %}
       <form hx-post="/digests/{{ digest.id }}/stories/{{ story.key|urlencode }}/draft" hx-target="next .draft-result"
             hx-swap="innerHTML" hx-disabled-elt="find button"
-            hx-confirm="Сделать черновик поста? Это платный вызов DeepSeek.">
+            hx-confirm="Сделать черновик поста? Это платный вызов LLM.">
         <button type="submit" class="paid">Черновик поста (≈ {{ draft_estimate|usd }})</button>
       </form>
       {% endif %}

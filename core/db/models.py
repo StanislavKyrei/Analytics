@@ -37,6 +37,7 @@ METRIC_RUN_STATUSES = ("pending", "running", "done", "stopped")
 DRAFT_STATUSES = ("draft", "approved", "publishing", "published")
 TG_ACCOUNT_STATUSES = ("new", "code_sent", "password_needed", "authorized", "error", "disabled")
 TG_TARGET_KINDS = ("publish", "notify")
+LLM_PROVIDER_KINDS = ("deepseek", "openai_compat")
 
 # Full-text search over both Russian and English stems (generated column).
 SEARCH_EXPR = (
@@ -143,6 +144,55 @@ class Post(Base):
     search: Mapped[str] = mapped_column(TSVECTOR, Computed(SEARCH_EXPR, persisted=True))
 
 
+class LlmProvider(Base):
+    """An OpenAI-compatible LLM API; the key is encrypted (NULL: no key in the database)."""
+
+    __tablename__ = "llm_providers"
+    __table_args__ = (
+        CheckConstraint(_in_list("kind", LLM_PROVIDER_KINDS), name="ck_llm_providers_kind"),
+        UniqueConstraint("name", name="uq_llm_providers_name"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String)
+    kind: Mapped[str] = mapped_column(String)
+    base_url: Mapped[str] = mapped_column(String)
+    api_key_enc: Mapped[str | None] = mapped_column(Text)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, server_default=true())
+    last_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_check_result: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class LlmModel(Base):
+    """A model of a provider: prices (USD per 1M tokens), peak hours, JSON mode, limits."""
+
+    __tablename__ = "llm_models"
+    __table_args__ = (
+        UniqueConstraint("provider_id", "model_name", name="uq_llm_models_provider_model"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    provider_id: Mapped[int] = mapped_column(ForeignKey("llm_providers.id", ondelete="RESTRICT"))
+    model_name: Mapped[str] = mapped_column(String)
+    label: Mapped[str] = mapped_column(String)
+    # {"input", "input_cached", "output", "peak_multiplier"}
+    prices: Mapped[dict] = mapped_column(JSONB)
+    # [start, end) hours UTC; [] means no peak.
+    peak_hours_utc: Mapped[list] = mapped_column(JSONB, server_default=text("'[]'"))
+    json_mode: Mapped[bool] = mapped_column(Boolean, server_default=true())
+    max_output_tokens: Mapped[int | None] = mapped_column(Integer)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, server_default=true())
+    note: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
 class LlmUsage(Base):
     """One row per LLM call (successful or finally failed); used for the monthly budget."""
 
@@ -150,6 +200,7 @@ class LlmUsage(Base):
     __table_args__ = (
         CheckConstraint(_in_list("priority", LLM_PRIORITIES), name="ck_llm_usage_priority"),
         Index("ix_llm_usage_ts", "ts"),
+        Index("ix_llm_usage_model_id", "model_id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -157,6 +208,8 @@ class LlmUsage(Base):
     purpose: Mapped[str] = mapped_column(String)
     priority: Mapped[str] = mapped_column(String)
     model: Mapped[str] = mapped_column(String)
+    # NULL: the model was deleted or the row predates llm_models.
+    model_id: Mapped[int | None] = mapped_column(ForeignKey("llm_models.id", ondelete="SET NULL"))
     # Input tokens without the cache hits; cached ones are counted separately.
     input_tokens: Mapped[int] = mapped_column(Integer, server_default="0")
     cached_tokens: Mapped[int] = mapped_column(Integer, server_default="0")

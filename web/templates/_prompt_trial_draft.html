@@ -5,7 +5,7 @@
   <div class="card-body">
     <p class="meta">Версия пишет текст поста по сюжету последней сводки без сохранения: черновик не
       создаётся, ничего не публикуется, в базу ничего не пишется (кроме учёта расхода), это платный
-      вызов DeepSeek.</p>
+      вызов LLM.</p>
     {% if last_digest is none %}
     {{ ui.empty("Сводок ещё нет.") }}
     {% elif not stories %}
@@ -17,6 +17,13 @@
         <select name="story_key">
           {% for s in stories %}
           <option value="{{ s.key }}"{% if s.key == story_key %} selected{% endif %}>{{ s.title }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>Модель
+        <select name="model_id">
+          {% for id, label in models %}
+          <option value="{{ id }}"{% if id == model_selected %} selected{% endif %}>{{ label }}</option>
           {% endfor %}
         </select>
       </label>
@@ -34,7 +41,8 @@
 </div>
 {% else %}
 <div class="card-body">
-  <p class="meta">Сюжет: {{ story_title }} · в базу ничего не записано</p>
+  <p class="meta">Сюжет: {{ story_title }} · модель: <b>{{ model.label }}</b> ({{ model.model_name }})
+    · цена прогона: <b>{{ cost|usd }}</b> · в базу ничего не записано</p>
 </div>
 <div class="table-wrap">
 <table>

@@ -12,7 +12,15 @@ from core.db.models import LlmUsage
 from core.db.settings import get_setting, set_setting
 from web.app import app
 from web.deps import get_session
-from web.routes.settings import CALLS_LIMIT, budget_overview, build_context, purpose_label
+from web.routes.settings import (
+    CALLS_LIMIT,
+    SECTIONS,
+    budget_overview,
+    build_context,
+    parse_peak_hours,
+    parse_prices,
+    purpose_label,
+)
 from web.templating import worker_banner
 
 
@@ -135,8 +143,6 @@ def snapshot(db: Session) -> dict:
     keys = (
         "monthly_limit_usd",
         "reserve_usd",
-        "llm_prices",
-        "peak_hours_utc",
         "digest_times",
         "confidence_scale",
         "roles",
@@ -147,9 +153,8 @@ def snapshot(db: Session) -> dict:
 
 def test_page_has_all_forms(client: TestClient, db: Session):
     html = client.get("/settings").text
-    for action in ("limits", "prices", "peak", "digest-times", "confidence", "roles", "schools"):
+    for action in ("limits", "digest-times", "confidence", "roles", "schools"):
         assert f'hx-post="/settings/{action}"' in html
-    assert 'value="1-4, 6-10"' in html
     assert 'value="08:30, 19:00"' in html
     assert 'name="p6" value="0.95"' in html
     assert "/static/htmx.min.js" in html
@@ -200,15 +205,24 @@ def test_limits_rejected_htmx_keeps_input(client: TestClient, db: Session):
     assert 'value="12"' in response.text  # the rejected input is shown again
 
 
-def test_save_prices(client: TestClient, db: Session):
-    data = {"input": "0.2", "input_cached": "0.005", "output": "0,8", "peak_multiplier": "3"}
-    assert client.post("/settings/prices", data=data).status_code == 200
-    assert get_setting(db, "llm_prices") == {
-        "input": 0.2,
-        "input_cached": 0.005,
-        "output": 0.8,
-        "peak_multiplier": 3,
-    }
+def test_prices_and_peak_moved_to_models_page(client: TestClient, db: Session):
+    html = client.get("/settings").text
+    assert 'href="/llm"' in html and "Цены и часы пик — в карточке модели" in html
+    assert "sec-prices" not in html and "sec-peak" not in html
+    assert 'name="peak_multiplier"' not in html
+    assert "prices" not in SECTIONS and "peak" not in SECTIONS
+    before = snapshot(db)
+    prices = {"input": "0.2", "input_cached": "0.005", "output": "0.8", "peak_multiplier": "3"}
+    assert client.post("/settings/prices", data=prices).status_code in (404, 405)
+    assert client.post("/settings/peak", data={"hours": "1-4"}).status_code in (404, 405)
+    assert snapshot(db) == before
+
+
+def test_calls_table_shows_model(client: TestClient, db: Session):
+    add_usage(db, model="some-model-x")
+    html = client.get("/settings").text
+    assert "<th>Модель</th>" in html
+    assert "some-model-x" in html
 
 
 def test_limit_upper_bound_is_accepted(client: TestClient, db: Session):
@@ -217,10 +231,20 @@ def test_limit_upper_bound_is_accepted(client: TestClient, db: Session):
     assert get_setting(db, "monthly_limit_usd") == 100
 
 
-def test_zero_cached_price_is_allowed(client: TestClient, db: Session):
-    data = {"input": "0.15", "input_cached": "0", "output": "0.6", "peak_multiplier": "2"}
-    assert client.post("/settings/prices", data=data).status_code == 200
-    assert get_setting(db, "llm_prices")["input_cached"] == 0
+def price_data(**override) -> dict:
+    data = {"input": "0.15", "input_cached": "0.003", "output": "0.6", "peak_multiplier": "2"}
+    return data | override
+
+
+def test_parse_prices():
+    data = price_data(input="0.2", input_cached="0.005", output="0,8", peak_multiplier="3")
+    assert parse_prices(data) == {
+        "llm_prices": {"input": 0.2, "input_cached": 0.005, "output": 0.8, "peak_multiplier": 3}
+    }
+
+
+def test_zero_cached_price_is_allowed():
+    assert parse_prices(price_data(input_cached="0"))["llm_prices"]["input_cached"] == 0
 
 
 @pytest.mark.parametrize(
@@ -235,26 +259,17 @@ def test_zero_cached_price_is_allowed(client: TestClient, db: Session):
         ("peak_multiplier", "0.5", "не может быть меньше 1"),
     ],
 )
-def test_prices_rejected(client: TestClient, db: Session, field, value, text):
-    data = {"input": "0.15", "input_cached": "0.003", "output": "0.6", "peak_multiplier": "2"}
-    data[field] = value
-    before = snapshot(db)
-    response = client.post("/settings/prices", data=data)
-    assert response.status_code == 400
-    assert text in response.text
-    assert snapshot(db) == before
+def test_prices_rejected(field, value, text):
+    with pytest.raises(ValueError, match=text):
+        parse_prices(price_data(**{field: value}))
 
 
-def test_save_peak_hours(client: TestClient, db: Session):
-    response = client.post("/settings/peak", data={"hours": "6-10; 0-2, 12 – 24"})
-    assert response.status_code == 200
-    assert get_setting(db, "peak_hours_utc") == [[0, 2], [6, 10], [12, 24]]
-    assert 'value="0-2, 6-10, 12-24"' in response.text
+def test_parse_peak_hours():
+    assert parse_peak_hours("6-10; 0-2, 12 – 24") == {"peak_hours_utc": [[0, 2], [6, 10], [12, 24]]}
 
 
-def test_peak_hours_may_be_empty(client: TestClient, db: Session):
-    assert client.post("/settings/peak", data={"hours": " "}).status_code == 200
-    assert get_setting(db, "peak_hours_utc") == []
+def test_peak_hours_may_be_empty():
+    assert parse_peak_hours(" ") == {"peak_hours_utc": []}
 
 
 @pytest.mark.parametrize(
@@ -269,17 +284,13 @@ def test_peak_hours_may_be_empty(client: TestClient, db: Session):
         ("1", "ожидается интервал"),
     ],
 )
-def test_peak_hours_rejected(client: TestClient, db: Session, hours, text):
-    before = snapshot(db)
-    response = client.post("/settings/peak", data={"hours": hours})
-    assert response.status_code == 400
-    assert text in response.text
-    assert snapshot(db) == before
+def test_peak_hours_rejected(hours, text):
+    with pytest.raises(ValueError, match=text):
+        parse_peak_hours(hours)
 
 
-def test_adjacent_peak_intervals_allowed(client: TestClient, db: Session):
-    assert client.post("/settings/peak", data={"hours": "1-4, 4-6"}).status_code == 200
-    assert get_setting(db, "peak_hours_utc") == [[1, 4], [4, 6]]
+def test_adjacent_peak_intervals_allowed():
+    assert parse_peak_hours("1-4, 4-6") == {"peak_hours_utc": [[1, 4], [4, 6]]}
 
 
 def test_save_digest_times(client: TestClient, db: Session):
@@ -339,11 +350,6 @@ BROKEN_VALUES = [
     ("confidence_scale", [{"level": 2, "probability": "x"}]),
     ("confidence_scale", [1, 2]),
     ("confidence_scale", "x"),
-    ("peak_hours_utc", [[1]]),
-    ("peak_hours_utc", [["a", "b"]]),
-    ("peak_hours_utc", "1-4"),
-    ("llm_prices", {"input": "abc"}),
-    ("llm_prices", "x"),
 ]
 
 
@@ -408,9 +414,9 @@ def test_too_long_role_rejected(client: TestClient, db: Session):
 
 def test_error_in_one_form_leaves_others_untouched(client: TestClient, db: Session):
     client.post("/settings/limits", data={"limit": "30", "reserve": "5"})
-    client.post("/settings/peak", data={"hours": "bad"})
+    client.post("/settings/digest-times", data={"times": "bad"})
     assert get_setting(db, "monthly_limit_usd") == 30
-    assert get_setting(db, "peak_hours_utc") == [[1, 4], [6, 10]]
+    assert get_setting(db, "digest_times") == ["08:30", "19:00"]
 
 
 def test_full_page_after_error_shows_message(client: TestClient, db: Session):
@@ -467,7 +473,7 @@ def test_system_block_shows_labels_and_hints(client: TestClient, db: Session):
     text = client.get("/settings").text
     assert "нет активного аккаунта" in text
     assert "ключ не принят" in text
-    assert "docs/CHECKLIST.md" in text  # DeepSeek is still configured in .env
+    assert "Модели LLM" in text and "(/llm)" in text
     assert "Срочные уведомления" in text and "Уведомление о сводке" in text
     assert "Канал уведомлений" not in text
     assert "Постов в очереди" in text and ">7<" in text.replace(" ", "")
@@ -497,13 +503,13 @@ def test_hints_point_to_dev_section(client: TestClient, db: Session):
     hints = hints_by_label(db)
     assert set(hints) == {
         "Telegram",
-        "DeepSeek",
+        "LLM",
         "Бот",
         "Срочные уведомления",
         "Уведомление о сводке",
         "Канал публикации",
     }
-    assert hints["DeepSeek"] is None
+    assert hints["LLM"] is None
     for label in ("Telegram", "Бот", "Срочные уведомления", "Уведомление о сводке"):
         assert "«Разработчик» (/dev)" in hints[label]
     assert "«Разработчик» (/dev)" in hints["Канал публикации"]
@@ -610,6 +616,54 @@ def test_system_block_explicit_secrets_key_is_set(client: TestClient, db: Sessio
     row = key_row(db)
     assert row["value"] == "задан" and row["ok"] is True
     assert "запасной" not in client.get("/settings").text
+
+
+def disk_rows(db: Session) -> dict:
+    rows = {r["label"]: r for r in build_context(db)["system"]["rows"]}
+    return {k: rows.get(k) for k in ("Диск", "Размер базы")}
+
+
+def test_system_block_shows_disk_and_db_size(client: TestClient, db: Session):
+    put_status(
+        db,
+        status_dict(
+            datetime.now(UTC), disk_free_pct=42.5, disk_free_gb=17.3, db_size_bytes=250 * 1024**2
+        ),
+    )
+    rows = disk_rows(db)
+    assert rows["Диск"]["value"] == "свободно 42.5% (17.3 ГБ)"
+    assert rows["Диск"]["ok"] is True and rows["Диск"]["tone"] is None
+    assert rows["Размер базы"]["value"] == "250 МБ" and rows["Размер базы"]["tone"] == "plain"
+    text = client.get("/settings").text
+    assert "Диск" in text and "свободно 42.5% (17.3 ГБ)" in text
+    assert "Размер базы" in text and "250 МБ" in text
+
+
+def test_system_block_db_size_in_gb(db: Session):
+    put_status(db, status_dict(datetime.now(UTC), db_size_bytes=3 * 1024**3))
+    assert disk_rows(db)["Размер базы"]["value"] == "3.0 ГБ"
+
+
+@pytest.mark.parametrize(("pct", "warn"), [(14.9, True), (15.0, False)])
+def test_system_block_disk_warns_below_15_percent(
+    client: TestClient, db: Session, pct: float, warn: bool
+):
+    put_status(db, status_dict(datetime.now(UTC), disk_free_pct=pct, disk_free_gb=3.0))
+    row = disk_rows(db)["Диск"]
+    assert (row["tone"] == "warn") is warn
+    assert row["ok"] is (not warn)
+    assert ("внимание" in client.get("/settings").text) is warn
+
+
+def test_old_status_and_failed_measurements_have_no_disk_rows(client: TestClient, db: Session):
+    put_status(db, status_dict(datetime.now(UTC)))
+    assert disk_rows(db) == {"Диск": None, "Размер базы": None}
+    put_status(
+        db,
+        status_dict(datetime.now(UTC), disk_free_pct=None, disk_free_gb=None, db_size_bytes=None),
+    )
+    assert disk_rows(db) == {"Диск": None, "Размер базы": None}
+    assert "Размер базы" not in client.get("/settings").text
 
 
 def test_old_status_without_secrets_key_field_has_no_key_row(client: TestClient, db: Session):

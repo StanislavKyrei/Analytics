@@ -30,15 +30,18 @@ _logged: set[str] = set()  # failure reasons already logged in this process
 
 ALERT_REPEAT = timedelta(hours=6)  # the same bad event is repeated no sooner than this
 
-EVENTS = ("telegram", "deepseek", "budget", "step_error")
+EVENTS = ("telegram", "deepseek", "budget", "disk", "step_error")
+DISK_FREE_MIN_PCT = 15  # free space below this (percent) is a bad `disk` event
 TELEGRAM_BAD = ("no_account", "not_authorized", "secret_unreadable")
 STEP_SIG_TEXT_LIMIT = 100
 
-# Admin page the message links to: Telegram problems are fixed in /dev, the rest in /settings.
+# Admin page the message links to: Telegram problems are fixed in /dev, the LLM key in /llm,
+# the rest in /settings.
 EVENT_PATH = {
     "telegram": "/dev",
-    "deepseek": "/settings",
+    "deepseek": "/llm",
     "budget": "/settings",
+    "disk": "/settings",
     "step_error": "/settings",
 }
 
@@ -51,8 +54,9 @@ TELEGRAM_TEXTS = {
 }
 RECOVERY_TEXTS = {
     "telegram": "Восстановлено: аккаунт Telegram снова работает, сбор постов идёт.",
-    "deepseek": "Восстановлено: ключ DeepSeek снова принимается.",
-    "budget": "Восстановлено: месячный бюджет DeepSeek больше не исчерпан.",
+    "deepseek": "Восстановлено: ключ LLM снова принимается.",
+    "budget": "Восстановлено: месячный бюджет LLM больше не исчерпан.",
+    "disk": "Восстановлено: на диске снова достаточно места.",
 }
 
 
@@ -89,8 +93,7 @@ def _telegram(status: dict[str, Any], admin_url: str) -> Check:
 def _deepseek(status: dict[str, Any], admin_url: str) -> Check:
     if status.get("deepseek") == "rejected":
         text = (
-            "Ключ DeepSeek не принят: извлечение и сводки остановлены.\n"
-            f"{_link('deepseek', admin_url)}"
+            f"Ключ LLM не принят: извлечение и сводки остановлены.\n{_link('deepseek', admin_url)}"
         )
         return Check(True, "rejected", text)
     return Check(False, "", "")
@@ -101,12 +104,26 @@ def _budget(session: Session, now: datetime, admin_url: str) -> Check:
     spent = month_spent(session, now)
     if spent >= limit:
         text = (
-            f"Месячный бюджет DeepSeek исчерпан: ${spent:.2f} из ${limit:.2f}. "
+            f"Месячный бюджет LLM исчерпан: ${spent:.2f} из ${limit:.2f}. "
             "Обработка постов приостановлена до начала следующего месяца или до повышения лимита.\n"
             f"{_link('budget', admin_url)}"
         )
         return Check(True, "exceeded", text)
     return Check(False, "", "")
+
+
+def _disk(status: dict[str, Any], admin_url: str) -> Check:
+    pct = status.get("disk_free_pct")
+    if isinstance(pct, bool) or not isinstance(pct, int | float) or pct >= DISK_FREE_MIN_PCT:
+        return Check(False, "", "")  # no measurement (or an old status): nothing to report
+    gb = status.get("disk_free_gb")
+    size = f" ({gb:.1f} ГБ)" if isinstance(gb, int | float) and not isinstance(gb, bool) else ""
+    text = (
+        f"Мало места на диске сервера: свободно {pct:.1f}%{size}. "
+        "Освободите место: старые бэкапы, `docker image prune`.\n"
+        f"{_link('disk', admin_url)}"
+    )
+    return Check(True, "low", text)
 
 
 def _step_error(status: dict[str, Any], admin_url: str) -> Check:
@@ -134,6 +151,7 @@ def evaluate(
         "telegram": _telegram(status, base),
         "deepseek": _deepseek(status, base),
         "budget": _budget(session, now, base),
+        "disk": _disk(status, base),
         "step_error": _step_error(status, base),
     }
 

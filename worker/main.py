@@ -11,7 +11,9 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 
+import httpx
 from sqlalchemy.orm import Session
 
 from core.alerts import check_and_send
@@ -22,6 +24,7 @@ from core.digest.schedule import digest_step
 from core.env_import import import_at_startup
 from core.extraction.step import extraction_step
 from core.llm_gateway import BudgetExceeded, LLMAuthError, PeakHoursDeferred
+from core.llm_gateway.registry import llm_routes, model_ready
 from core.metrics.runs import metric_runs_step
 from core.profile.profile import profile_step
 from core.profile.quick import quick_analysis_step
@@ -33,8 +36,45 @@ from core.worker_status import build_status, write_status
 TICK_SECONDS = 60
 EXTRACTION_BATCHES_PER_TICK = 10
 METRIC_RUN_BATCHES_PER_TICK = 10
+# The container healthcheck looks at the mtime of this file (see docker-compose.yml).
+HEARTBEAT_PATH = "/tmp/heartbeat"
+HEALTHCHECK_TIMEOUT = 5
 
 log = logging.getLogger("worker")
+
+
+def touch_heartbeat(path: str = HEARTBEAT_PATH) -> None:
+    """Update the mtime of the heartbeat file; any error is swallowed (it is only a signal)."""
+    try:
+        Path(path).touch()
+    except Exception:
+        pass
+
+
+def ping_healthcheck(
+    settings: Settings, status: dict | None, *, client: httpx.Client | None = None
+) -> None:
+    """GET `HEALTHCHECK_URL` (or `<url>/fail` if the tick was not healthy); never raises.
+
+    Fail: no status, or `telegram` / `deepseek` is not "ok". Only the exception class name is
+    logged: the URL contains a secret token. Without the URL nothing is requested.
+    """
+    secret = settings.healthcheck_url
+    url = secret.get_secret_value().strip() if secret is not None else ""
+    if not url:
+        return
+    healthy = (
+        status is not None and status.get("telegram") == "ok" and status.get("deepseek") == "ok"
+    )
+    if not healthy:
+        url = url.rstrip("/") + "/fail"
+    try:
+        if client is not None:
+            client.get(url, timeout=HEALTHCHECK_TIMEOUT)
+        else:
+            httpx.get(url, timeout=HEALTHCHECK_TIMEOUT)
+    except Exception as exc:
+        log.warning("healthcheck ping failed: %s", type(exc).__name__)
 
 
 def configure_logging() -> None:
@@ -80,12 +120,47 @@ LLM_STEPS: list[tuple[str, Callable[[Session], int]]] = [
     ("profile", _profile),
 ]
 
-_warned_no_key = False
+# Route (`settings.llm_routes` key) of the model of each LLM step; a missing step uses `default`.
+STEP_ROUTES = {
+    "channel_quick": "channel_quick",
+    "extraction": "extraction",
+    "metric_runs": "metric_run",
+    "digest": "digest",
+    "profile": "profile",
+}
+
+_warned: set[tuple[str, str]] = set()  # (step, reason) pairs already logged in this process
 
 
-def _has_llm_key(settings: Settings) -> bool:
-    key = settings.deepseek_api_key
-    return key is not None and bool(key.get_secret_value().strip())
+def _skipped_steps(
+    settings: Settings,
+    session_factory: Callable[[], AbstractContextManager[Session]],
+    names: list[str],
+) -> dict[str, str]:
+    """{step name: reason} for the steps whose model is not ready; warns once per (step, reason).
+
+    A failure of the check itself (no database) is logged and skips all the steps.
+    """
+    try:
+        with session_factory() as session:
+            routes = llm_routes(session)
+            skipped: dict[str, str] = {}
+            for name in names:
+                model_id = routes[STEP_ROUTES.get(name, "default")] or routes["default"]
+                if model_id is None:
+                    reason = "не назначена модель LLM по умолчанию"
+                else:
+                    reason = model_ready(session, model_id, settings)
+                if reason is not None:
+                    skipped[name] = reason
+    except Exception:
+        log.exception("checking LLM models failed: LLM steps are skipped")
+        return dict.fromkeys(names, "проверка моделей не удалась")
+    for name, reason in skipped.items():
+        if (name, reason) not in _warned:
+            _warned.add((name, reason))
+            log.warning("step %s skipped: %s", name, reason)
+    return skipped
 
 
 @dataclass
@@ -93,7 +168,7 @@ class LLMStepsResult:
     """Outcome of one pass over the LLM steps.
 
     `results` — {step name: processed count} for the steps that finished; `auth_failed` — the
-    DeepSeek key was not accepted (the remaining steps were skipped); `last_error` — (step name,
+    LLM key was not accepted (the remaining steps were skipped); `last_error` — (step name,
     text) of the last step that failed with an exception other than budget/peak deferral.
     """
 
@@ -106,22 +181,22 @@ def run_llm_steps(
     settings: Settings,
     session_factory: Callable[[], AbstractContextManager[Session]],
     steps: list[tuple[str, Callable[[Session], int]]] | None = None,
+    heartbeat: Callable[[], None] = touch_heartbeat,
 ) -> LLMStepsResult:
     """Run the LLM steps one by one, each in its own session and try/except.
 
-    Without `DEEPSEEK_API_KEY` all steps are skipped (warning once per process). `BudgetExceeded`
-    ends the step until the next tick; a failed step does not stop the following ones.
-    `LLMAuthError` (key not accepted) logs one warning and skips the remaining steps of the tick;
-    the next tick tries again.
+    Before the steps the model of every step is checked (`model_ready`): a step whose model is not
+    ready (no key, disabled) is skipped, with one warning per process for each (step, reason).
+    `BudgetExceeded` ends the step until the next tick; a failed step does not stop the following
+    ones. `LLMAuthError` (key not accepted) logs one warning and skips the remaining steps of the
+    tick; the next tick tries again. `heartbeat` is called after every step, also a failed one.
     """
-    global _warned_no_key
     outcome = LLMStepsResult()
-    if not _has_llm_key(settings):
-        if not _warned_no_key:
-            log.warning("DEEPSEEK_API_KEY is not set: LLM steps are skipped")
-            _warned_no_key = True
-        return outcome
-    for name, step in LLM_STEPS if steps is None else steps:
+    todo = LLM_STEPS if steps is None else steps
+    skipped = _skipped_steps(settings, session_factory, [name for name, _ in todo])
+    for name, step in todo:
+        if name in skipped:
+            continue
         try:
             with session_factory() as session:
                 outcome.results[name] = step(session)
@@ -137,6 +212,8 @@ def run_llm_steps(
         except Exception as exc:
             log.exception("step %s failed", name)
             outcome.last_error = (name, str(exc))
+        finally:
+            heartbeat()
     if any(outcome.results.values()):
         log.info("llm steps: %s", outcome.results)
     return outcome
@@ -223,6 +300,7 @@ def tick(force_poll: bool = False) -> None:
     except Exception as exc:
         log.exception("tick failed")
         collector_error = str(exc) or type(exc).__name__
+    touch_heartbeat()
 
     try:
         llm = run_llm_steps(settings, SessionLocal)
@@ -232,7 +310,9 @@ def tick(force_poll: bool = False) -> None:
     status = record_status(
         settings, SessionLocal, telegram=telegram, llm=llm, collector_error=collector_error
     )
+    touch_heartbeat()
     _send_alerts(SessionLocal, status)
+    ping_healthcheck(settings, status)
 
 
 def warn_if_fallback_key(settings: Settings) -> None:

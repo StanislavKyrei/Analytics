@@ -1,8 +1,24 @@
 {
   "permissions": {
+    "allow": [
+      "Bash(docker compose up -d --build)",
+      "Bash(docker compose ps*)",
+      "Bash(docker compose logs *)",
+      "Bash(docker compose exec -T web pytest *)",
+      "Bash(docker compose exec -T web ruff *)",
+      "Bash(docker compose exec -T web sh -c \"ruff check . && ruff format --check .\")",
+      "Bash(docker compose cp web:/app/*)",
+      "Bash(git status*)",
+      "Bash(git diff*)",
+      "Bash(git log*)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(git switch *)"
+    ],
     "deny": [
       "Read(./.env)",
       "Read(./secrets/**)",
+      "Read(./backups/**)",
       "Read(**/*.session)",
       "Bash(git push *)",
       "Read(./web/static/*.min.js)",

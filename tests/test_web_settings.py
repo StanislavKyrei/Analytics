@@ -570,3 +570,32 @@ def test_worker_banner_database_error_does_not_break_page(client: TestClient, mo
     assert response.status_code == 200
     assert "Воркер не работает" not in response.text
     assert "Cannot read the worker status" in caplog.text
+
+
+def key_row(db: Session) -> dict | None:
+    rows = {r["label"]: r for r in build_context(db)["system"]["rows"]}
+    return rows.get("Ключ шифрования секретов")
+
+
+def test_system_block_warns_about_fallback_secrets_key(client: TestClient, db: Session):
+    put_status(db, status_dict(datetime.now(UTC), secrets_key_fallback=True))
+    row = key_row(db)
+    assert row["tone"] == "warn"
+    assert "запасной (из POSTGRES_PASSWORD)" in row["value"]
+    assert "задайте SECRETS_KEY и выполните перешифрование" in row["value"]
+    text = client.get("/settings").text
+    assert "Ключ шифрования секретов" in text
+    assert "запасной (из POSTGRES_PASSWORD)" in text
+
+
+def test_system_block_explicit_secrets_key_is_set(client: TestClient, db: Session):
+    put_status(db, status_dict(datetime.now(UTC), secrets_key_fallback=False))
+    row = key_row(db)
+    assert row["value"] == "задан" and row["ok"] is True
+    assert "запасной" not in client.get("/settings").text
+
+
+def test_old_status_without_secrets_key_field_has_no_key_row(client: TestClient, db: Session):
+    put_status(db, status_dict(datetime.now(UTC)))
+    assert key_row(db) is None
+    assert "Ключ шифрования секретов" not in client.get("/settings").text

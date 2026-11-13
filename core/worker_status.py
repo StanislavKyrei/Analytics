@@ -8,13 +8,16 @@ The bot and the chats come from the database (`core.telegram_setup`), not from `
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import quote, quote_plus
 
 from sqlalchemy import func, select
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from core.config import Settings
 from core.db.models import Post, TgBot
 from core.db.settings import get_setting, set_setting
+from core.secrets_box import fallback_key_in_use, key_material
 from core.telegram_setup import default_publish_target, known_secrets, notify_routes
 
 SETTING_KEY = "worker_status"
@@ -34,18 +37,42 @@ DEEPSEEK_LABELS = {
 }
 
 
+def _derived_values(settings: Settings) -> list[str]:
+    """Secrets computed from the settings: key material, DATABASE_URL password, reader password."""
+    values: list[str] = []
+    try:
+        values.append(key_material(settings))
+    except Exception:  # no key material: nothing to hide
+        pass
+    try:
+        password = make_url(settings.database_url.get_secret_value()).password
+    except Exception:  # unparsable URL (its text is never shown)
+        password = None
+    if password:
+        values.extend([password, quote(password, safe=""), quote_plus(password)])
+    try:
+        from mcp_server.db_role import reader_password  # imported here: pulls psycopg
+
+        values.append(reader_password(settings))
+    except Exception:  # no password for the role: nothing to hide
+        pass
+    return values
+
+
 def _secret_values(settings: Settings) -> list[str]:
     values = []
     for secret in (
         settings.deepseek_api_key,
         settings.postgres_password,
         settings.mcp_db_password,
+        settings.secrets_key,
     ):
         if secret is None:
             continue
         value = secret.get_secret_value()
         if value.strip():
             values.append(value)
+    values.extend(v for v in _derived_values(settings) if v.strip())
     return values
 
 
@@ -112,6 +139,7 @@ def build_status(
         "urgent_chat": routes["urgent"] is not None,
         "digest_chat": routes["digest"] is not None,
         "publish_chat": default_publish_target(session) is not None,
+        "secrets_key_fallback": fallback_key_in_use(settings),
         "posts_new": _count_posts(session, "new"),
         "posts_error": _count_posts(session, "error"),
         "last_error": error,

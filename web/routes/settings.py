@@ -88,6 +88,9 @@ FLAG_ROWS = (
     ("publish_chat", "Канал публикации"),
 )
 FLAG_HINT = f"Настройте {DEV_SECTION}"
+KEY_FALLBACK_TEXT = (
+    "запасной (из POSTGRES_PASSWORD) — задайте SECRETS_KEY и выполните перешифрование"
+)
 
 
 def system_state(session: Session) -> dict:
@@ -120,6 +123,17 @@ def system_state(session: Session) -> dict:
                 "value": "задан" if is_set else "не задан",
                 "ok": is_set,
                 "hint": None if is_set else FLAG_HINT,
+            }
+        )
+    fallback = status.get("secrets_key_fallback")
+    if isinstance(fallback, bool):  # old status without the field: no row
+        rows.append(
+            {
+                "label": "Ключ шифрования секретов",
+                "value": KEY_FALLBACK_TEXT if fallback else "задан",
+                "ok": not fallback,
+                "tone": "warn" if fallback else None,
+                "hint": None,
             }
         )
     last_error = status.get("last_error")

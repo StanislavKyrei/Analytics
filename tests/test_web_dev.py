@@ -271,6 +271,28 @@ def test_add_bot_requires_title_and_token(client, db, data):
     assert api.tokens == []  # Telegram is not asked for an incomplete form
 
 
+@pytest.mark.parametrize("token", ["123:abc/../x", "abc", "123:abc?x=1"])
+def test_add_bot_bad_token_format_is_rejected_before_get_me(client, db, token):
+    api = use_bot_api({"id": 7, "username": "x"})
+
+    response = client.post("/dev/bots", data={"title": "Бот", "token": token})
+
+    assert response.status_code == 400
+    assert "Токен бота должен иметь вид 123456:ABC…" in response.text
+    assert token not in response.text
+    assert api.tokens == []  # get_me was not called
+    assert db.query(TgBot).count() == 0
+
+
+def test_add_bot_valid_token_format_is_accepted(client, db):
+    api = use_bot_api({"id": 7, "username": "x"})
+
+    response = client.post("/dev/bots", data={"title": "Бот", "token": "123456:AA-b_c"})
+
+    assert response.status_code == 303
+    assert api.tokens == ["123456:AA-b_c"]
+
+
 def test_add_bot_without_username_in_answer(client, db):
     use_bot_api({"id": 7})
 

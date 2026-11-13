@@ -229,6 +229,23 @@ def test_get_me_error_leaves_username_null(db):
     assert db.execute(select(TgBot)).scalar_one().username is None
 
 
+def test_bad_token_format_is_skipped_with_label_without_value(db):
+    bad = "abc/../secret-value"
+    calls = []
+
+    def spy(token):
+        calls.append(token)
+        return {}
+
+    settings = make_settings(bot_token=bad, notify_chat_id="-1001", publish_chat_id="-1002")
+    imported = import_from_env(db, settings, get_me=spy, session_from_file=missing_session)
+
+    assert imported == ["бот пропущен: неверный формат токена"]
+    assert calls == []  # the bad value is not sent anywhere
+    assert counts(db) == (0, 0, 0)
+    assert bad not in str(get_setting(db, "env_import"))
+
+
 def test_import_at_startup_commits_and_returns_labels(db):
     result = import_at_startup(
         make_settings(bot_token=TOKEN),

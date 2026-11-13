@@ -96,3 +96,18 @@ def test_default_settings_come_from_get_settings(monkeypatch):
     s = _settings(secrets_key="from-get-settings")
     monkeypatch.setattr(secrets_box, "get_settings", lambda: s)
     assert decrypt(encrypt("v")) == "v"
+
+
+def test_fallback_key_in_use_only_when_derived_from_postgres_password():
+    assert secrets_box.fallback_key_in_use(_settings(postgres_password="pg-one")) is True
+    assert (
+        secrets_box.fallback_key_in_use(_settings(secrets_key="", postgres_password="pg")) is True
+    )
+    assert secrets_box.fallback_key_in_use(_settings(secrets_key="explicit")) is False
+    both = _settings(secrets_key="explicit", postgres_password="pg-one")
+    assert secrets_box.fallback_key_in_use(both) is False
+
+
+def test_fallback_key_not_in_use_without_any_key_material():
+    assert secrets_box.fallback_key_in_use(_settings()) is False
+    assert secrets_box.fallback_key_in_use(_settings(secrets_key="", postgres_password="")) is False

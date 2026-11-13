@@ -1,14 +1,20 @@
+import hashlib
+import hmac
 from datetime import UTC, datetime, timedelta
+from urllib.parse import quote
 
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import text
 
 from core import alerts
 from core.alerts import ALERT_REPEAT, EVENTS, check_and_send, evaluate, recovery_text
 from core.bot import BotError
+from core.config import Settings
 from core.db.models import LlmUsage, TgBot
 from core.db.settings import get_setting, set_setting
 from core.telegram_setup import create_bot, create_target, set_notify_route
+from core.worker_status import build_status
 
 NOW = datetime(2026, 11, 15, 12, 0, tzinfo=UTC)
 URL = "http://admin.example:8000/"
@@ -156,6 +162,26 @@ def test_texts_have_no_secrets(db):
         assert "session" not in check.text.lower()
         assert len(check.text.split("\n")) <= 3
     assert "bad ***" in result["step_error"].text
+
+
+def test_step_error_text_has_no_secret_values(db):
+    password = "p@ss/w:rd"
+    settings = Settings(
+        database_url=SecretStr(f"postgresql+psycopg://u:{quote(password, safe='')}@h/d"),
+        postgres_password=SecretStr("fake-pg-password"),
+        secrets_key=SecretStr("fake-secrets-key"),
+    )
+    derived = hmac.new(b"fake-pg-password", b"geo-analytics/mcp_reader", hashlib.sha256)
+    leaks = [quote(password, safe=""), "fake-secrets-key", derived.hexdigest()]
+    raw = "failed: " + " | ".join(leaks)
+    built = build_status(
+        settings, db, telegram="ok", auth_failed=False, last_error=("digest", raw), now=NOW
+    )
+    check = run(db, status(last_error=built["last_error"]))["step_error"]
+    assert check.bad
+    for leak in leaks:
+        assert leak not in check.text
+        assert leak not in check.sig
 
 
 # --- check_and_send ---

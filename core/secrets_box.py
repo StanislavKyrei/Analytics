@@ -35,7 +35,8 @@ class SecretsKeyMissing(RuntimeError):
         )
 
 
-def _key_material(settings: Settings) -> str:
+def key_material(settings: Settings) -> str:
+    """Raw key material: SECRETS_KEY, else derived from POSTGRES_PASSWORD (also a secret)."""
     if settings.secrets_key is not None:
         explicit = settings.secrets_key.get_secret_value()
         if explicit:
@@ -47,8 +48,17 @@ def _key_material(settings: Settings) -> str:
     raise SecretsKeyMissing()
 
 
+def fallback_key_in_use(settings: Settings) -> bool:
+    """True if SECRETS_KEY is empty and the key is derived from POSTGRES_PASSWORD."""
+    if settings.secrets_key is not None and settings.secrets_key.get_secret_value():
+        return False
+    if settings.postgres_password is None:
+        return False
+    return bool(settings.postgres_password.get_secret_value())
+
+
 def _fernet(settings: Settings | None) -> Fernet:
-    material = _key_material(settings if settings is not None else get_settings())
+    material = key_material(settings if settings is not None else get_settings())
     key = base64.urlsafe_b64encode(hashlib.sha256(material.encode()).digest())
     return Fernet(key)
 
@@ -56,6 +66,21 @@ def _fernet(settings: Settings | None) -> Fernet:
 def encrypt(value: str, settings: Settings | None = None) -> str:
     """Encrypt a string; raises SecretsKeyMissing if there is no key."""
     return _fernet(settings).encrypt(value.encode()).decode()
+
+
+def rekey_value(token: str, settings: Settings) -> str | None:
+    """Re-encrypt a token made with the fallback key (from POSTGRES_PASSWORD) under SECRETS_KEY.
+
+    Returns None if the token is already readable with the current key; raises SecretUnreadable
+    if neither key reads it.
+    """
+    try:
+        decrypt(token, settings)
+        return None
+    except SecretUnreadable:
+        pass
+    fallback = settings.model_copy(update={"secrets_key": None})
+    return encrypt(decrypt(token, fallback), settings)
 
 
 def decrypt(token: str, settings: Settings | None = None) -> str:

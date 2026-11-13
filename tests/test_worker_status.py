@@ -1,8 +1,11 @@
+import hashlib
+import hmac
 import json
 import logging
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from urllib.parse import quote, quote_plus
 
 import pytest
 from pydantic import SecretStr
@@ -178,6 +181,60 @@ def test_redact_extra_secrets_and_env_tg_fields_are_not_known():
     settings = _settings(tg_api_hash=SecretStr("env-hash"), bot_token=SecretStr("env-token"))
     out = redact("db-secret env-hash env-token", settings, extra=["db-secret", "", "  "])
     assert out == "*** env-hash env-token"
+
+
+URL_PASSWORD = "p@ss w:rd/9"
+
+
+def _derived(base: str, label: bytes) -> str:
+    return hmac.new(base.encode(), label, hashlib.sha256).hexdigest()
+
+
+def _url_forms(password: str) -> list[str]:
+    return [password, quote(password, safe=""), quote_plus(password)]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "secret"),
+    [
+        ({"secrets_key": SecretStr("fake-secrets-key-0006")}, "fake-secrets-key-0006"),
+        (
+            {"secrets_key": None},
+            _derived(SECRETS["postgres_password"], b"geo-analytics/secrets"),
+        ),
+        (
+            {"mcp_db_password": None},
+            _derived(SECRETS["postgres_password"], b"geo-analytics/mcp_reader"),
+        ),
+        *[
+            (
+                {
+                    "database_url": SecretStr(
+                        f"postgresql+psycopg://u:{quote(URL_PASSWORD, safe='')}@h/d"
+                    )
+                },
+                form,
+            )
+            for form in _url_forms(URL_PASSWORD)
+        ],
+    ],
+)
+def test_redact_covers_every_secret_value(overrides, secret):
+    settings = _settings(**overrides)
+    assert redact(f"error: {secret} happened", settings) == "error: *** happened"
+
+
+def test_last_error_hides_url_encoded_database_password(db):
+    url = f"postgresql+psycopg://u:{quote(URL_PASSWORD, safe='')}@h/d"
+    settings = _settings(database_url=SecretStr(url))
+    status = _status(db, settings, last_error=("digest", f"conn {url} failed"))
+    assert quote(URL_PASSWORD, safe="") not in status["last_error"]["text"]
+    assert status["last_error"]["text"] == "conn postgresql+psycopg://u:***@h/d failed"
+
+
+def test_redact_survives_unparsable_database_url():
+    settings = _settings(database_url=SecretStr("not a url"), secrets_key=None)
+    assert redact("plain", settings) == "plain"
 
 
 def test_redact_skips_empty_secrets():
@@ -366,3 +423,21 @@ def test_tick_sends_alerts_with_recorded_status_and_survives_failure(monkeypatch
         worker_main.tick()
     assert seen == [status]
     assert "sending urgent alerts failed" in caplog.text
+
+
+def test_status_has_secrets_key_fallback_flag(db):
+    assert _status(db, _settings())["secrets_key_fallback"] is True
+    explicit = _settings(secrets_key=SecretStr("explicit-key"))
+    assert _status(db, explicit)["secrets_key_fallback"] is False
+
+
+def test_worker_warns_once_about_fallback_key(caplog):
+    with caplog.at_level(logging.WARNING, logger="worker"):
+        worker_main.warn_if_fallback_key(_settings())
+    assert len(caplog.records) == 1
+    assert "SECRETS_KEY" in caplog.text
+    assert SECRETS["postgres_password"] not in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="worker"):
+        worker_main.warn_if_fallback_key(_settings(secrets_key=SecretStr("explicit-key")))
+    assert caplog.records == []

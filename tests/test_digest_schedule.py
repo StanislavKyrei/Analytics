@@ -114,7 +114,7 @@ def conf(monkeypatch):
 @pytest.fixture
 def routed(db):
     """A notify target with a bot, set as the `digest` route."""
-    bot = create_bot(db, title="Бот", token="bot-token-1", username=None)
+    bot = create_bot(db, title="Бот", token="1:bot-token-1", username=None)
     target = create_target(db, kind="notify", chat_id="42", title="Чат", bot_id=bot.id)
     set_notify_route(db, "digest", target.id)
     db.flush()
@@ -207,7 +207,7 @@ def test_step_builds_digest_and_notifies(ready, conf, routed):
         (
             "42",
             f"Сводка 05.11 08:35\n\n• Первый сюжет\n\nhttp://admin.local:8000/digests/{digest.id}",
-            "bot-token-1",
+            "1:bot-token-1",
         )
     ]
     # The slot is covered now: the next tick does nothing.

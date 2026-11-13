@@ -34,7 +34,7 @@
 - Частичные индексы и `ix_posts_search` (GIN) живут только в миграциях: `Base.metadata.create_all` их не создаст. Тесты поднимают схему через `alembic upgrade head` (`tests/conftest.py`, `tests/dbutil.py`).
 - `posts.search` — вычисляемый tsvector (`SEARCH_EXPR`, русский + английский), `persisted`. Его не пишут, и в `INSERT` его нет.
 - Допустимые значения статусов записаны дважды: в константах `models.py` и в тексте `CHECK` миграции. Новый статус — это миграция, которая пересоздаёт `ck_*` (образец — `0009_channel_review.py`), плюс правка константы. Забыть одно из двух мест легко.
-- Права `mcp_reader` на новые таблицы выдаёт `ALTER DEFAULT PRIVILEGES` в `mcp_server/db_role.py`; `GRANT` в миграции не нужен. Исключение — таблицы с секретами (`SECRET_TABLES` в том же файле: `tg_accounts`, `tg_bots`): `SELECT` у них отзывается через `REVOKE` при каждом старте `web`; новую такую таблицу добавить в `SECRET_TABLES`.
+- `mcp_reader` читает только таблицы из `READER_TABLES` в `mcp_server/db_role.py` (права выдаются при каждом старте `web`, `GRANT` в миграции не нужен). Новая таблица для MCP по умолчанию закрыта; если она нужна MCP-запросам — добавить её в `READER_TABLES` и перезапустить `web`. Таблицы с секретами в список не добавлять.
 
 ## Как проверить
 - Тесты: `tests/test_models.py` (ограничения, индексы, откаты миграций), `tests/test_settings_store.py`. Команды — в корневом `CLAUDE.md`, «Команды». Фикстуры базы (`db`, `migrated_db_url`, `temp_database`) — `tests/CLAUDE.md`.

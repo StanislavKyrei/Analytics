@@ -34,7 +34,8 @@ core/                     общий Python-пакет
   metrics/                метрики: типы, версии, пробный прогон, пересчёт → свой CLAUDE.md
   digest/                 сводки по расписанию и сюжеты → свой CLAUDE.md
   profile/                быстрый анализ канала и профиль → свой CLAUDE.md
-  secrets_box.py          шифрование секретов в базе (Fernet; ключ — SECRETS_KEY или из POSTGRES_PASSWORD)
+  secrets_box.py          шифрование секретов в базе (Fernet; ключ — SECRETS_KEY или из POSTGRES_PASSWORD); rekey_value — перешифровка запасного ключа
+  secrets_rekey.py        разовая команда `python -m core.secrets_rekey`: секреты в базе с запасного ключа на SECRETS_KEY (одна транзакция, печатает счётчики)
   telegram_setup.py       аккаунты, боты, каналы публикации и уведомлений в базе; секреты зашифрованы (secrets_box.py); без Telethon и сети
   env_import.py           разовый импорт Telegram-переменных из .env в базу при старте воркера (settings.env_import)
   prompts.py              загрузка промптов из файлов, активная версия, снимки
@@ -78,7 +79,7 @@ make на хосте нет (Python тоже); `Makefile` — справка д�
 - Запрос к базе (psql нет): `docker compose exec -T web python -c "from sqlalchemy import text; from core.db.session import SessionLocal; s = SessionLocal(); print(s.execute(text('SELECT 1')).scalar())"`
 - Пути контейнера (`/app`, `/secrets`) в Git Bash пиши с префиксом `MSYS_NO_PATHCONV=1`, иначе путь превратится в Windows-путь
 - Миграции применяются автоматически при старте `web` (`alembic upgrade head`); вручную: `docker compose exec -T web alembic upgrade head`. Новую миграцию пишут вручную — см. `core/db/CLAUDE.md`
-- Роль `mcp_reader` создаётся при старте `web`; `MCP_DB_PASSWORD` необязателен (без него пароль выводится из `POSTGRES_PASSWORD`)
+- Роль `mcp_reader` создаётся при старте `web`; `MCP_DB_PASSWORD` обязателен для MCP: у контейнера `mcp` нет `.env` и `POSTGRES_PASSWORD`, без него MCP не стартует и пишет причину в stderr (web без него выводит пароль роли из `POSTGRES_PASSWORD`, но MCP этот пароль не узнает)
 
 ## Жёсткие правила
 1. Вызовы LLM — только через `core/llm_gateway`. Режим размышления DeepSeek выключен по умолчанию и включается только явным параметром.

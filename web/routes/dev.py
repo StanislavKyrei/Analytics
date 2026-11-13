@@ -21,6 +21,7 @@ from core.db.models import TgAccount, TgBot, TgTarget
 from core.db.settings import get_setting
 from core.secrets_box import SecretsKeyMissing, SecretUnreadable, decrypt
 from core.telegram_setup import (
+    BOT_TOKEN_HINT,
     ROUTES,
     SetupError,
     bot_token,
@@ -31,6 +32,7 @@ from core.telegram_setup import (
     delete_bot,
     delete_target,
     disable_account,
+    is_valid_bot_token,
     mask_phone,
     notify_routes,
     notify_target,
@@ -426,6 +428,8 @@ def bot_create(
         return _fail(session, "Укажите подпись бота")
     if not token:
         return _fail(session, "Укажите токен бота")
+    if not is_valid_bot_token(token):  # before any request: the token goes into a URL path
+        return _fail(session, BOT_TOKEN_HINT)
     try:
         # getMe goes first: nothing is stored for a token Telegram does not accept.
         me = api.get_me(token)

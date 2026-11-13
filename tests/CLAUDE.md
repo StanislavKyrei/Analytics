@@ -1,6 +1,6 @@
 # tests — pytest на реальном PostgreSQL, Telegram, LLM и Bot API подменены
 
-Тестов много (около 50 файлов, ~17 тыс. строк): большие файлы не читать целиком, искать `grep -n "def test_" tests/<файл>` и читать диапазон.
+Тестов много, многие файлы длиннее тысячи строк: целиком не читать, искать `grep -n "def test_" tests/<файл>` и читать диапазон. По ходу работы запускать файлы своего модуля (таблица ниже), весь набор — в конце.
 
 ## Точки входа
 - `tests/conftest.py`: две фикстуры.
@@ -20,9 +20,11 @@
 | `core/profile/` | `test_profile*.py` |
 | `core/prompts.py`, `core/config.py`, `core/bot.py` | `test_prompts.py`, `test_config.py`, `test_bot.py` |
 | `core/drafts.py`, `core/forecasts.py`, `core/worker_status.py` | `test_drafts.py`, `test_forecasts.py`, `test_worker_status.py` |
-| `core/secrets_box.py`, `core/telegram_setup.py`, `core/alerts.py` | `test_secrets_box.py`, `test_telegram_setup.py`, `test_alerts.py` |
+| `core/secrets_box.py`, `core/secrets_rekey.py`, `core/telegram_setup.py`, `core/alerts.py` | `test_secrets_box.py`, `test_secrets_rekey.py`, `test_telegram_setup.py`, `test_alerts.py` |
+| `worker/` | `test_worker_health.py` (пульс, пинг монитора), `test_worker_status.py` (`record_status`); порядок шагов — `test_profile_quick.py`, шаг сводки — `test_digest_schedule.py` |
 | `web/` | `test_web_*.py`, `test_health.py` |
 | `mcp_server/` | `test_mcp_*.py` |
+| `CLAUDE.md` всех папок, `docs/` | `test_docs.py` — страж: пути в документации существуют, миграции и тестовые файлы учтены, у каждой папки с кодом есть `CLAUDE.md` |
 
 ## Инварианты
 - Схема тестовой базы строится из миграций, не из моделей (`Base.metadata.create_all` не используется): ограничения и индексы проверяются в том виде, в каком они в проде (`tests/test_models.py`).

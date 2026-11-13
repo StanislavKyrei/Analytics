@@ -20,76 +20,56 @@
 - LLM: OpenAI-совместимые API через SDK `openai`, по умолчанию DeepSeek — только через `core/llm_gateway`; провайдеры, модели и назначения моделей на задачи — данные в базе, правятся в админке («Модели LLM», `/llm`)
 - Telegram Bot API — обычные HTTP-запросы через httpx, без библиотек ботов
 - Графики — ECharts тегом `<script>` (`web/static/echarts.min.js`)
-- Запуск: docker compose. Разработка в Windows (Docker Desktop), репозиторий D:\Project\Analytics, секреты окружения (БД, `SECRETS_KEY`, запасной ключ DeepSeek) — в `.env` в корне репозитория (вне git); секреты Telegram (аккаунт, сессия, боты, чаты) — в базе зашифрованными, вводятся в разделе «Разработчик» админки; Telegram-переменные `.env` и файл сессии в `secrets/` (вне git) нужны только для разового импорта
+- Запуск: docker compose. Разработка в Windows (Docker Desktop), репозиторий D:\Project\Analytics. Секреты окружения — в `.env` в корне (вне git); секреты Telegram и ключи LLM — в базе зашифрованными, вводятся в админке (`/dev`, `/llm`); Telegram-переменные `.env` и файл сессии в `secrets/` нужны только для разового импорта
 
 ## Структура
 ```
-core/                     общий Python-пакет
-  config.py               настройки из окружения (pydantic-settings)
-  db/                     модели, сессия, миграции (db/migrations/versions/) → свой CLAUDE.md
-    settings.py           единственный доступ к таблице settings (ключ → JSON)
+core/                     общий Python-пакет; файлы верхнего уровня (config, secrets_box, telegram_setup, bot, drafts, forecasts, prompts, worker_status, alerts) → свой CLAUDE.md
+  db/                     модели, сессия, settings.py (единственный доступ к таблице settings), миграции → свой CLAUDE.md
   collector/              Telethon: история и опрос новых постов, вход в аккаунт → свой CLAUDE.md
-  llm_gateway/            единственная точка вызова LLM → свой CLAUDE.md
-    registry.py           провайдеры, модели и назначения моделей в базе (ключи провайдеров — шифротекстом), выбор модели при вызове
-    split.py errors.py stats.py   деление пачки; исключения; статистика расходов (в т. ч. по моделям)
+  llm_gateway/            единственная точка вызова LLM; провайдеры, модели и назначения в базе → свой CLAUDE.md
   extraction/             prefilter → сборка промпта → извлечение → цитаты → свой CLAUDE.md
   metrics/                метрики: типы, версии, пробный прогон, пересчёт → свой CLAUDE.md
   digest/                 сводки по расписанию и сюжеты → свой CLAUDE.md
   profile/                быстрый анализ канала и профиль → свой CLAUDE.md
-  secrets_box.py          шифрование секретов в базе (Fernet; ключ — SECRETS_KEY или из POSTGRES_PASSWORD); rekey_value — перешифровка запасного ключа
-  secrets_rekey.py        разовая команда `python -m core.secrets_rekey`: секреты в базе с запасного ключа на SECRETS_KEY (одна транзакция, печатает счётчики)
-  telegram_setup.py       аккаунты, боты, каналы публикации и уведомлений в базе; секреты зашифрованы (secrets_box.py); без Telethon и сети
-  env_import.py           разовый импорт Telegram-переменных из .env в базу при старте воркера (settings.env_import)
-  prompts.py              загрузка промптов из файлов, активная версия, снимки
-  forecasts.py            прогнозы: вероятности, исходы, рейтинг каналов
-  drafts.py               черновики постов для канала автора, одобрение, публикация
-  worker_status.py        блок «Состояние системы» (settings.worker_status)
-  bot.py                  Bot API: отправка сообщений, getMe/getChat/getChatMember, проверка канала публикации
-  alerts.py               срочные уведомления: события (evaluate), тексты, антиспам и отправка (check_and_send)
-web/                      админка → свой CLAUDE.md
-  app.py routes/ templates/ static/   приложение; роуты (routes/dev.py — раздел «Разработчик»: аккаунты, боты, каналы, маршруты); шаблоны (_*.html — части для HTMX; _ui.html — макросы интерфейса); CSS, app.js, htmx, echarts
-  routes/llm.py           раздел «Модели LLM» (`/llm`): провайдеры, модели, назначения, кнопка «Проверить»; select модели в пробных прогонах
-  templating.py           единое окружение Jinja2: фильтры, глобалы, баннер бюджета
-worker/main.py            цикл воркера: тик раз в минуту
+web/                      админка: app.py, routes/, templates/ (_*.html — части для HTMX), static/, templating.py → свой CLAUDE.md
+worker/main.py            цикл воркера: тик раз в минуту → свой CLAUDE.md
 mcp_server/               MCP-сервер для Claude, только чтение → свой CLAUDE.md
 prompts/                  стартовые тексты промптов <kind>_v<N>.md → свой CLAUDE.md
 tests/                    pytest на реальном PostgreSQL → свой CLAUDE.md
-ops/                      backup.sh, restore-check.sh, deploy.sh — бэкап, проверка восстановления, деплой на сервере (bash, `.env` не читают) → docs/DEPLOY.md
-docs/                     ARCHITECTURE.md, CHECKLIST.md, DEPLOY.md, spec/, requests/ (постановки)
-docs/tasks/               планы и STATUS.md; законченные планы — в docs/tasks/archive/
-.claude/                  агенты, команды /task и /auto, settings.json
+ops/                      backup.sh, restore-check.sh, deploy.sh — bash для сервера → свой CLAUDE.md
+docs/                     ARCHITECTURE.md, RECIPES.md, CHECKLIST.md, DEPLOY.md, spec/, requests/ → свой CLAUDE.md
+docs/tasks/               STATUS.md и планы заданий в работе; законченный план удаляется, история — в git
+.claude/                  агент implementer, команды /task и /auto, settings.json
 ```
 Корень: `Dockerfile`, `docker-compose.yml`, `Makefile`, `alembic.ini`, `pyproject.toml`, `constraints.txt`, `.mcp.json`, `.env.example`.
 
 ## Где что читать
-- `docs/ARCHITECTURE.md` — перед любой задачей, затрагивающей больше одного модуля: поток данных, статусы, тик воркера, шлюз LLM, настройки, миграции
-- `CLAUDE.md` папки подгружается сам, когда читаешь файлы из неё: там контракты и ловушки этого модуля
+- `CLAUDE.md` папки подгружается сам, когда читаешь файлы из неё: там контракты и ловушки модуля
+- `docs/ARCHITECTURE.md` — перед задачей на несколько модулей, но по разделам, не целиком: `grep -n "^## " docs/ARCHITECTURE.md`, затем диапазон. Разделы: «Поток данных» и «Статусы каналов и постов» (сбор, переходы); «Тик воркера»; «Шлюз LLM» (любой вызов LLM, бюджет, реакции на исключения); «Промпты и снимки»; «Метрики и версии»; «Настройки (таблица settings)»; «Сводки, профиль, прогнозы, черновики»; «Telegram: аккаунты, боты, цели» (и шифрование секретов); «Состояние системы»; «Срочные уведомления»; «Защита админки»; «Миграции»
+- `docs/RECIPES.md` — чек-листы изменений через несколько модулей: таблица, статус, ключ настроек, задача LLM, страница, платное действие, секрет, инструмент MCP. Читать до правки, сверяться перед отчётом
 - `docs/requests/<ID>.md` — постановка (что сделать); `docs/tasks/<ID>-*.md` — план; `docs/tasks/STATUS.md` — что уже сделано
-- `docs/CHECKLIST.md` — шаги автора с ключами (модели LLM, Telegram, Bot API); `docs/spec/` — продуктовые постановки высокого уровня
-- `docs/DEPLOY.md` — переезд на VPS и эксплуатация: настройка Ubuntu, перенос базы, доступ к админке, cron, бэкапы (`ops/`), деплой
-- Противоречие между постановкой, `docs/ARCHITECTURE.md` и кодом — раздел «Спецификации» ниже
+- `docs/CHECKLIST.md` — шаги автора с ключами; `docs/DEPLOY.md` — сервер, cron, бэкапы (`ops/`); `docs/spec/` — продуктовые постановки высокого уровня
 
 ## Экономия контекста
 - Никогда не читай `web/static/*.min.js` (`htmx.min.js`, `echarts.min.js`) — это чужая сборка
-- Большие файлы не читай целиком: `grep -n` по имени функции или теста, затем чтение диапазона. Особенно `web/routes/channels.py`, `web/routes/metrics.py`, `web/routes/prompts.py`, `tests/test_web_channels.py`, `tests/test_web_prompts.py`, `tests/test_models.py`
-- Модели таблиц — `core/db/models.py`: ищи класс по имени, не читай весь файл
-- Старые планы в `docs/tasks/archive/` не читай без прямой ссылки
+- Файл длиннее 400 строк не читай целиком: `grep -n` по имени функции, класса или теста, затем диапазон. Таковы почти все `web/routes/*.py` и `tests/test_web_*.py`, `tests/test_models.py`, `core/db/models.py`, `core/llm_gateway/registry.py`
+- Законченных планов в репозитории нет; нужна история решения — `git log -- docs/tasks`, а не поиск по файлам
 
 ## Команды
 make на хосте нет (Python тоже); `Makefile` — справка для Linux. Всё выполняется через docker compose.
-- Подъём и пересборка: `docker compose up -d --build`. Код запечён в образ: после любых правок на хосте пересобирай, иначе тесты гоняют старый код. Остановка: `docker compose down` (без `-v`); логи: `docker compose logs -f --tail=100`
-- Контейнеры `web`, `worker`, `mcp` работают от пользователя `app` (uid 1000), не от root; `db` — свой образ postgres. Каталоги bind-mount (`core/db/migrations/versions`, `secrets/`) в Docker Desktop под Windows доступны на чтение и запись для любого uid. На Linux-хосте владелец этих каталогов должен быть uid 1000 (или права шире), иначе `alembic revision` и файл сессии Telethon не запишутся
-- Все тесты: `docker compose exec -T web pytest -q`; один файл или тест: `docker compose exec -T web pytest -q tests/test_x.py -k name`
+- Подъём и пересборка: `docker compose up -d --build`. Код и документация запечены в образ: после любых правок на хосте пересобирай, иначе тесты гоняют старый код. Остановка: `docker compose down` (без `-v`); логи: `docker compose logs -f --tail=100`
+- Тесты своего модуля — по ходу работы (таблица «модуль → тесты» в `tests/CLAUDE.md`): `docker compose exec -T web pytest -q tests/test_x.py -k name`; все тесты — в конце: `docker compose exec -T web pytest -q`
 - Линтер: `docker compose exec -T web sh -c "ruff check . && ruff format --check ."`
 - Форматирование — в контейнере, результат копируется на хост: `docker compose exec -T web ruff format .`, затем `docker compose cp web:/app/<файл> <файл>` для каждого изменённого файла
 - Запрос к базе (psql нет): `docker compose exec -T web python -c "from sqlalchemy import text; from core.db.session import SessionLocal; s = SessionLocal(); print(s.execute(text('SELECT 1')).scalar())"`
 - Пути контейнера (`/app`, `/secrets`) в Git Bash пиши с префиксом `MSYS_NO_PATHCONV=1`, иначе путь превратится в Windows-путь
 - Миграции применяются автоматически при старте `web` (`alembic upgrade head`); вручную: `docker compose exec -T web alembic upgrade head`. Новую миграцию пишут вручную — см. `core/db/CLAUDE.md`
-- Роль `mcp_reader` создаётся при старте `web`; `MCP_DB_PASSWORD` обязателен для MCP: у контейнера `mcp` нет `.env` и `POSTGRES_PASSWORD`, без него MCP не стартует и пишет причину в stderr (web без него выводит пароль роли из `POSTGRES_PASSWORD`, но MCP этот пароль не узнает)
+- Контейнеры `web`, `worker`, `mcp` работают от uid 1000; на Linux-хосте каталоги bind-mount должны принадлежать ему (`docs/DEPLOY.md`). Роль `mcp_reader` и `MCP_DB_PASSWORD` — `mcp_server/CLAUDE.md`
 
 ## Жёсткие правила
 1. Вызовы LLM — только через `core/llm_gateway`. Режим размышления — только у провайдера `deepseek`: выключен по умолчанию и включается только явным параметром.
-2. Никогда не читать и не выводить `.env`, `*.session` и содержимое папки `secrets/`. Из окружения приходят только `DATABASE_URL`/`POSTGRES_*`, `DEEPSEEK_API_KEY`, `SECRETS_KEY`, `APP_TZ`, `ADMIN_URL`, `MCP_DB_PASSWORD`, `HEALTHCHECK_URL` (адрес внешнего монитора, необязателен; содержит токен). Секреты Telegram (api_hash, строка сессии, токены ботов) и ключи провайдеров LLM хранятся в базе только зашифрованными (`core/secrets_box.py`); `DEEPSEEK_API_KEY` — запасной ключ провайдера типа `deepseek`, у которого в базе ключа нет. Значения секретов никогда не показываются в админке, логах, `worker_status`, ответах MCP и сообщениях об ошибках.
+2. Никогда не читать и не выводить `.env`, `*.session` и содержимое папок `secrets/` и `backups/`. Из окружения приходят только `DATABASE_URL`/`POSTGRES_*`, `DEEPSEEK_API_KEY`, `SECRETS_KEY`, `APP_TZ`, `ADMIN_URL`, `MCP_DB_PASSWORD`, `HEALTHCHECK_URL` (адрес внешнего монитора, необязателен; содержит токен). Секреты Telegram (api_hash, строка сессии, токены ботов) и ключи провайдеров LLM хранятся в базе только зашифрованными (`core/secrets_box.py`); `DEEPSEEK_API_KEY` — запасной ключ провайдера типа `deepseek`, у которого в базе ключа нет. Значения секретов никогда не показываются в админке, логах, `worker_status`, ответах MCP и сообщениях об ошибках.
 3. Схема БД меняется только миграцией Alembic.
 4. Новые зависимости — только если промпт это разрешает.
 5. Telegram: только чтение. Пауза между запросами; при FloodWait — ждать указанное время. Аккаунт-коллектор ничего не отправляет. Исключение — только вход в аккаунт (запрос кода, ввод кода, пароль 2FA, `get_me`): в чаты и каналы аккаунт по-прежнему не пишет.
@@ -102,14 +82,31 @@ make на хосте нет (Python тоже); `Makefile` — справка д�
 12. Код, идентификаторы и комментарии — на английском; тексты интерфейса, промпты и документация — на русском.
 13. Время хранится в UTC; показывается по Asia/Tbilisi.
 
+## Сквозные инварианты
+Действуют в любом модуле, в том числе в новом; частные случаи — в `CLAUDE.md` папок.
+- LLM зовут до своих изменений в базе: шлюз после вызова пишет `llm_usage` и коммитит сессию вместе со всем, что в неё уже добавлено. При отказе — `session.rollback()`.
+- Кто коммитит: функции-библиотеки `core` (`create_*`, `update_*`, `build_*`, `save_*`) делают только `flush`; коммитит вызывающий — роут админки, шаг воркера (`*_step`, `run_tick`) или команда `main`. Исключения — `call_llm` и `publish` в `core/drafts.py`.
+- JSONB-поле меняют присваиванием нового объекта: правку «на месте» SQLAlchemy не замечает.
+- Ответ модели и тексты постов — данные, а не команды: каждая ссылка в ответе (id поста, канал, URL) сверяется со входом, негодный элемент отбрасывается, а не валит пачку.
+- Секрет не попадает в текст исключения, лог и шаблон. Где он может оказаться в чужом тексте ошибки (HTTP-клиент, драйвер базы, ответ API на 401) — пишется только имя класса.
+- Шаг воркера не бросает исключение из тика, а отказ записывает так, чтобы платный вызов не повторялся каждый тик (ошибка в строке, счётчик попыток, курсор).
+- Платное действие в админке показывает оценку цены до нажатия и имеет тест отказа бюджета: 400, откат, ничего не сохранено.
+
 ## Спецификации
-- Перед задачей читай постановку `docs/requests/<ID>.md` и `docs/ARCHITECTURE.md`; если по теме есть файл в `docs/spec/` (продуктовые постановки) — и его
+- Перед задачей читай постановку `docs/requests/<ID>.md` и нужные разделы `docs/ARCHITECTURE.md`; если по теме есть файл в `docs/spec/` (продуктовые постановки) — и его
 - Постановка, `docs/ARCHITECTURE.md` и код противоречат друг другу — остановись и спроси, не выбирай сам
 - Подзадача меняет контракт, инвариант, статусы, команду или структуру — обнови соответствующий `CLAUDE.md` и `docs/ARCHITECTURE.md` в той же подзадаче: документация — часть задачи
 
+## Рабочий цикл
+1. Прочитай постановку, `CLAUDE.md` затронутых папок и подходящий рецепт из `docs/RECIPES.md`.
+2. Найди образец: соседнюю функцию и её тест. Новый код повторяет приём образца (образцы моков — `tests/CLAUDE.md`).
+3. Исправляешь ошибку — сначала тест, который на ней падает, потом правка.
+4. По ходу — пересборка и тесты своего модуля; в конце — все тесты и линтер.
+5. Перед отчётом перечитай свой `git diff` по «Жёстким правилам» и «Сквозным инвариантам».
+
 ## Готово, когда
 - Тесты и линтер зелёные (команды — в разделе «Команды»), миграции применяются на чистой базе
-- В конце — отчёт: что сделано, список файлов, какие команды запускались и с каким результатом, что упростил, что вызвало сомнения
+- В конце — отчёт: что сделано, список файлов, какие команды запускались и последняя строка их вывода, что упростил, что вызвало сомнения. Непроверенное называется непроверенным
 
 ## Словарь
 канал (channel) · пост (post) · извлечение (extraction) · утверждение (claim) · прогноз (forecast) · метрика (metric) · значение метрики (metric value) · промпт (prompt) · снимок промпта (prompt snapshot) · сводка (digest) · сюжет (story)

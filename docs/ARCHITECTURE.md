@@ -1,8 +1,8 @@
 # Архитектура geo-analytics
 
-Единое место для того, что не видно из кода за минуту: поток данных, статусы и переходы, тик воркера, шлюз LLM, настройки, миграции, расхождения с ранними планами.
-Читать перед задачей, которая затрагивает воркер, статусы `channels`/`posts`, шлюз LLM или таблицу `settings`.
-Структура репозитория, жёсткие правила и словарь — в корневом `CLAUDE.md`; запуск и вход — в `README.md` и `docs/CHECKLIST.md`.
+Единое место для того, что не видно из кода за минуту: поток данных, статусы и переходы, тик воркера, шлюз LLM, настройки, миграции.
+Читать по разделам, а не целиком: `grep -n "^## " docs/ARCHITECTURE.md`, затем нужный диапазон; какой раздел когда нужен — корневой `CLAUDE.md`, «Где что читать».
+Структура репозитория, жёсткие правила и словарь — в корневом `CLAUDE.md`; чек-листы изменений через несколько модулей — `docs/RECIPES.md`; запуск и вход — в `README.md` и `docs/CHECKLIST.md`.
 Имена функций и статусов взяты из кода; при расхождении прав код.
 
 ## Поток данных
@@ -18,7 +18,7 @@
 | Пересчёт метрики по истории | `core/metrics/runs.py` (`metric_runs_step`; запуск — `create_run`) | шаг воркера `metric_runs`; заявка — действие в админке | `metric_runs`, `metric_values` |
 | Сводка по сюжетам | `core/digest/schedule.py` (`digest_step`), `core/digest/build.py` (`build_digest`) | шаг воркера `digest` по слотам; вручную — `POST /digests/build` | `digests`, `posts.digest_id` |
 | Уведомление автору о сводке | `core/telegram_setup.py` (`notify_target`, `send_via_target`) из `digest_step` | шаг воркера `digest` | `digests.sent_at` |
-| Настройка Telegram — `/dev` | `web/routes/dev.py`, `core/telegram_setup.py`, `core/collector/accounts.py`, `core/bot.py` | админка: раздел «Разработчик» (аккаунты, боты, каналы публикации, чаты уведомлений, маршруты); пока только просмотр | `tg_accounts`, `tg_bots`, `tg_targets`, `settings.notify_routes` |
+| Настройка Telegram — `/dev` | `web/routes/dev.py`, `core/telegram_setup.py`, `core/collector/accounts.py`, `core/bot.py` | админка: раздел «Разработчик» (аккаунты и вход, боты, каналы публикации, чаты уведомлений, маршруты, проверки и тестовые сообщения) | `tg_accounts`, `tg_bots`, `tg_targets`, `settings.notify_routes` |
 | Профиль канала | `core/profile/profile.py` (`profile_step`) | шаг воркера `profile` | `channels.profile` |
 | Черновик поста по сюжету | `core/drafts.py` (`create_draft`) | админка: `POST /digests/{digest_id}/stories/{story_key}/draft` | `drafts` |
 | Одобрение и публикация | `core/drafts.py` (`approve`, `publish`), `core/bot.py` | админка: `POST /drafts/{draft_id}/approve`, `.../publish` | `drafts` |
@@ -236,7 +236,7 @@
 
 ## Сводки, профиль, прогнозы, черновики
 
-У `worker/`, `core/bot.py`, `core/drafts.py`, `core/forecasts.py` своих `CLAUDE.md` нет: их инварианты — здесь. Внутренности `core/digest/` и `core/profile/` — в их `CLAUDE.md`.
+Подробные инварианты `core/bot.py`, `core/drafts.py`, `core/forecasts.py` — здесь; `core/CLAUDE.md` — только карта модулей верхнего уровня и ловушки, `worker/CLAUDE.md` — правила правки тика. Внутренности `core/digest/` и `core/profile/` — в их `CLAUDE.md`.
 
 Сводка (`core/digest/`):
 - Расписание: `settings.digest_times` (`HH:MM`, `APP_TZ` = Asia/Tbilisi; в базе UTC). `due_slot` берёт только последний наступивший слот не старше `SLOT_LOOKBACK` = 48 ч; слот закрыт, если есть сводка с `created_at` не раньше него (любая, и ручная). Слоты, пропущенные в простое, дают одну сводку. Мусорные строки времени пропускаются.
@@ -331,33 +331,3 @@
 | 0016 | `0016_llm_models.py` | `llm_providers` (CHECK `ck_llm_providers_kind`, `uq_llm_providers_name`; ключ — шифротекст `api_key_enc`), `llm_models` (`uq_llm_models_provider_model`; FK на провайдера `RESTRICT`; цены и часы пик модели в JSONB), `llm_usage.model_id` (FK `llm_models.id`, `SET NULL`, `ix_llm_usage_model_id`); сид: провайдер `DeepSeek` и модель `deepseek-flash` (цены и пики — из `llm_prices`, `peak_hours_utc`, а при повреждённых значениях запасные), старым строкам `llm_usage` с `model = 'deepseek-flash'` проставлен `model_id`; ключ `llm_routes` (`ON CONFLICT DO NOTHING`); `downgrade` убирает таблицы, колонку и `llm_routes`, `llm_prices` и `peak_hours_utc` остаются |
 
 - Тесты строят схему через `alembic upgrade head` (`tests/conftest.py`, `tests/dbutil.py`), не через `create_all`: частичные индексы и `search` живут только в миграциях.
-
-## Расхождения с ранними планами
-
-Что изменили P3 относительно P2 (`docs/tasks/archive/P2-mvp.md`, `docs/requests/P3.md`) и P5 относительно P3 (`docs/requests/P5.md`) и где план расходится с кодом. Верен код.
-
-| Было (план) | Стало (код) | Путь |
-|---|---|---|
-| Любая ошибка API — `LLMError`; отказ 400 повторялся каждый тик | `LLMRejected` (4xx кроме 401/403/429) и `LLMAuthError` (401/403), без повторов | `core/llm_gateway/errors.py` |
-| Неверный элемент ответа извлечения ронял пачку | мягкая чистка и `warnings` в `extractions.data`; пропущенные посты — один повторный вызов; пачка при отказе делится | `core/extraction/schema.py` (`clean_post`, `parse_batch`), `core/llm_gateway/split.py` |
-| Быстрый анализ и сводка повторялись каждый тик | ошибка в `quick["suggestion"]`; `digest_attempts`: до 3 попыток, пауза 15 мин | `core/profile/quick.py`, `core/digest/schedule.py` |
-| Вход сводки — посты по дате между сводками | `posts.digest_id` и `MAX_AGE` 72 ч по `created_at` | `core/digest/input.py` (`collect_input`) |
-| Пересчёт метрики: `done` на пачке без значений, повторная отправка, все каналы | курсор, `applicable_channel_ids`; `done` — отправлено, `values_saved` — значений | `core/metrics/runs.py` |
-| Видны прогнозы только текущих извлечений | ещё и с исходом; исход переносится | `core/forecasts.py` (`carry_outcomes`, `from_previous`) |
-| Миграции и роль `mcp_reader` — вручную, `MCP_DB_PASSWORD` обязателен | при старте web; пароль из `POSTGRES_PASSWORD` (HMAC) | `docker-compose.yml`, `mcp_server/db_role.py` (`reader_password`) |
-| P7: контейнер `mcp` с `env_file: .env`; `MCP_DB_PASSWORD` необязателен | без `env_file`: `DATABASE_URL` без пароля владельца, `MCP_DB_PASSWORD`, `APP_TZ`; `MCP_DB_PASSWORD` снова обязателен для MCP (без него — сообщение в stderr и выход) | `docker-compose.yml` (`mcp`), `mcp_server/server.py` (`main`, `NO_PASSWORD_MESSAGE`) |
-| P5: `mcp_reader` читает все таблицы, кроме секретных (`SECRET_TABLES`), новые — через default privileges | только 7 таблиц из `READER_TABLES`; default privileges отозваны, новая таблица закрыта, пока её не добавят в список | `mcp_server/db_role.py` (`READER_TABLES`, `ensure_reader_role`) |
-| Состояния системы нет | `settings.worker_status`, баннер воркера | `core/worker_status.py`, `web/templating.py` |
-| Пробный прогон — только у извлечения и метрик | и у сводки, профиля, черновика (`*_trial`) | `core/llm_gateway/stats.py` (`BASE_PURPOSE`), `core/digest/build.py` (`trial_digest`) |
-| Роль канала — только через профиль, `school` не заполнялась; расхода по каналу нет | карточка и колонка «Расход» | `core/collector/channels.py` (`update_card`), `web/routes/channels.py` (`channel_costs`) |
-| P3: `redact(text)` | `redact(text, settings)` | `core/worker_status.py:51` |
-| P2: запасная цена — только для извлечения и `metric_only` | и для сводки: `FALLBACK_COST_DIGEST` | `core/llm_gateway/stats.py:17` |
-| P2: поля таблиц — как в `docs/requests/P2.md` | добавлены `llm_usage.items`, `prompt_snapshots.prompt_id`, `metrics.history`, `channels.analyze_only`, `channels.quick` | `core/db/models.py` |
-| Корневой `CLAUDE.md`, правило 9: админка слушает только 127.0.0.1 | uvicorn в контейнере на `0.0.0.0`, наружу порт открыт только на `127.0.0.1` | `docker-compose.yml:22,25` |
-| P3: история дочитана, когда воркер поставил `last_polled_at` | `history_finished`: `active`, либо `paused` с `last_polled_at` | `web/routes/channels.py:54` |
-| P5: `TG_API_ID`, `TG_API_HASH`, `BOT_TOKEN`, `NOTIFY_CHAT_ID`, `PUBLISH_CHAT_ID` в `.env`, сессия — файл `secrets/collector.session`, вход — консоль | аккаунт, боты и чаты в базе (`tg_accounts`, `tg_bots`, `tg_targets`, секреты зашифрованы), вход и настройка в разделе «Разработчик»; `.env` и файл сессии — только для разового импорта при старте воркера | `core/telegram_setup.py`, `core/secrets_box.py`, `core/env_import.py`, `web/routes/dev.py` |
-| P3: `TickResult.telegram` — `ok` / `no_credentials` / `no_session` / `not_authorized` | `ok` / `no_account` / `not_authorized` / `secret_unreadable`; аккаунт берётся из базы на каждом тике | `core/collector/worker_tasks.py` (`run_tick`) |
-| P3: `worker_status.notify_chat` из `NOTIFY_CHAT_ID`; `bot` и `publish_chat` — из `.env` | `urgent_chat` и `digest_chat` (маршруты `notify_routes`), `bot` и `publish_chat` — по таблицам; `notify_chat` убран | `core/worker_status.py` (`build_status`) |
-| P5: срочное событие бюджета — по флагу из `LLMStepsResult` | событие `budget` считается по расходу: `month_spent >= monthly_limit_usd`; `BudgetExceeded` в `last_error` не попадает, флага в `LLMStepsResult` нет | `core/alerts.py` (`evaluate`) |
-| P5: вход в аккаунт — `python -m core.collector.login` при остановленном воркере, файл сессии | основной путь — «Разработчик»; консоль — запасной, пишет в базу, воркер не останавливается; вход только для неактивного аккаунта | `core/collector/accounts.py`, `core/collector/login.py` |
-| P2: уведомление о сводке — `NOTIFY_CHAT_ID`, публикация — `PUBLISH_CHAT_ID` | чат и бот — из маршрута `digest` и из цели `publish` (`drafts.target_id`), выбор канала в редакции | `core/digest/schedule.py` (`digest_step`), `core/drafts.py` (`publish`), `core/telegram_setup.py` (`send_via_target`) |

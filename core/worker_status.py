@@ -29,6 +29,7 @@ TELEGRAM_LABELS = {
     "no_account": "нет активного аккаунта",
     "not_authorized": "аккаунт не авторизован",
     "secret_unreadable": "секрет не читается",
+    "flood_wait": "Telegram просит паузу (FloodWait)",
 }
 DEEPSEEK_LABELS = {
     "ok": "ок",

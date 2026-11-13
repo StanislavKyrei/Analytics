@@ -13,6 +13,7 @@
 
 ## Стек
 - Python 3.12, FastAPI, Jinja2, HTMX (подключается тегом `<script>`), SQLAlchemy 2 + Alembic, psycopg 3, pydantic v2, pydantic-settings, httpx, pytest, ruff
+- Версии всех зависимостей закреплены в `constraints.txt` (Dockerfile ставит с `-c constraints.txt`); обновление — отдельной задачей
 - PostgreSQL 16 (образ `postgres:16`). Поиск — встроенный полнотекстовый (tsvector). Без pgvector, TimescaleDB, Redis
 - Telethon (версия закреплена) — только в `core/collector`
 - `cryptography` (Fernet) — только в `core/secrets_box.py`: шифрование секретов в базе
@@ -55,7 +56,7 @@ docs/                     ARCHITECTURE.md, CHECKLIST.md, spec/, requests/ (по�
 docs/tasks/               планы и STATUS.md; законченные планы — в docs/tasks/archive/
 .claude/                  агенты, команды /task и /auto, settings.json
 ```
-Корень: `Dockerfile`, `docker-compose.yml`, `Makefile`, `alembic.ini`, `pyproject.toml`, `.mcp.json`, `.env.example`.
+Корень: `Dockerfile`, `docker-compose.yml`, `Makefile`, `alembic.ini`, `pyproject.toml`, `constraints.txt`, `.mcp.json`, `.env.example`.
 
 ## Где что читать
 - `docs/ARCHITECTURE.md` — перед любой задачей, затрагивающей больше одного модуля: поток данных, статусы, тик воркера, шлюз LLM, настройки, миграции
@@ -73,6 +74,7 @@ docs/tasks/               планы и STATUS.md; законченные пла
 ## Команды
 make на хосте нет (Python тоже); `Makefile` — справка для Linux. Всё выполняется через docker compose.
 - Подъём и пересборка: `docker compose up -d --build`. Код запечён в образ: после любых правок на хосте пересобирай, иначе тесты гоняют старый код. Остановка: `docker compose down` (без `-v`); логи: `docker compose logs -f --tail=100`
+- Контейнеры `web`, `worker`, `mcp` работают от пользователя `app` (uid 1000), не от root; `db` — свой образ postgres. Каталоги bind-mount (`core/db/migrations/versions`, `secrets/`) в Docker Desktop под Windows доступны на чтение и запись для любого uid. На Linux-хосте владелец этих каталогов должен быть uid 1000 (или права шире), иначе `alembic revision` и файл сессии Telethon не запишутся
 - Все тесты: `docker compose exec -T web pytest -q`; один файл или тест: `docker compose exec -T web pytest -q tests/test_x.py -k name`
 - Линтер: `docker compose exec -T web sh -c "ruff check . && ruff format --check ."`
 - Форматирование — в контейнере, результат копируется на хост: `docker compose exec -T web ruff format .`, затем `docker compose cp web:/app/<файл> <файл>` для каждого изменённого файла

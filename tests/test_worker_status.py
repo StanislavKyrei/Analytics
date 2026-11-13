@@ -106,8 +106,15 @@ def test_no_key_wins_over_auth_failed(db):
 
 
 def test_labels_cover_all_codes():
-    assert set(TELEGRAM_LABELS) == {"ok", "no_account", "not_authorized", "secret_unreadable"}
+    assert set(TELEGRAM_LABELS) == {
+        "ok",
+        "no_account",
+        "not_authorized",
+        "secret_unreadable",
+        "flood_wait",
+    }
     assert set(DEEPSEEK_LABELS) == {"ok", "no_key", "rejected"}
+    assert TELEGRAM_LABELS["flood_wait"] == "Telegram просит паузу (FloodWait)"
     assert TELEGRAM_LABELS["no_account"] == "нет активного аккаунта"
     assert DEEPSEEK_LABELS["rejected"] == "ключ не принят"
 

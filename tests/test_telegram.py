@@ -19,9 +19,11 @@ from telethon.errors import (
 from telethon.sessions import SQLiteSession, StringSession
 
 from core.collector.telegram import (
+    FLOOD_WAIT_INLINE_MAX,
     ChannelNotFound,
     CodeExpired,
     CodeSent,
+    FloodWaitTooLong,
     LoginError,
     LoginFloodWait,
     LoginResult,
@@ -258,7 +260,33 @@ def test_flood_wait_gives_up_after_retries():
     col, sleeps = make(client, pause=0)
     with pytest.raises(FloodWaitError):
         asyncio.run(collect(col.iter_history("chan", 0, 10)))
-    assert sleeps == [6] * 5
+    assert sleeps == [6] * 2  # MAX_FLOOD_RETRIES = 2
+
+
+def test_flood_wait_10_seconds_sleeps_15_once_and_succeeds():
+    client = FakeClient([msg(1), msg(2)], flood=[10])
+    col, sleeps = make(client, pause=0)
+    ids = [m["tg_msg_id"] for m in asyncio.run(collect(col.iter_history("chan", 0, 10)))]
+    assert ids == [2, 1]
+    assert sleeps == [15]
+
+
+def test_flood_wait_over_threshold_raises_without_sleeping():
+    client = FakeClient([msg(1)], flood=[3600])
+    col, sleeps = make(client, pause=0)
+    with pytest.raises(FloodWaitTooLong) as info:
+        asyncio.run(collect(col.iter_history("chan", 0, 10)))
+    assert info.value.seconds == 3600
+    assert sleeps == []
+    assert [c[0] for c in client.calls].count("get_messages") == 1  # no retry
+
+
+def test_flood_wait_just_over_threshold_raises():
+    client = FakeClient([msg(1)], flood=[FLOOD_WAIT_INLINE_MAX + 1])
+    col, sleeps = make(client, pause=0)
+    with pytest.raises(FloodWaitTooLong):
+        asyncio.run(collect(col.iter_history("chan", 0, 10)))
+    assert sleeps == []
 
 
 def test_context_manager_connects_and_checks_authorization():

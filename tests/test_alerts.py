@@ -124,6 +124,25 @@ def test_step_error_sig_differs(db):
     assert same.sig == a.sig
 
 
+def test_step_error_sig_ignores_digits_text_keeps_them(db):
+    a = run(db, status(last_error={"step": "digest", "text": "HTTP 502 request 8f3a at 12:01"}))
+    b = run(db, status(last_error={"step": "digest", "text": "HTTP 502 request 8f3a at 12:02"}))
+    a, b = a["step_error"], b["step_error"]
+    assert a.sig == b.sig
+    assert "12:01" in a.text
+    assert "12:02" in b.text
+    other = run(db, status(last_error={"step": "digest", "text": "HTTP connection reset"}))
+    assert other["step_error"].sig != a.sig
+
+
+def test_step_error_changing_numbers_send_one_message(db, target):
+    send = Sender()
+    err1 = {"step": "digest", "text": "HTTP 502 request 8f3a at 12:01"}
+    err2 = {"step": "digest", "text": "HTTP 502 request 8f3a at 12:02"}
+    assert go(db, send, status(last_error=err1)) == ["step_error"]
+    assert go(db, send, status(last_error=err2), NOW + 13 * H) == []
+
+
 def test_step_error_absent(db):
     assert not run(db, status(last_error=None))["step_error"].bad
     assert not run(db, status(last_error="broken"))["step_error"].bad

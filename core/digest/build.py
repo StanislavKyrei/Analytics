@@ -11,12 +11,14 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
+from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
 from core.db.models import Digest, Post, Prompt
@@ -31,6 +33,47 @@ MAX_ATTEMPTS = 2
 
 # A story key goes into a URL path and a draft link: lowercase latin, digits, hyphens.
 STORY_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+
+# Advisory lock key (PostgreSQL, session-level): one digest build at a time, worker or web.
+DIGEST_LOCK_KEY = 7_303_001
+
+
+@contextmanager
+def digest_lock(session: Session) -> Iterator[bool]:
+    """Hold the digest-build lock for the block; yields False when someone else holds it.
+
+    A session-level `pg_try_advisory_lock` lives on one connection, so it is taken and released
+    on a connection of its own: for an Engine bind a separate `connect()` for the whole block
+    (the session's pooled connection is committed and returned in the middle of a build); for a
+    Connection bind (tests) that connection itself. The lock must cover `build_digest` and the
+    caller's `session.commit()`, otherwise the next builder would still see the posts without
+    `digest_id`. The lock is released and the own connection closed even on an exception.
+    """
+    bind = session.get_bind()
+    own = None if isinstance(bind, Connection) else bind.connect()
+    connection = bind if own is None else own
+    got = False
+    try:
+        got = bool(
+            connection.execute(
+                text("SELECT pg_try_advisory_lock(:key)"), {"key": DIGEST_LOCK_KEY}
+            ).scalar()
+        )
+        yield got
+    finally:
+        try:
+            if got:
+                connection.execute(
+                    text("SELECT pg_advisory_unlock(:key)"), {"key": DIGEST_LOCK_KEY}
+                )
+        except Exception:
+            # A dead connection loses its session-level lock; do not let the pool reuse it.
+            if own is not None:
+                own.invalidate()
+            logger.warning("digest lock: unlock failed", exc_info=True)
+        finally:
+            if own is not None:
+                own.close()
 
 
 class DigestSchemaError(ValueError):

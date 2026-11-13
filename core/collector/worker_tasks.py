@@ -10,19 +10,20 @@ from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from core.collector.channels import REVIEW_PERIODS, request_pause, subtract_months
 from core.collector.store import save_posts
 from core.collector.telegram import (
     ChannelNotFound,
+    FloodWaitTooLong,
     NotAChannel,
     TelegramCollector,
     TelegramNotAuthorized,
 )
 from core.db.models import Channel, TgAccount
-from core.db.settings import get_setting
+from core.db.settings import get_setting, set_setting
 from core.secrets_box import SecretUnreadable
 from core.telegram_setup import ClientParams, account_client_params, active_account
 
@@ -30,6 +31,9 @@ log = logging.getLogger(__name__)
 
 BACKFILL_BATCH = 500
 DEFAULT_POLL_INTERVAL_HOURS = 3.0
+# settings key: ISO UTC time before which no Telegram request is made (after a long FloodWait)
+FLOOD_UNTIL_KEY = "telegram_flood_until"
+FLOOD_UNTIL_MARGIN_SECONDS = 5
 
 SessionFactory = Callable[[], AbstractContextManager[Session]]
 CollectorFactory = Callable[[ClientParams, Callable[[], float]], TelegramCollector]
@@ -47,7 +51,8 @@ class TickResult(NamedTuple):
     polled: int  # channels polled for new posts
     errors: int  # channels that failed (logged, the others went on)
     # Telegram status for the worker status block: 'ok' | 'no_account' | 'not_authorized' |
-    # 'secret_unreadable'. 'ok' also covers a tick with no Telegram work (nothing was connected).
+    # 'secret_unreadable' | 'flood_wait' (Telegram paused until `telegram_flood_until`).
+    # 'ok' also covers a tick with no Telegram work (nothing was connected).
     telegram: str = "ok"
 
 
@@ -82,6 +87,18 @@ def poll_interval(session: Session) -> timedelta:
     if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
         value = DEFAULT_POLL_INTERVAL_HOURS
     return timedelta(hours=float(value))
+
+
+def flood_until(session: Session) -> datetime | None:
+    """The time Telegram is paused until (`telegram_flood_until`); None when absent or garbage."""
+    value: Any = get_setting(session, FLOOD_UNTIL_KEY)
+    if not isinstance(value, str):
+        return None
+    try:
+        until = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return until if until.tzinfo else until.replace(tzinfo=UTC)
 
 
 def _label(channel: Channel) -> str:
@@ -226,10 +243,15 @@ async def backfill_step(
         channel.backfill_done = (channel.backfill_done or 0) + len(messages)
         channel.last_msg_id = max(channel.last_msg_id or 0, max(m["tg_msg_id"] for m in messages))
 
+    session.flush()  # the cursors above are written first
     if finished:
-        channel.status = "active"
-        channel.last_polled_at = now
-    session.flush()
+        # Conditional: an admin pause set during the batch must not be overwritten.
+        session.execute(
+            update(Channel)
+            .where(Channel.id == channel.id, Channel.status == "backfill")
+            .values(status="active", last_polled_at=now)
+        )
+        session.refresh(channel)
     return finished
 
 
@@ -272,6 +294,9 @@ async def _record_connection(
     if not account.me:
         try:
             account.me = await collector.whoami()
+        except FloodWaitTooLong:
+            session.commit()  # the connection worked; `run_tick` records the pause
+            raise
         except Exception as exc:
             log.warning("could not read the Telegram account name: %s", type(exc).__name__)
     session.commit()
@@ -292,10 +317,13 @@ async def run_tick(
     admin applies on the next tick. Checked in order (the collector factory is not called until
     the last step, each warning is logged once per process): no active account ->
     'no_account'; status not 'authorized' or no session -> 'not_authorized' (no connection);
-    secrets that do not decrypt -> 'secret_unreadable' (account -> 'error'); no work -> 'ok'
-    (no connection); the server says the session is not authorized -> 'not_authorized'
-    (account -> 'error'). A successful connection writes `last_check_at` and `me` of the
-    account. `last_error` is always a fixed Russian text. An error in one channel is logged and
+    secrets that do not decrypt -> 'secret_unreadable' (account -> 'error');
+    `settings.telegram_flood_until` in the future -> 'flood_wait' (no connection, no requests);
+    no work -> 'ok' (no connection); the server says the session is not authorized ->
+    'not_authorized' (account -> 'error'). A successful connection writes `last_check_at` and
+    `me` of the account. A FloodWait over FLOOD_WAIT_INLINE_MAX (`FloodWaitTooLong`) stops the tick:
+    rollback, `telegram_flood_until = now + seconds + 5 s`, 'flood_wait'.
+    `last_error` is always a fixed Russian text. An error in one channel is logged and
     rolled back; the rest go on.
     """
     now = now or datetime.now(UTC)
@@ -315,6 +343,9 @@ async def run_tick(
             _mark_account_error(session, account_id, ERROR_SECRET_UNREADABLE)
             _warn_once("secret_unreadable")
             return TickResult(0, 0, 0, 0, "secret_unreadable")
+        paused_until = flood_until(session)
+        if paused_until is not None and paused_until > now:
+            return TickResult(0, 0, 0, 0, "flood_wait")
 
         new_ids = _channel_ids(session, Channel.status == "new")
         backfill_ids = _channel_ids(session, Channel.status == "backfill")
@@ -347,6 +378,8 @@ async def run_tick(
                         session.commit()
                         resolved += 1
                         log.info("resolve %s: -> %s %s", label, status, channel.error or "")
+                    except FloodWaitTooLong:
+                        raise
                     except Exception:
                         session.rollback()
                         errors += 1
@@ -369,6 +402,8 @@ async def run_tick(
                             channel.backfill_done,
                             ", done -> active" if done else "",
                         )
+                    except FloodWaitTooLong:
+                        raise
                     except Exception:
                         session.rollback()
                         errors += 1
@@ -384,6 +419,8 @@ async def run_tick(
                         session.commit()
                         polled += 1
                         log.info("poll %s: %s new posts", label, created)
+                    except FloodWaitTooLong:
+                        raise
                     except Exception:
                         session.rollback()
                         errors += 1
@@ -392,4 +429,13 @@ async def run_tick(
             telegram = "not_authorized"
             _mark_account_error(session, account_id, ERROR_NOT_AUTHORIZED)
             _warn_once("not_authorized")
+        except FloodWaitTooLong as exc:
+            session.rollback()
+            until = now + timedelta(seconds=exc.seconds + FLOOD_UNTIL_MARGIN_SECONDS)
+            set_setting(session, FLOOD_UNTIL_KEY, until.isoformat())
+            session.commit()
+            telegram = "flood_wait"
+            log.warning(
+                "Telegram FloodWait of %s s: no requests until %s", exc.seconds, until.isoformat()
+            )
     return TickResult(resolved, backfilled, polled, errors, telegram)

@@ -3,12 +3,14 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.orm import Session
 
 from core.bot import BotError
 from core.db.models import Channel, Digest, Extraction, Post, Prompt, PromptSnapshot, TgBot
 from core.db.settings import get_setting, set_setting
 from core.digest import schedule
+from core.digest.build import DIGEST_LOCK_KEY, digest_lock
 from core.digest.schedule import (
     DIGEST_RETRY_PAUSE,
     MAX_TITLES,
@@ -533,3 +535,104 @@ def test_worker_has_digest_step_after_metric_runs(db, monkeypatch):
 
     assert dict(worker_main.LLM_STEPS)["digest"](db) == 1
     assert calls == [db]
+
+
+# --- digest lock -------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def other_connection(migrated_db_url):
+    """A separate connection (as another process) to take or probe the digest lock."""
+    engine = create_engine(migrated_db_url)
+    connection = engine.connect()
+    try:
+        yield connection
+    finally:
+        connection.close()
+        engine.dispose()
+
+
+def _hold(connection):
+    connection.execute(text("SELECT pg_advisory_lock(:k)"), {"k": DIGEST_LOCK_KEY})
+
+
+def _release(connection):
+    connection.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": DIGEST_LOCK_KEY})
+
+
+def _can_take(connection) -> bool:
+    got = connection.execute(
+        text("SELECT pg_try_advisory_lock(:k)"), {"k": DIGEST_LOCK_KEY}
+    ).scalar()
+    if got:
+        _release(connection)
+    return bool(got)
+
+
+def test_step_does_nothing_while_the_lock_is_held_elsewhere(ready, conf, other_connection, caplog):
+    db = ready
+    channel = _channel(db)
+    post = _post(db, channel, utc(5, 3, 0))
+    llm = FakeLLM([_story("a", channel, post)])
+    _hold(other_connection)
+
+    with caplog.at_level("INFO", logger="core.digest.schedule"):
+        assert digest_step(db, llm, FakeSend(), now=utc(5, 5, 0)) == 0
+
+    assert llm.calls == 0 and _digests(db) == []
+    assert "already being built" in caplog.text
+    _release(other_connection)
+
+    assert digest_step(db, llm, FakeSend(), now=utc(5, 5, 0)) == 1
+    assert llm.calls == 1 and len(_digests(db)) == 1
+
+
+def test_step_twice_gives_one_digest(ready, conf):
+    db = ready
+    channel = _channel(db)
+    post = _post(db, channel, utc(5, 3, 0))
+    llm = FakeLLM([_story("a", channel, post)])
+
+    assert digest_step(db, llm, FakeSend(), now=utc(5, 5, 0)) == 1
+    assert digest_step(db, llm, FakeSend(), now=utc(5, 5, 1)) == 0
+
+    assert llm.calls == 1 and len(_digests(db)) == 1
+
+
+def test_lock_is_released_after_an_exception_in_the_block(db, other_connection):
+    with pytest.raises(RuntimeError):
+        with digest_lock(db) as got:
+            assert got is True
+            assert not _can_take(other_connection)  # held inside the block
+            raise RuntimeError("boom")
+
+    assert _can_take(other_connection)
+
+
+def test_lock_not_taken_is_not_released_by_the_loser(db, other_connection):
+    _hold(other_connection)
+    with digest_lock(db) as got:
+        assert got is False
+    # the holder still owns the lock: the loser must not have unlocked it
+    assert not _can_take_from_session(db)
+    _release(other_connection)
+    assert _can_take_from_session(db)
+
+
+def _can_take_from_session(db) -> bool:
+    with digest_lock(db) as got:
+        return got
+
+
+def test_lock_with_engine_bind_uses_own_connection_and_closes_it(migrated_db_url, other_connection):
+    engine = create_engine(migrated_db_url, pool_size=2, max_overflow=0)
+    try:
+        with Session(engine) as session:
+            with digest_lock(session) as got:
+                assert got is True
+                assert not _can_take(other_connection)
+                assert engine.pool.checkedout() == 1  # the lock's own connection
+            assert engine.pool.checkedout() == 0
+        assert _can_take(other_connection)  # unlocked on the same connection
+    finally:
+        engine.dispose()

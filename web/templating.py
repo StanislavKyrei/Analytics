@@ -62,6 +62,7 @@ STATUS_TONES = {
     # drafts
     "draft": "muted",
     "approved": "accent",
+    "publishing": "warn",
     "published": "ok",
     # metrics
     "off": "muted",
@@ -172,7 +173,7 @@ def nav_counts() -> dict[str, int]:
             n_drafts = session.scalar(
                 select(func.count())
                 .select_from(Draft)
-                .where(Draft.status.in_(("draft", "approved")))
+                .where(Draft.status.in_(("draft", "approved", "publishing")))
             )
             n_due = count_forecasts(session, None, "due")
     except Exception:

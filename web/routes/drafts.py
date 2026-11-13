@@ -1,7 +1,8 @@
 """Editorial section: drafts of channel posts made from digest stories (P2.md, "Черновики").
 
 Making a draft is a paid synchronous call. Publishing happens only by the explicit POST of the
-"Опубликовать" button for an approved draft: there is no automatic publication.
+"Опубликовать" button for an approved draft: there is no automatic publication. A draft stuck
+in `publishing` is settled by the author with two buttons (`mark-published`, `back-to-approved`).
 """
 
 from html import escape
@@ -22,6 +23,7 @@ from core.drafts import (
     approve,
     create_draft,
     publish,
+    resolve_publishing,
     update_text,
 )
 from core.llm_gateway import BudgetExceeded, LLMError, PeakHoursDeferred
@@ -31,7 +33,12 @@ from web.templating import templates
 
 PAGE_SIZE = 50
 
-STATUS_LABELS = {"draft": "черновик", "approved": "одобрен", "published": "опубликован"}
+STATUS_LABELS = {
+    "draft": "черновик",
+    "approved": "одобрен",
+    "publishing": "публикуется",
+    "published": "опубликован",
+}
 
 # Notices of the editor page are fixed texts chosen by a key (nothing from the URL is shown).
 NOTICES = {
@@ -39,6 +46,8 @@ NOTICES = {
     "reverted": "Текст сохранён. Одобрение снято: черновик нужно одобрить заново.",
     "approved": "Черновик одобрен. Теперь его можно опубликовать.",
     "published": "Опубликовано в канал.",
+    "marked_published": "Черновик отмечен опубликованным (номер сообщения неизвестен).",
+    "returned": "Черновик возвращён в одобренные: его можно опубликовать снова.",
 }
 
 router = APIRouter()
@@ -229,3 +238,26 @@ def draft_publish(
         return _fail(session, str(e))
     session.commit()
     return _done(request, f"/drafts/{draft_id}?notice=published")
+
+
+@router.post("/drafts/{draft_id}/mark-published")
+def draft_mark_published(request: Request, draft_id: int, session: SessionDep):
+    """The author saw the message in the channel: settle a stuck `publishing` as `published`."""
+    return _resolve(request, session, draft_id, True)
+
+
+@router.post("/drafts/{draft_id}/back-to-approved")
+def draft_back_to_approved(request: Request, draft_id: int, session: SessionDep):
+    """Nothing in the channel: return a stuck `publishing` to `approved` (nothing is sent)."""
+    return _resolve(request, session, draft_id, False)
+
+
+def _resolve(request: Request, session: Session, draft_id: int, published: bool) -> Response:
+    draft = _get_draft(session, draft_id)
+    try:
+        resolve_publishing(session, draft, published)
+    except DraftStateError as e:
+        return _fail(session, str(e))
+    session.commit()
+    notice = "marked_published" if published else "returned"
+    return _done(request, f"/drafts/{draft_id}?notice={notice}")

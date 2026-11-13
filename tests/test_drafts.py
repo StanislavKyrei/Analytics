@@ -28,6 +28,7 @@ from core.drafts import (
     generate_draft_text,
     parse_text,
     publish,
+    resolve_publishing,
     update_text,
 )
 from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMResult
@@ -637,3 +638,124 @@ def test_full_flow_draft_edit_approve_publish(db):
     publish(db, draft, _target(db), FakeSend(5))
 
     assert draft.status == "published" and draft.text == "Правка после одобрения"
+
+
+def test_publish_writes_publishing_before_sending(db):
+    draft = _draft(db, "approved")
+    seen = []
+
+    def send(chat_id, text, *, token):
+        seen.append(db.scalar(select(Draft.status).where(Draft.id == draft.id)))
+        return 5
+
+    publish(db, draft, _target(db), send)
+
+    assert seen == ["publishing"]
+    assert draft.status == "published"
+
+
+def test_publish_commits_publishing_before_sending(db, monkeypatch):
+    draft = _draft(db, "approved")
+    target = _target(db)
+    commits = []
+    real_commit = db.commit
+
+    def commit():
+        commits.append(draft.status)
+        real_commit()
+
+    monkeypatch.setattr(db, "commit", commit)
+    send = FakeSend(8)
+
+    publish(db, draft, target, send)
+
+    # One commit before the send (status publishing); the final one is the caller's.
+    assert commits == ["publishing"]
+    assert len(send.calls) == 1
+
+
+def test_publish_bot_error_returns_to_approved_in_database(db):
+    draft = _draft(db, "approved")
+
+    with pytest.raises(PublishError):
+        publish(db, draft, _target(db), FakeSend(BotError("Bot API: boom")))
+
+    db.rollback()  # whatever the caller does next, the committed state is `approved`
+    db.expire_all()
+    assert db.get(Draft, draft.id).status == "approved"
+
+
+def test_publish_lost_commit_after_send_leaves_publishing_and_blocks_resend(db):
+    draft = _draft(db, "approved")
+    target = _target(db)
+    send = FakeSend(31)
+    publish(db, draft, target, send)
+    assert draft.status == "published"
+
+    # The caller's commit failed: the changes after the first commit are rolled back.
+    db.rollback()
+    db.expire_all()
+    stored = db.get(Draft, draft.id)
+    assert stored.status == "publishing" and stored.published_msg_id is None
+
+    with pytest.raises(DraftStateError, match="проверьте канал"):
+        publish(db, stored, target, send)
+    assert len(send.calls) == 1
+    assert db.get(Draft, draft.id).status == "publishing"
+
+
+def test_update_text_of_publishing_is_forbidden(db):
+    draft = _draft(db, "publishing")
+
+    with pytest.raises(DraftStateError):
+        update_text(db, draft, "Правка")
+
+    assert draft.text == "Текст поста" and draft.status == "publishing"
+
+
+def test_approve_of_publishing_is_forbidden(db):
+    draft = _draft(db, "publishing")
+
+    with pytest.raises(DraftStateError):
+        approve(db, draft)
+
+    assert draft.status == "publishing"
+
+
+def test_resolve_publishing_published(db):
+    draft = _draft(db, "publishing")
+
+    resolve_publishing(db, draft, True)
+
+    assert draft.status == "published" and draft.published_msg_id is None
+
+
+def test_resolve_publishing_back_to_approved(db):
+    draft = _draft(db, "publishing")
+
+    resolve_publishing(db, draft, False)
+
+    assert draft.status == "approved" and draft.published_msg_id is None
+    # Publishing is possible again.
+    publish(db, draft, _target(db), FakeSend(2))
+    assert draft.status == "published"
+
+
+@pytest.mark.parametrize("status", ["draft", "approved", "published"])
+@pytest.mark.parametrize("published", [True, False])
+def test_resolve_publishing_only_from_publishing(db, status, published):
+    draft = _draft(db, status)
+
+    with pytest.raises(DraftStateError):
+        resolve_publishing(db, draft, published)
+
+    assert draft.status == status
+
+
+def test_resolve_publishing_rechecks_status_in_database(db):
+    draft = _draft(db, "publishing")
+    db.execute(Draft.__table__.update().where(Draft.id == draft.id).values(status="approved"))
+    assert draft.status == "publishing"
+
+    with pytest.raises(DraftStateError):
+        resolve_publishing(db, draft, True)

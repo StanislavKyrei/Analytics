@@ -3,8 +3,10 @@
 `create_draft` collects the story, the positions, the confirmed quotes of the story posts and
 their links, asks the model for the text of a Telegram post and stores a `Draft` with status
 `draft`. Then the text can be edited (`update_text`), approved (`approve`) and published to the
-author's channel (`publish`); statuses go draft -> approved -> published. Nothing is published
-automatically: only an explicit `publish` call sends the message. The caller commits.
+author's channel (`publish`); statuses go draft -> approved -> publishing -> published
+(`publishing` is committed before the send; a stuck one is settled by `resolve_publishing`).
+Nothing is published automatically: only an explicit `publish` call sends the message. The
+caller commits (except the one commit of `publish` before the send).
 """
 
 from __future__ import annotations
@@ -53,7 +55,7 @@ class DraftStateError(ValueError):
 class PublishError(Exception):
     """The draft could not be sent: no publishing channel or the Bot API failed (Russian text).
 
-    The status of the draft stays `approved`. The message never contains the bot token.
+    The status of the draft is back to `approved`. The message never contains the bot token.
     """
 
 
@@ -265,8 +267,11 @@ def update_text(session: Session, draft: Draft, text: str) -> Draft:
     """Replace the text of a `draft` or `approved` draft; the caller commits.
 
     Editing an approved draft returns it to `draft` (it has to be approved again). A published
-    draft cannot be edited (`DraftStateError`); an empty or too long text raises `ValueError`.
+    or `publishing` draft cannot be edited (`DraftStateError`); an empty or too long text
+    raises `ValueError`.
     """
+    if draft.status == "publishing":
+        raise DraftStateError("Черновик публикуется: текст нельзя изменить, проверьте канал")
     if draft.status not in ("draft", "approved"):
         raise DraftStateError("Опубликованный черновик нельзя изменить")
     draft.text = _clean_text(text)
@@ -298,33 +303,72 @@ def publish(
 
     The message goes through the bot of the target (`send_via_target`). Allowed only for status
     `approved`: a draft that is not approved raises `DraftStateError`, and so does an already
-    published one (no second send). The row is locked and refreshed before the check, so a
-    double click cannot send the draft twice. No target raises `PublishError` before sending; a
-    `BotError` from the send (including an unreadable bot token) is re-raised as `PublishError`
-    with the same text. On any error the status stays `approved`. On success `published_msg_id`,
-    `target_id` and the status are saved (flush); the caller commits.
+    published one (no second send) and one in `publishing` (a publication is running or was
+    interrupted: the author has to check the channel, see `resolve_publishing`). The row is
+    locked and refreshed before the check, so a double click cannot send the draft twice.
+    No target raises `PublishError` before sending.
+
+    After the checks the status `publishing` is written and COMMITTED before the send (the only
+    commit inside this module): if the process dies or the final commit fails after the
+    message went out, the database still says `publishing` and a second send is impossible.
+    A `BotError` from the send (including an unreadable bot token) returns the status to
+    `approved` (committed) and is re-raised as `PublishError` with the same text. On success
+    `published_msg_id`, `target_id` and the status `published` are saved (flush); the caller
+    commits.
     """
-    locked = session.execute(
-        select(Draft)
-        .where(Draft.id == draft.id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    ).scalar_one()
+    locked = _lock(session, draft)
     if locked.status == "published":
         raise DraftStateError("Черновик уже опубликован")
+    if locked.status == "publishing":
+        raise DraftStateError("Публикация уже идёт или прервалась — проверьте канал")
     if locked.status != "approved":
         raise DraftStateError("Черновик не одобрен: сначала одобрите его")
 
     if target is None:
         raise PublishError("Не задан канал публикации — добавьте его в разделе «Разработчик»")
 
+    draft_id, text, target_id = locked.id, locked.text, target.id
+    locked.status = "publishing"
+    session.commit()
+
     try:
-        message_id = send_via_target(session, target, locked.text, send=send)
+        message_id = send_via_target(session, target, text, send=send)
     except BotError as exc:
+        # The send failed for sure (nothing went out): the draft can be published again.
+        locked = _lock(session, draft)
+        locked.status = "approved"
+        session.commit()
         raise PublishError(f"Не удалось опубликовать: {exc}") from exc
 
+    locked = _lock(session, draft)
     locked.published_msg_id = message_id
-    locked.target_id = target.id
+    locked.target_id = target_id
     locked.status = "published"
+    session.flush()
+    logger.info("draft %s published to target %s", draft_id, target_id)
+    return locked
+
+
+def _lock(session: Session, draft: Draft) -> Draft:
+    """The draft row locked (`FOR UPDATE`) and refreshed from the database."""
+    return session.execute(
+        select(Draft)
+        .where(Draft.id == draft.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one()
+
+
+def resolve_publishing(session: Session, draft: Draft, published: bool) -> Draft:
+    """Settle a draft stuck in `publishing` by the author's decision; the caller commits.
+
+    `published=True` (the author saw the message in the channel) -> `published`, the message id
+    stays empty (it is unknown); `False` (nothing in the channel) -> back to `approved`. Any
+    other status raises `DraftStateError`. Nothing is sent.
+    """
+    locked = _lock(session, draft)
+    if locked.status != "publishing":
+        raise DraftStateError("Черновик не в статусе «публикуется»")
+    locked.status = "published" if published else "approved"
     session.flush()
     return locked

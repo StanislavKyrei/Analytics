@@ -334,10 +334,10 @@ def test_nav_counts_match_data(client, db):
     )
     db.add(digest)
     db.flush()
-    for i, status in enumerate(("draft", "approved", "published")):
+    for i, status in enumerate(("draft", "approved", "publishing", "published")):
         db.add(Draft(digest_id=digest.id, story_key=f"s{i}", text="t", status=status))
     db.flush()
-    assert nav_counts() == {"/channels": 2, "/forecasts": 1, "/drafts": 2}
+    assert nav_counts() == {"/channels": 2, "/forecasts": 1, "/drafts": 3}
 
 
 def add_usage(db, cost, ts=None):
@@ -436,7 +436,7 @@ def test_digest_page_renders(client, db):
     assert_page(client.get(f"/digests/{digest.id}"))
 
 
-@pytest.mark.parametrize("status", ["draft", "approved", "published"])
+@pytest.mark.parametrize("status", ["draft", "approved", "publishing", "published"])
 def test_draft_page_renders(client, db, status):
     digest = seeded_digest(db)
     draft = drafts_make(db, digest, status=status)

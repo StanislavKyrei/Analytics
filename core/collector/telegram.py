@@ -34,7 +34,10 @@ log = logging.getLogger(__name__)
 
 PAGE_SIZE = 100
 FLOOD_WAIT_EXTRA_SECONDS = 5
-MAX_FLOOD_RETRIES = 5
+MAX_FLOOD_RETRIES = 2
+# A FloodWait up to this many seconds is waited out inside the tick; a longer one is raised as
+# FloodWaitTooLong and the worker pauses Telegram until `settings.telegram_flood_until`.
+FLOOD_WAIT_INLINE_MAX = 30
 SAMPLE_SIZE = 50  # posts with text in the quick-analysis sample
 SAMPLE_SCAN = 200  # raw messages looked through to find them
 SAMPLE_TEXT_LIMIT = 2000
@@ -52,6 +55,14 @@ class ChannelNotFound(ValueError):
 
 class NotAChannel(ValueError):
     """The username belongs to a chat or a user, not to a broadcast channel."""
+
+
+class FloodWaitTooLong(RuntimeError):
+    """Telegram asked for a pause longer than FLOOD_WAIT_INLINE_MAX; no sleep, no retry."""
+
+    def __init__(self, seconds: int) -> None:
+        super().__init__(f"FloodWait of {seconds} s")
+        self.seconds = int(seconds)
 
 
 def make_client(api_id: int, api_hash: str, session_string: str = "") -> TelegramClient:
@@ -245,7 +256,12 @@ class TelegramCollector:
         return describe_me(await self._request(self._client.get_me))
 
     async def _request(self, func: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:
-        """One Telegram request: pause after the previous one, wait out FloodWait and retry."""
+        """One Telegram request: pause after the previous one; wait out a short FloodWait.
+
+        A FloodWait up to FLOOD_WAIT_INLINE_MAX seconds sleeps `seconds + 5` and retries (at most
+        MAX_FLOOD_RETRIES times, then the FloodWaitError propagates); a longer one raises
+        FloodWaitTooLong at once, without sleeping.
+        """
         if self._requests:
             pause = self._pause() if callable(self._pause) else self._pause
             if pause > 0:
@@ -255,6 +271,8 @@ class TelegramCollector:
             try:
                 return await func(*args, **kwargs)
             except FloodWaitError as e:
+                if e.seconds > FLOOD_WAIT_INLINE_MAX:
+                    raise FloodWaitTooLong(e.seconds) from e
                 if attempt == MAX_FLOOD_RETRIES:
                     raise
                 wait = e.seconds + FLOOD_WAIT_EXTRA_SECONDS

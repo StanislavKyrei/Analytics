@@ -19,7 +19,7 @@ from core.bot import BotError, send_message
 from core.config import get_settings
 from core.db.models import Digest
 from core.db.settings import get_setting, set_setting
-from core.digest.build import DigestFailed, build_digest
+from core.digest.build import DigestFailed, build_digest, digest_lock
 from core.llm_gateway import LLMRejected, LLMResult, call_llm
 from core.telegram_setup import notify_target, send_via_target
 
@@ -167,35 +167,41 @@ def digest_step(
         last_at = _parse_iso(attempts.get("last_at"))
         if last_at is not None and now - last_at < DIGEST_RETRY_PAUSE:
             return 0
-    try:
-        digest = build_digest(session, now, llm)
-    except (DigestFailed, LLMRejected) as exc:
-        count = (attempts["count"] if attempts else 0) + 1
-        logger.warning(
-            "digest for slot %s failed (attempt %d of %d): %s",
-            slot.isoformat(),
-            count,
-            MAX_DIGEST_ATTEMPTS,
-            exc,
-        )
-        set_setting(
-            session,
-            DIGEST_ATTEMPTS_KEY,
-            {
-                "slot": slot.isoformat(),
-                "count": count,
-                "last_at": now.isoformat(),
-                "error": str(exc)[:ERROR_MAX],
-            },
-        )
+    # The lock covers the build and the commit: another builder (the "build now" button) must
+    # not see these posts without `digest_id`. The notification goes after the lock is released.
+    with digest_lock(session) as got:
+        if not got:
+            logger.info("digest for slot %s: already being built elsewhere, skipped", slot)
+            return 0
+        try:
+            digest = build_digest(session, now, llm)
+        except (DigestFailed, LLMRejected) as exc:
+            count = (attempts["count"] if attempts else 0) + 1
+            logger.warning(
+                "digest for slot %s failed (attempt %d of %d): %s",
+                slot.isoformat(),
+                count,
+                MAX_DIGEST_ATTEMPTS,
+                exc,
+            )
+            set_setting(
+                session,
+                DIGEST_ATTEMPTS_KEY,
+                {
+                    "slot": slot.isoformat(),
+                    "count": count,
+                    "last_at": now.isoformat(),
+                    "error": str(exc)[:ERROR_MAX],
+                },
+            )
+            session.commit()
+            return 0
+        if digest is None:
+            return 0
+        if attempts is not None:
+            set_setting(session, DIGEST_ATTEMPTS_KEY, None)
+        # The digest is saved before the notification: a bot failure must not lose it.
         session.commit()
-        return 0
-    if digest is None:
-        return 0
-    if attempts is not None:
-        set_setting(session, DIGEST_ATTEMPTS_KEY, None)
-    # The digest is saved before the notification: a bot failure must not lose it.
-    session.commit()
     logger.info("digest %s built for slot %s", digest.id, slot.isoformat())
 
     target = notify_target(session, "digest")

@@ -15,10 +15,12 @@ from core.db.models import (
     PromptSnapshot,
 )
 from core.digest.build import (
+    STORY_KEY_RE,
     DigestFailed,
     DigestResponse,
     DigestSchemaError,
     build_digest,
+    clean_stories,
     estimate_input_posts,
     parse_digest,
     trial_digest,
@@ -140,6 +142,110 @@ def test_foreign_post_ids_and_empty_positions_dropped(db):
     assert stories[0]["positions"] == [{"channel_id": c1.id, "post_ids": [p1.id], "text": "a"}]
     assert digest.content["input_posts"] == 2
     assert digest.content["model"] == "fake"
+
+
+def _clean_input(*posts_by_channel):
+    """A digest input with the given (post id, channel id) pairs, all channels present."""
+    return {
+        "channels": {str(ch): {"title": "t", "role": None} for _, ch in posts_by_channel},
+        "posts": [
+            {"id": pid, "channel_id": ch, "date": NOW.isoformat()} for pid, ch in posts_by_channel
+        ],
+    }
+
+
+def _resp(*stories):
+    return DigestResponse.model_validate({"stories": list(stories)})
+
+
+def _simple(key, post=1, channel=10):
+    return {
+        "key": key,
+        "title": "t",
+        "positions": [{"channel_id": channel, "post_ids": [post], "text": "x"}],
+    }
+
+
+def test_clean_stories_drops_post_of_another_channel_and_empty_position():
+    digest_input = _clean_input((1, 10), (2, 20))
+    response = _resp(
+        {
+            "key": "oil",
+            "title": "t",
+            "positions": [
+                {"channel_id": 10, "post_ids": [1, 2], "text": "a"},
+                {"channel_id": 20, "post_ids": [1], "text": "only a foreign one"},
+            ],
+        }
+    )
+
+    stories = clean_stories(response, digest_input)
+
+    assert [p["post_ids"] for p in stories[0]["positions"]] == [[1]]
+    assert stories[0]["positions"][0]["channel_id"] == 10
+
+
+def test_clean_stories_drops_story_when_all_posts_belong_to_other_channels():
+    digest_input = _clean_input((1, 10), (2, 20))
+    response = _resp(_simple("oil", post=2, channel=10))
+
+    assert clean_stories(response, digest_input) == []
+
+
+@pytest.mark.parametrize("bad", ["a/../b", "Нефть", "Oil", "a b", "-oil", "oil\n", "x" * 64, "a?b"])
+def test_clean_stories_replaces_unsafe_key_with_story_number(bad):
+    digest_input = _clean_input((1, 10))
+    response = _resp(_simple("first"), _simple(bad))
+
+    keys = [s["key"] for s in clean_stories(response, digest_input)]
+
+    assert sorted(keys) == ["first", "story-2"]
+
+
+def test_clean_stories_keys_are_always_valid_and_unique():
+    digest_input = _clean_input((1, 10))
+    response = _resp(*[_simple(k) for k in ("a/b", "x" * 64, "ok", "ok", " ", "ok")])
+
+    keys = [s["key"] for s in clean_stories(response, digest_input)]
+
+    assert len(set(keys)) == 6
+    assert all(STORY_KEY_RE.fullmatch(k) for k in keys)
+
+
+def test_clean_stories_makes_repeated_keys_unique():
+    digest_input = _clean_input((1, 10))
+    response = _resp(_simple("oil"), _simple("oil"), _simple("oil"))
+
+    keys = [s["key"] for s in clean_stories(response, digest_input)]
+
+    assert sorted(keys) == ["oil", "oil-2", "oil-3"]
+
+
+def test_clean_stories_replacement_does_not_take_a_key_of_another_story():
+    digest_input = _clean_input((1, 10))
+    # Story 1 is invalid and wants story-1, which a later story keeps; the second "oil"
+    # wants oil-2, which the last story keeps.
+    response = _resp(
+        _simple("Нефть"),
+        _simple("oil"),
+        _simple("oil"),
+        _simple("story-1"),
+        _simple("oil-2"),
+    )
+
+    keys = [s["key"] for s in clean_stories(response, digest_input)]
+
+    assert len(set(keys)) == 5
+    assert {"story-1", "oil-2", "oil"} <= set(keys)
+    assert all(STORY_KEY_RE.fullmatch(k) for k in keys)
+
+
+def test_clean_stories_does_not_touch_continues():
+    digest_input = _clean_input((1, 10))
+    story = _simple("Нефть")
+    story["continues"] = "Старый/ключ"
+
+    assert clean_stories(_resp(story), digest_input)[0]["continues"] == "Старый/ключ"
 
 
 def test_sorted_by_channels_then_freshness_then_key(db):

@@ -30,13 +30,14 @@ from core.db.models import Channel, Extraction, Metric, MetricRun, MetricValue, 
 from core.llm_gateway import (
     BudgetExceeded,
     LLMAuthError,
+    LLMBadResponse,
     LLMError,
     LLMResult,
     PeakHoursDeferred,
     call_llm,
     split_on_reject,
 )
-from core.metrics.only import METRIC_ONLY_BATCH, run_metric_only
+from core.metrics.only import METRIC_ONLY_BATCH, MetricOnlyResult, run_metric_only
 from core.metrics.store import save_values
 from core.metrics.types import applies
 
@@ -181,7 +182,9 @@ def metric_runs_step(
     after it (a batch without values does not finish it). `BudgetExceeded`, `PeakHoursDeferred`
     (all work here is backfill) and any other `LLMError` end the step; the run stays `running` and
     continues on a later tick.
-    `LLMAuthError` (key not accepted) propagates to the worker. A batch rejected by the API
+    `LLMAuthError` (key not accepted) propagates to the worker. A bad answer (`LLMBadResponse`)
+    is retried once at once; a second one skips the batch (cursor forward, `done` grows, no
+    values, warning), as for a rejected post. A batch rejected by the API
     (`LLMRejected`) is halved (`split_on_reject`): a rejected post is skipped, the values of the
     other posts are saved part by part.
     """
@@ -216,7 +219,25 @@ def metric_runs_step(
 
             def call(part: list[Post], metric: Metric = metric):
                 # The LLM call goes first: the gateway commits the session after llm_usage.
-                return run_metric_only(session, metric, part, "backfill", "metric_run", llm=llm)
+                # A bad answer (`LLMBadResponse`, also a truncated one) is retried once at once;
+                # a second one skips the part like a rejected post: `on_result` moves the cursor
+                # and counts it as sent, with no values. Otherwise the same batch would be paid
+                # for again on every tick.
+                for attempt in (1, 2):
+                    try:
+                        return run_metric_only(
+                            session, metric, part, "backfill", "metric_run", llm=llm
+                        )
+                    except LLMBadResponse as exc:
+                        if attempt == 1:
+                            continue
+                        log.warning(
+                            "metric %s: bad response twice, %s posts skipped: %s",
+                            metric.code,
+                            len(part),
+                            exc,
+                        )
+                return MetricOnlyResult()
 
             def on_result(part: list[Post], result, metric: Metric = metric, run: MetricRun = run):
                 """Save the values of a finished part, move the cursor, commit (a later failure

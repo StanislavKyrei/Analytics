@@ -10,6 +10,7 @@ from core.llm_gateway import (
     BudgetExceeded,
     LLMAuthError,
     LLMBadResponse,
+    LLMError,
     LLMRejected,
     LLMResult,
     PeakHoursDeferred,
@@ -21,7 +22,7 @@ from core.prompts import save_snapshot
 from worker import main as worker_main
 
 BASE = datetime(2026, 11, 1, tzinfo=UTC)
-_POST_RE = re.compile(r"=== Пост (\d+) \|")
+_POST_RE = re.compile(r'\{"id": (\d+), "date"')  # posts go to the model as a JSON array
 
 
 class FakeLLM:
@@ -304,10 +305,65 @@ def test_llm_error_stops_step_but_run_stays_running(db):
     run = create_run(db, metric, [ch.id], None)
     db.commit()
 
-    assert metric_runs_step(db, 10, llm=FakeLLM(LLMBadResponse("bad"))) == 0
+    assert metric_runs_step(db, 10, llm=FakeLLM(LLMError("boom"))) == 0
 
     db.refresh(run)
-    assert run.status == "running" and run.cost_usd == 0
+    assert run.status == "running" and run.cost_usd == 0 and run.done == 0
+
+
+def test_bad_response_is_retried_once_and_then_the_batch_succeeds(db):
+    metric = _metric(db)
+    ch = _channel(db, 1)
+    _posts(db, ch, 5)
+    run = create_run(db, metric, [ch.id], None)
+    db.commit()
+    llm = FakeLLM(LLMBadResponse("bad"))
+
+    assert metric_runs_step(db, 10, llm=llm) == 5
+
+    db.refresh(run)
+    assert (run.status, run.done, run.values_saved) == ("done", 5, 5)
+    assert len(llm.calls) == 2 and llm.calls[0]["ids"] == llm.calls[1]["ids"]
+
+
+def test_two_bad_responses_skip_the_batch_and_cursor_moves_on(db, caplog):
+    metric = _metric(db)
+    ch = _channel(db, 1)
+    posts = _posts(db, ch, 5)
+    run = create_run(db, metric, [ch.id], None)
+    db.commit()
+    llm = FakeLLM(LLMBadResponse("bad"), LLMBadResponse("bad again"))
+
+    with caplog.at_level("WARNING"):
+        assert metric_runs_step(db, 10, llm=llm) == 0
+
+    db.refresh(run)
+    assert (run.status, run.done, run.values_saved) == ("done", 5, 0)
+    assert run.cursor_post_id == posts[0].id  # the oldest post of the batch, as for a rejection
+    assert _values(db, metric) == []
+    assert len(llm.calls) == 2  # one retry, no more
+    assert any("bad response" in r.getMessage() for r in caplog.records)
+
+    again = FakeLLM()
+    metric_runs_step(db, 10, llm=again)
+    assert again.calls == []  # the skipped batch is not sent again by a later step
+
+
+def test_two_bad_responses_in_the_middle_of_a_split_keep_other_parts(db):
+    metric = _metric(db)
+    ch = _channel(db, 1)
+    posts = _posts(db, ch, 4)
+    run = create_run(db, metric, [ch.id], None)
+    db.commit()
+    # Call 1 (all four) is rejected; the first half succeeds; the second half is bad twice.
+    llm = FakeLLM(LLMRejected("400"), None, LLMBadResponse("a"), LLMBadResponse("b"))
+
+    assert metric_runs_step(db, 10, llm=llm) == 2
+
+    db.refresh(run)
+    assert (run.status, run.done, run.values_saved) == ("done", 4, 2)
+    assert len(_values(db, metric)) == 2
+    assert {v.post_id for v in _values(db, metric)} <= {p.id for p in posts}
 
 
 def test_batch_without_values_does_not_finish_run_cursor_goes_on(db):

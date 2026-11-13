@@ -24,6 +24,8 @@ from web.deps import SessionDep
 from web.templating import templates
 
 CALLS_LIMIT = 50
+# Upper bound of the monthly LLM limit accepted by the form; raise it here, not in the form.
+MAX_MONTHLY_LIMIT_USD = 100
 
 PURPOSE_LABELS = {
     "ping": "проверка связи",
@@ -196,6 +198,11 @@ def parse_limits(limit_raw: str, reserve_raw: str) -> dict:
     reserve = parse_number(reserve_raw, "Резерв")
     if limit <= 0:
         raise ValueError("Лимит на месяц должен быть больше нуля.")
+    if limit > MAX_MONTHLY_LIMIT_USD:
+        raise ValueError(
+            f"Лимит на месяц не больше ${MAX_MONTHLY_LIMIT_USD:g}: "
+            "выше поднимайте константу в коде."
+        )
     if reserve < 0:
         raise ValueError("Резерв не может быть отрицательным.")
     if reserve > limit:
@@ -206,7 +213,10 @@ def parse_limits(limit_raw: str, reserve_raw: str) -> dict:
 def parse_prices(raw: dict[str, str]) -> dict:
     prices = {key: parse_number(raw.get(key, ""), label) for key, label in PRICE_FIELDS}
     for key, label in PRICE_FIELDS:
-        if key != "peak_multiplier" and prices[key] < 0:
+        if key in ("input", "output") and prices[key] <= 0:
+            # A zero price would make the budget meter and the limit blind to spending.
+            raise ValueError(f"«{label}»: цена должна быть больше нуля.")
+        if key == "input_cached" and prices[key] < 0:
             raise ValueError(f"«{label}»: цена не может быть отрицательной.")
     if prices["peak_multiplier"] < 1:
         raise ValueError("«Множитель в пик»: значение не может быть меньше 1.")

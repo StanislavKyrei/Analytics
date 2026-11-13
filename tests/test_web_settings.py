@@ -178,6 +178,8 @@ def test_save_limits_htmx_returns_section_only(client: TestClient, db: Session):
         ("0", "0", "больше нуля"),
         ("-5", "0", "больше нуля"),
         ("10", "-1", "отрицательным"),
+        ("100.01", "0", "не больше $100"),
+        ("1000000", "0", "не больше $100"),
         ("abc", "1", "ожидается число"),
         ("nan", "1", "ожидается число"),
         ("10", "", "ожидается число"),
@@ -209,11 +211,26 @@ def test_save_prices(client: TestClient, db: Session):
     }
 
 
+def test_limit_upper_bound_is_accepted(client: TestClient, db: Session):
+    response = client.post("/settings/limits", data={"limit": "100", "reserve": "8"})
+    assert response.status_code == 200
+    assert get_setting(db, "monthly_limit_usd") == 100
+
+
+def test_zero_cached_price_is_allowed(client: TestClient, db: Session):
+    data = {"input": "0.15", "input_cached": "0", "output": "0.6", "peak_multiplier": "2"}
+    assert client.post("/settings/prices", data=data).status_code == 200
+    assert get_setting(db, "llm_prices")["input_cached"] == 0
+
+
 @pytest.mark.parametrize(
     ("field", "value", "text"),
     [
-        ("input", "-1", "отрицательной"),
-        ("output", "-0.1", "отрицательной"),
+        ("input", "-1", "больше нуля"),
+        ("input", "0", "цена должна быть больше нуля"),
+        ("output", "-0.1", "больше нуля"),
+        ("output", "0", "цена должна быть больше нуля"),
+        ("input_cached", "-0.001", "отрицательной"),
         ("input_cached", "x", "ожидается число"),
         ("peak_multiplier", "0.5", "не может быть меньше 1"),
     ],

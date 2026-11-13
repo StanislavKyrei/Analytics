@@ -1,6 +1,6 @@
 import pytest
 
-from core.extraction.quotes import annotate_quotes, normalize, quote_found
+from core.extraction.quotes import MIN_QUOTE_LENGTH, annotate_quotes, normalize, quote_found
 
 TEXT = (
     "Минфин США ввёл новые санкции против трёх банков — решение вступит в силу 1 ноября. "
@@ -80,6 +80,51 @@ def test_annotate_marks_and_share():
     assert item["numbers"][0]["quote_ok"] is True
     # 3 of 4 quotes found; the claim without a quote is not counted
     assert share == pytest.approx(0.75)
+
+
+def test_annotate_short_claim_quote_not_ok():
+    item = {"claims": [{"id": "c1", "kind": "fact", "quote": "в"}]}
+    assert annotate_quotes(item, TEXT) == 0.0
+    assert item["claims"][0]["quote_ok"] is False
+
+
+def test_annotate_short_event_quote_not_ok():
+    item = {"events": [{"who": "Минфин", "quote": "санкции"}]}
+    assert annotate_quotes(item, TEXT) == 0.0
+    assert item["events"][0]["quote_ok"] is False
+
+
+def test_annotate_quote_of_min_length_ok():
+    quote = "новые санкции"[:MIN_QUOTE_LENGTH]
+    assert len(normalize(quote)) == MIN_QUOTE_LENGTH
+    item = {
+        "claims": [{"id": "c1", "kind": "fact", "quote": quote}],
+        "events": [{"who": "x", "quote": quote}],
+    }
+    assert annotate_quotes(item, TEXT) == 1.0
+    assert item["claims"][0]["quote_ok"] is True
+    assert item["events"][0]["quote_ok"] is True
+
+
+def test_annotate_quote_just_below_min_length_not_ok():
+    quote = "новые санкции"[: MIN_QUOTE_LENGTH - 1]
+    item = {"claims": [{"id": "c1", "kind": "fact", "quote": quote}]}
+    annotate_quotes(item, TEXT)
+    assert item["claims"][0]["quote_ok"] is False
+
+
+def test_annotate_length_counted_after_normalize():
+    # spaces collapse: 13 raw chars, 11 normalized
+    item = {"claims": [{"id": "c1", "kind": "fact", "quote": "новые   санкц"}]}
+    annotate_quotes(item, TEXT)
+    assert len(normalize("новые   санкц")) == 11
+    assert item["claims"][0]["quote_ok"] is False
+
+
+def test_annotate_short_number_quote_ok():
+    item = {"numbers": [{"metric": "ставка", "value": 2.0, "quote": "2%"}]}
+    assert annotate_quotes(item, "Инфляция составила 2% в годовом выражении.") == 1.0
+    assert item["numbers"][0]["quote_ok"] is True
 
 
 def test_annotate_all_found():

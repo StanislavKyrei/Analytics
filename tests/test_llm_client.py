@@ -24,7 +24,9 @@ OFF_PEAK = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
 PEAK = datetime(2026, 11, 10, 2, 0, tzinfo=UTC)
 
 
-def make_response(content='{"a": 1}', prompt=1000, cached=400, completion=200, reasoning=0):
+def make_response(
+    content='{"a": 1}', prompt=1000, cached=400, completion=200, reasoning=0, finish_reason="stop"
+):
     usage = SimpleNamespace(
         prompt_tokens=prompt,
         completion_tokens=completion,
@@ -32,7 +34,8 @@ def make_response(content='{"a": 1}', prompt=1000, cached=400, completion=200, r
         completion_tokens_details=SimpleNamespace(reasoning_tokens=reasoning),
     )
     message = SimpleNamespace(content=content)
-    return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=usage)
+    choice = SimpleNamespace(message=message, finish_reason=finish_reason)
+    return SimpleNamespace(choices=[choice], usage=usage)
 
 
 class FakeClient:
@@ -100,6 +103,49 @@ def test_thinking_enabled_explicitly(db):
     client = FakeClient(make_response())
     run(db, client, thinking=True)
     assert client.calls[0]["extra_body"] == {"thinking": {"type": "enabled"}}
+
+
+@pytest.mark.parametrize(
+    ("purpose", "expected"),
+    [
+        ("extraction", 16000),
+        ("extraction_trial", 16000),
+        ("draft", 4000),
+        ("metric_trial", 4000),
+        ("ping", 50),
+        ("something_new", 8000),
+    ],
+)
+def test_max_tokens_by_purpose(db, purpose, expected):
+    client = FakeClient(make_response())
+    run(db, client, purpose=purpose)
+    assert client.calls[0]["max_tokens"] == expected
+
+
+def test_explicit_max_tokens_wins(db):
+    client = FakeClient(make_response())
+    run(db, client, purpose="extraction", max_tokens=123)
+    assert client.calls[0]["max_tokens"] == 123
+
+
+def test_truncated_answer_is_bad_response_with_cost(db):
+    client = FakeClient(make_response(content='{"a": ', finish_reason="length"))
+    with pytest.raises(LLMBadResponse, match="max_tokens"):
+        run(db, client, purpose="extraction")
+    (row,) = usage_rows(db)
+    expected = (600 * 0.15 + 400 * 0.003 + 200 * 0.60) / 1_000_000
+    assert row.ok is False
+    assert row.error == "truncated by max_tokens"
+    assert row.cost_usd == pytest.approx(expected)
+    assert row.output_tokens == 200
+
+
+def test_truncated_valid_json_is_still_bad_response(db):
+    client = FakeClient(make_response(content='{"a": 1}', finish_reason="length"))
+    with pytest.raises(LLMBadResponse, match="обрезан"):
+        run(db, client)
+    (row,) = usage_rows(db)
+    assert row.ok is False
 
 
 def test_text_mode_has_no_response_format(db):

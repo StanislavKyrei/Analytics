@@ -32,7 +32,7 @@ from core.drafts import (
 )
 from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMResult
 from core.llm_gateway.stats import estimate_cost
-from core.prompts import DEFAULT_PROMPTS_DIR, active_prompt, sync_prompt_files
+from core.prompts import DEFAULT_PROMPTS_DIR, list_versions, sync_prompt_files
 from core.telegram_setup import create_bot, create_target
 
 NOW = datetime(2026, 11, 2, 8, 0, tzinfo=UTC)
@@ -327,17 +327,84 @@ def test_several_drafts_per_story_are_allowed(ready):
 
 
 def test_parse_text():
-    assert parse_text({"text": " a "}) == "a"
+    assert parse_text({"text": " a "}, set()) == "a"
     with pytest.raises(ValueError):
-        parse_text("a")
+        parse_text("a", set())
+
+
+def test_generate_draft_text_accepts_link_from_input(ready):
+    _, post, digest = _setup(ready)
+    llm = FakeLLM({"text": f"Подробнее: {post.url}."})
+
+    text = generate_draft_text(ready, digest, "s-one", llm=llm)
+
+    assert text == f"Подробнее: {post.url}."
+    assert len(llm.calls) == 1
+
+
+def test_generate_draft_text_accepts_tme_link_without_scheme(ready):
+    _, post, digest = _setup(ready)
+    bare = post.url.removeprefix("https://")
+    llm = FakeLLM({"text": f"Источник ({bare})"})
+
+    text = generate_draft_text(ready, digest, "s-one", llm=llm)
+
+    assert bare in text
+    assert len(llm.calls) == 1
+
+
+def test_generate_draft_text_foreign_link_twice_fails(ready):
+    _, _, digest = _setup(ready)
+    llm = FakeLLM(
+        {"text": "Смотри https://evil.example/x"}, {"text": "Или evil: https://evil.example"}
+    )
+
+    with pytest.raises(DraftFailed) as info:
+        generate_draft_text(ready, digest, "s-one", llm=llm)
+
+    assert "ссылка не из постов сюжета" in str(info.value)
+    assert len(llm.calls) == 2
+
+
+def test_generate_draft_text_foreign_link_then_good_text_retries(ready):
+    _, post, digest = _setup(ready)
+    llm = FakeLLM({"text": "https://evil.example"}, {"text": f"Ок {post.url}"})
+
+    assert generate_draft_text(ready, digest, "s-one", llm=llm) == f"Ок {post.url}"
+    assert len(llm.calls) == 2
+
+
+def test_generate_draft_text_foreign_tme_link_fails(ready):
+    _, post, digest = _setup(ready)
+    other = "t.me/other/99"
+    llm = FakeLLM({"text": f"См. {other}"}, {"text": f"И {post.url}, и {other}"})
+
+    with pytest.raises(DraftFailed):
+        generate_draft_text(ready, digest, "s-one", llm=llm)
+
+
+def test_parse_text_links_rules():
+    allowed = {"https://t.me/x/1"}
+    # trailing punctuation does not matter
+    for tail in ".,;:!?)»\"'":
+        assert parse_text({"text": f"См. https://t.me/x/1{tail}"}, allowed)
+    assert parse_text({"text": "(t.me/x/1)."}, allowed)
+    assert parse_text({"text": "без ссылок, версия 1.5 и т.д."}, allowed)
+    with pytest.raises(ValueError, match="ссылка не из постов сюжета: https://evil.example"):
+        parse_text({"text": "Тут https://evil.example."}, allowed)
+    with pytest.raises(ValueError):
+        parse_text({"text": "http://t.me/x/1"}, allowed)
+    with pytest.raises(ValueError):
+        parse_text({"text": "t.me/x/2"}, allowed)
+    with pytest.raises(ValueError):
+        parse_text({"text": "https://t.me/x/1"}, set())
 
 
 def test_real_draft_prompt_is_loaded_and_has_the_contract(db):
     inserted = sync_prompt_files(db, DEFAULT_PROMPTS_DIR)
 
     assert ("draft", 1) in inserted
-    prompt = active_prompt(db, "draft")
-    assert prompt.version == 1
+    prompt = next(p for p in list_versions(db, "draft") if p.version == 1)
     text = prompt.text
     assert "только JSON" in text and '{"text": "' in text
     assert "4000" in text and "(заполнить в админке)" in text and "Как я пишу" in text

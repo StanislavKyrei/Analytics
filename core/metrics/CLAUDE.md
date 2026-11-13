@@ -24,7 +24,8 @@
 - `aggregate.py` — только текущая версия, месяцы по дате поста в UTC; `text` не агрегируется (`chartable`). Значения неверной формы молча пропускаются, `list` ограничен `LIST_TOP`.
 
 ## Ловушки
-- `LLMBadResponse` (нет объекта `values`) в `metric_runs_step` ловится общим `except LLMError`: шаг кончается, заявка остаётся `running`, курсор не двигается, на следующем тике та же пачка уходит снова — платный повтор без счётчика попыток (см. «Шлюз LLM» в `docs/ARCHITECTURE.md`).
+- `LLMBadResponse` (нет объекта `values`, не JSON, ответ обрезан по max_tokens) в `metric_runs_step` обрабатывается внутри `call`: одна немедленная повторная попытка той же пачки (или части при делении), второй негодный ответ — пачка пропускается как отвергнутый пост: курсор вперёд, `done` растёт, значений нет, `log.warning`. Пропущенная пачка повторно не уходит (пост не получит значение этой метрики до новой заявки). Остальные `LLMError` по-прежнему кончают шаг, заявка остаётся `running`.
+- `build_user` в `only.py` — тот же формат, что в извлечении: инструкция + JSON `{"posts": [{"id", "date", "text"}]}` (`core/extraction/CLAUDE.md`); префикс и хеш от него не зависят.
 - `build_prefix` в `only.py` — не то же самое, что `core/extraction/build.py:build_prefix` (другая сигнатура, префикс метрики, не извлечения).
 - Пробный прогон (`metric_trial`, приоритет `daily`) показывает таблицу и в базу не пишет; пересчёт (`metric_run`) идёт с приоритетом `backfill`.
 - `done` в `metric_runs` — отправлено постов, а не сохранено значений: сохранённые считает `values_saved`. `total` — снимок на момент `create_run`.
@@ -32,7 +33,7 @@
 - Версия метрики сменилась во время пересчёта — заявку надо создавать заново: `count_pending` и `_remaining_posts` смотрят значения конкретной версии.
 
 ## Как проверить
-- `tests/test_metric_types.py`, `tests/test_metric_store.py`, `tests/test_metric_only.py`, `tests/test_metric_aggregate.py` (включая страницы канала и метрики в `web`); `tests/test_metric_runs.py` — 31 тест, искать `grep -n "def test_" tests/test_metric_runs.py`, целиком не читать. Команды — в корневом `CLAUDE.md`, «Команды».
+- `tests/test_metric_types.py`, `tests/test_metric_store.py`, `tests/test_metric_only.py`, `tests/test_metric_aggregate.py` (включая страницы канала и метрики в `web`); `tests/test_metric_runs.py` — 34 теста, искать `grep -n "def test_" tests/test_metric_runs.py`, целиком не читать. Команды — в корневом `CLAUDE.md`, «Команды».
 - DeepSeek в тестах — только подставной `llm`.
 
 ## Связи

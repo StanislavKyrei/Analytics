@@ -255,7 +255,7 @@ def test_prompts_is_not_a_stub(client):
 
 # --- Trial run of an extraction version ---
 
-POST_RE = re.compile(r"=== Пост (\d+) \|")
+POST_RE = re.compile(r'\{"id": (\d+), "date"')  # posts go to the model as a JSON array
 
 
 class FakeLLM:

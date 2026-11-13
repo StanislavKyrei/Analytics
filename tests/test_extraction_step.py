@@ -22,7 +22,7 @@ from worker import main as worker_main
 
 LONG = "Министр сообщил, что поставки нефти в регионе вырастут на пять процентов."
 BASE = datetime(2026, 11, 1, tzinfo=UTC)
-_POST_RE = re.compile(r"=== Пост (\d+) \|")
+_POST_RE = re.compile(r'\{"id": (\d+), "date"')  # posts go to the model as a JSON array
 
 
 class FakeLLM:

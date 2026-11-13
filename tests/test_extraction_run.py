@@ -115,7 +115,7 @@ def test_extract_posts_builds_batch_without_saving(db):
     assert call["purpose"] == "extraction" and call["priority"] == "daily"
     assert call["items"] == 2
     assert call["system"] == batch.prefix == build_prefix(PROMPT.text, "")
-    assert f"=== Пост {posts[0].id} |" in call["user"]
+    assert f'{{"id": {posts[0].id}, "date"' in call["user"]
     assert batch.snapshot_hash == prefix_hash(batch.prefix)
     assert batch.model == "fake-model"
     assert batch.cost_usd == pytest.approx(0.01)
@@ -290,9 +290,9 @@ def test_missing_post_is_asked_again_in_a_separate_batch(db):
     assert len(llm.calls) == 2
     assert llm.calls[0]["items"] == 3
     assert llm.calls[1]["items"] == 2
-    assert f"=== Пост {posts[0].id} |" not in llm.calls[1]["user"]
-    assert f"=== Пост {posts[1].id} |" in llm.calls[1]["user"]
-    assert f"=== Пост {posts[2].id} |" in llm.calls[1]["user"]
+    assert f'{{"id": {posts[0].id}, "date"' not in llm.calls[1]["user"]
+    assert f'{{"id": {posts[1].id}, "date"' in llm.calls[1]["user"]
+    assert f'{{"id": {posts[2].id}, "date"' in llm.calls[1]["user"]
     assert batch.failed == {}
     assert batch.cost_usd == pytest.approx(0.02)  # both calls are counted
     # items follow the order of the posts, not of the answers

@@ -18,8 +18,18 @@ from core.config import Settings, get_settings
 
 READER_ROLE = "mcp_reader"
 _DERIVE_LABEL = b"geo-analytics/mcp_reader"
-# Tables holding encrypted secrets; the role must never read them (REVOKE on every run).
-SECRET_TABLES = ("tg_accounts", "tg_bots")
+# The only tables the role may read: those queried by mcp_server/queries.py (directly or via
+# core.forecasts / core.metrics.aggregate). Everything else (secrets, settings, llm_usage,
+# prompts, alembic_version, ...) stays closed. A new table for MCP must be added here.
+READER_TABLES = (
+    "channels",
+    "posts",
+    "extractions",
+    "forecasts",
+    "metrics",
+    "metric_values",
+    "digests",
+)
 
 
 def reader_password(settings: Settings) -> str:
@@ -45,11 +55,12 @@ def reader_url(settings: Settings) -> URL:
 
 
 def ensure_reader_role(conn: psycopg.Connection, role: str, password: str) -> None:
-    """Create the read-only role or update its password; grant SELECT on everything.
+    """Create the read-only role or update its password; grant SELECT on `READER_TABLES` only.
 
-    Idempotent. Grants cover existing tables and, via default privileges, tables created
-    later by the current user (so new migrations need no extra step). Afterwards SELECT is
-    revoked on `SECRET_TABLES` (those that exist), on every call. Commits on success.
+    Idempotent. First all table privileges of the role are revoked (existing tables and the
+    default privileges for future ones, which older versions granted), then SELECT is granted
+    on each existing table of `READER_TABLES`. Tables created later stay closed until the next
+    call. Commits on success.
     """
     if not password:
         raise ValueError("password must not be empty")
@@ -62,18 +73,16 @@ def ensure_reader_role(conn: psycopg.Connection, role: str, password: str) -> No
     for statement in (
         "GRANT CONNECT ON DATABASE {db} TO {role}",
         "GRANT USAGE ON SCHEMA public TO {role}",
-        "GRANT SELECT ON ALL TABLES IN SCHEMA public TO {role}",
-        "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO {role}",
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM {role}",
+        "REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {role}",
     ):
         conn.execute(
             sql.SQL(statement).format(db=sql.Identifier(db_name), role=role_id),
         )
-    # Tables with encrypted Telegram secrets stay closed although everything else is open.
-    for table in SECRET_TABLES:
-        qualified = f"public.{table}"
-        if conn.execute("SELECT to_regclass(%s)", (qualified,)).fetchone()[0] is not None:
+    for table in READER_TABLES:
+        if conn.execute("SELECT to_regclass(%s)", (f"public.{table}",)).fetchone()[0] is not None:
             conn.execute(
-                sql.SQL("REVOKE ALL ON {} FROM {}").format(sql.Identifier("public", table), role_id)
+                sql.SQL("GRANT SELECT ON {} TO {}").format(sql.Identifier("public", table), role_id)
             )
     conn.commit()
 

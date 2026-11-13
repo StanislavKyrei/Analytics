@@ -3,7 +3,7 @@
 {% block title %}Черновик — geo-analytics{% endblock %}
 {% block content %}
 {{ ui.page_header("Черновик: " ~ title, crumbs=[("Редакция", "/drafts")]) }}
-{{ ui.steps([("draft", "Черновик"), ("approved", "Одобрен"), ("published", "Опубликован")], draft.status) }}
+{{ ui.steps([("draft", "Черновик"), ("approved", "Одобрен"), ("published", "Опубликован")], "approved" if draft.status == "publishing" else draft.status) }}
 <p class="meta">{{ ui.status_badge(draft.status, status_label) }}
   создан: {{ draft.created_at|local_dt }} · изменён: {{ draft.updated_at|local_dt }}
   · <a href="/digests/{{ draft.digest_id }}">сводка</a></p>
@@ -18,6 +18,33 @@
   <div class="card-body">
     <p>Опубликовано в канал «{{ target_label }}», номер сообщения: <b>{{ draft.published_msg_id }}</b>. Текст нельзя изменить.</p>
     <div class="text">{{ draft.text }}</div>
+  </div>
+</section>
+{% elif draft.status == "publishing" %}
+<div class="banner warn">Статус публикации неизвестен: проверьте канал{% if draft.target_id %} «{{ target_label }}»{% endif %}. Отправка могла пройти, а запись о ней — не сохраниться. Текст нельзя изменить.</div>
+<section class="card">
+  <div class="card-header">
+    <h2>Публикуется</h2>
+    {{ ui.status_badge(draft.status, status_label) }}
+  </div>
+  <div class="card-body">
+    <div class="text">{{ draft.text }}</div>
+    <div class="actions-row">
+      <form class="inline" method="post" action="/drafts/{{ draft.id }}/mark-published"
+            hx-post="/drafts/{{ draft.id }}/mark-published" hx-target="#action-result" hx-swap="innerHTML"
+            hx-disabled-elt="find button"
+            hx-confirm="Сообщение есть в канале? Черновик будет отмечен опубликованным (номер сообщения останется неизвестным).">
+        <button type="submit" class="primary">Отметить опубликованным</button>
+      </form>
+      <form class="inline" method="post" action="/drafts/{{ draft.id }}/back-to-approved"
+            hx-post="/drafts/{{ draft.id }}/back-to-approved" hx-target="#action-result" hx-swap="innerHTML"
+            hx-disabled-elt="find button"
+            hx-confirm="Сообщения в канале нет? Черновик вернётся в одобренные, его можно будет опубликовать снова.">
+        <button type="submit">Вернуть в одобренные</button>
+      </form>
+    </div>
+    <p class="hint">Откройте канал и найдите пост: есть — «Отметить опубликованным», нет — «Вернуть в одобренные».</p>
+    <div id="action-result"></div>
   </div>
 </section>
 {% else %}

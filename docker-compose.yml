@@ -67,7 +67,11 @@ services:
     build: .
     profiles: ["tools"]
     command: python -m mcp_server
-    env_file: .env
+    # No env_file: the container must not see the owner password or other secrets.
+    environment:
+      DATABASE_URL: postgresql+psycopg://mcp_reader@db:5432/${POSTGRES_DB}
+      MCP_DB_PASSWORD: ${MCP_DB_PASSWORD:-}
+      APP_TZ: ${APP_TZ:-Asia/Tbilisi}
     stdin_open: true
     depends_on:
       - db

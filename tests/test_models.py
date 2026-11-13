@@ -6,6 +6,7 @@ from sqlalchemy import create_engine, func, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 
 from core.db.models import (
+    DRAFT_STATUSES,
     Channel,
     Digest,
     Draft,
@@ -809,6 +810,51 @@ def test_migration_0013_adds_cursor_columns_and_downgrades_to_0012():
         command.upgrade(config, "head")
         assert "values_saved" in {c["name"] for c in inspect(engine).get_columns("metric_runs")}
         engine.dispose()
+
+
+def test_migration_0015_adds_publishing_status_and_downgrades_to_0014():
+    insert = text(
+        "INSERT INTO drafts (digest_id, story_key, text, status) "
+        "SELECT id, :key, 't', :status FROM digests LIMIT 1"
+    )
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0014")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO digests (period_from, period_to, content) "
+                    "VALUES (now(), now(), '{}'::jsonb)"
+                )
+            )
+        # old check: no `publishing`
+        with pytest.raises(IntegrityError), engine.begin() as conn:
+            conn.execute(insert, {"key": "a", "status": "publishing"})
+
+        command.upgrade(config, "0015")
+        with engine.begin() as conn:
+            conn.execute(insert, {"key": "a", "status": "publishing"})
+            conn.execute(insert, {"key": "b", "status": "approved"})
+        with pytest.raises(IntegrityError), engine.begin() as conn:
+            conn.execute(insert, {"key": "c", "status": "weird"})
+
+        # downgrade keeps the data: `publishing` becomes `approved`, the old check returns
+        command.downgrade(config, "0014")
+        with engine.connect() as conn:
+            rows = dict(conn.execute(text("SELECT story_key, status FROM drafts")).all())
+        assert rows == {"a": "approved", "b": "approved"}
+        with pytest.raises(IntegrityError), engine.begin() as conn:
+            conn.execute(insert, {"key": "d", "status": "publishing"})
+
+        command.upgrade(config, "head")
+        with engine.begin() as conn:
+            conn.execute(insert, {"key": "e", "status": "publishing"})
+        engine.dispose()
+
+
+def test_draft_statuses_include_publishing():
+    assert DRAFT_STATUSES == ("draft", "approved", "publishing", "published")
 
 
 def test_metric_run_status_check(db):

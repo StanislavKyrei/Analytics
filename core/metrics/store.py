@@ -17,6 +17,9 @@ from core.metrics.types import applies, validate_applies_to, validate_params, va
 logger = logging.getLogger(__name__)
 
 CODE_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
+# Upper bounds (characters, after strip) for the metric texts typed in the admin.
+METRIC_NAME_MAX = 200
+METRIC_INSTRUCTION_MAX = 4000
 # Changing any of these creates a new metric version (old values stay under the old one).
 VERSIONED_FIELDS = ("instruction", "type", "params")
 PLAIN_FIELDS = ("name", "group_name", "applies_to")
@@ -25,6 +28,13 @@ PLAIN_FIELDS = ("name", "group_name", "applies_to")
 def _check_status(status: str) -> None:
     if status not in METRIC_STATUSES:
         raise ValueError(f"Неизвестный статус метрики: {status!r}")
+
+
+def _check_lengths(name: str, instruction: str) -> None:
+    if len(name.strip()) > METRIC_NAME_MAX:
+        raise ValueError(f"Название метрики не длиннее {METRIC_NAME_MAX} символов")
+    if len(instruction.strip()) > METRIC_INSTRUCTION_MAX:
+        raise ValueError(f"Инструкция метрики не длиннее {METRIC_INSTRUCTION_MAX} символов")
 
 
 def create_metric(
@@ -48,6 +58,7 @@ def create_metric(
         raise ValueError("Название метрики не может быть пустым")
     if not instruction or not instruction.strip():
         raise ValueError("Инструкция метрики не может быть пустой")
+    _check_lengths(name, instruction)
     _check_status(status)
     clean_params = validate_params(type, params)
     clean_applies = validate_applies_to(applies_to if applies_to is not None else {"all": True})
@@ -88,6 +99,8 @@ def update_metric(session: Session, metric: Metric, **fields: Any) -> Metric:
     if not new_instruction or not new_instruction.strip():
         raise ValueError("Инструкция метрики не может быть пустой")
     new_instruction = new_instruction.strip()
+    if len(new_instruction) > METRIC_INSTRUCTION_MAX:
+        raise ValueError(f"Инструкция метрики не длиннее {METRIC_INSTRUCTION_MAX} символов")
     # Params are re-validated whenever type or params are touched (type may need other params).
     if "type" in fields or "params" in fields:
         new_params = validate_params(new_type, fields.get("params", metric.params))
@@ -99,6 +112,8 @@ def update_metric(session: Session, metric: Metric, **fields: Any) -> Metric:
         new_name = (fields["name"] or "").strip()
         if not new_name:
             raise ValueError("Название метрики не может быть пустым")
+        if len(new_name) > METRIC_NAME_MAX:
+            raise ValueError(f"Название метрики не длиннее {METRIC_NAME_MAX} символов")
     new_group = metric.group_name
     if "group_name" in fields:
         new_group = (fields["group_name"] or "").strip() or None

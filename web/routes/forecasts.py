@@ -4,7 +4,7 @@ from html import escape
 from typing import Annotated
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Form, HTTPException, Request
+from fastapi import APIRouter, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -73,7 +73,7 @@ def forecasts_index(
     request: Request,
     session: SessionDep,
     tab: str = DEFAULT_TAB,
-    page: int = 1,
+    page: Annotated[int, Query(ge=1, le=10_000)] = 1,
     channel_id: str | None = None,
     status: str | None = None,
 ):

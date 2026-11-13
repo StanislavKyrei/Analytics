@@ -8,7 +8,7 @@
 
 ## Инварианты
 - Схема меняется только миграцией. Миграции применяются при старте web (`alembic upgrade head` в `docker-compose.yml`, сервис `web`); вручную — команда «Команды» в корневом `CLAUDE.md`.
-- Новая миграция — отдельный файл `versions/NNNN_<что>.py`, где `NNNN` — следующий после последнего в `versions/` (сейчас последний `0014_telegram_setup.py`). `revision = "NNNN"`, `down_revision` — `revision` предыдущего: цепочка без ветвлений. Образец — самый новый файл (шапка `Revision ID` / `Revises` / `Create Date`, `upgrade`, `downgrade`).
+- Новая миграция — отдельный файл `versions/NNNN_<что>.py`, где `NNNN` — следующий после последнего в `versions/` (сейчас последний `0015_draft_publishing.py`). `revision = "NNNN"`, `down_revision` — `revision` предыдущего: цепочка без ветвлений. Образец — самый новый файл (шапка `Revision ID` / `Revises` / `Create Date`, `upgrade`, `downgrade`).
 - `downgrade` есть всегда и обратен `upgrade`; на миграции в `tests/test_models.py` есть тесты `test_migration_NNNN_…downgrades_to_…` (`upgrade` до прошлой версии, данные, `upgrade`, `downgrade`, снова `head`). Данные при откате не теряют молча: `0009` переводит `review` в `rejected`, `0004` удаляет только свои ключи настроек.
 - Модель в `models.py` правят в той же подзадаче, что и миграцию. Расхождение моделей и миграций тесты сами не ловят: схему они строят из миграций, а не из моделей.
 - Время — `DateTime(timezone=True)`, в базе UTC; показ в Asia/Tbilisi (`app_tz` в `core/config.py`) — задача слоя отображения, не этого пакета. `created_at` — `server_default=func.now()`.
@@ -34,13 +34,13 @@
 - Частичные индексы и `ix_posts_search` (GIN) живут только в миграциях: `Base.metadata.create_all` их не создаст. Тесты поднимают схему через `alembic upgrade head` (`tests/conftest.py`, `tests/dbutil.py`).
 - `posts.search` — вычисляемый tsvector (`SEARCH_EXPR`, русский + английский), `persisted`. Его не пишут, и в `INSERT` его нет.
 - Допустимые значения статусов записаны дважды: в константах `models.py` и в тексте `CHECK` миграции. Новый статус — это миграция, которая пересоздаёт `ck_*` (образец — `0009_channel_review.py`), плюс правка константы. Забыть одно из двух мест легко.
-- Права `mcp_reader` на новые таблицы выдаёт `ALTER DEFAULT PRIVILEGES` в `mcp_server/db_role.py`; `GRANT` в миграции не нужен. Исключение — таблицы с секретами (`SECRET_TABLES` в том же файле: `tg_accounts`, `tg_bots`): `SELECT` у них отзывается через `REVOKE` при каждом старте `web`; новую такую таблицу добавить в `SECRET_TABLES`.
+- `mcp_reader` читает только таблицы из `READER_TABLES` в `mcp_server/db_role.py` (права выдаются при каждом старте `web`, `GRANT` в миграции не нужен). Новая таблица для MCP по умолчанию закрыта; если она нужна MCP-запросам — добавить её в `READER_TABLES` и перезапустить `web`. Таблицы с секретами в список не добавлять.
 
 ## Как проверить
 - Тесты: `tests/test_models.py` (ограничения, индексы, откаты миграций), `tests/test_settings_store.py`. Команды — в корневом `CLAUDE.md`, «Команды». Фикстуры базы (`db`, `migrated_db_url`, `temp_database`) — `tests/CLAUDE.md`.
 - Новая таблица или колонка: тест умолчаний, тест каждого `CHECK` / уникального ограничения, тест отката по образцу `test_migration_0013_adds_cursor_columns_and_downgrades_to_0012`.
 
 ## Связи
-- `docs/ARCHITECTURE.md`, «Миграции» (таблица 0001–0014), «Настройки (таблица settings)», «Статусы каналов и постов».
+- `docs/ARCHITECTURE.md`, «Миграции» (таблица 0001–0015), «Настройки (таблица settings)», «Статусы каналов и постов».
 - `mcp_server/db_role.py` — роль только на чтение поверх этих таблиц.
 - Запись и upsert по этим индексам делают `core/collector/`, `core/extraction/`, `core/metrics/`, `core/digest/`.

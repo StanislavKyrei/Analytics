@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
+from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
 from core.db.models import Digest, Post, Prompt
@@ -27,6 +30,50 @@ logger = logging.getLogger(__name__)
 
 # One call and one retry after an unusable answer.
 MAX_ATTEMPTS = 2
+
+# A story key goes into a URL path and a draft link: lowercase latin, digits, hyphens.
+STORY_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+
+# Advisory lock key (PostgreSQL, session-level): one digest build at a time, worker or web.
+DIGEST_LOCK_KEY = 7_303_001
+
+
+@contextmanager
+def digest_lock(session: Session) -> Iterator[bool]:
+    """Hold the digest-build lock for the block; yields False when someone else holds it.
+
+    A session-level `pg_try_advisory_lock` lives on one connection, so it is taken and released
+    on a connection of its own: for an Engine bind a separate `connect()` for the whole block
+    (the session's pooled connection is committed and returned in the middle of a build); for a
+    Connection bind (tests) that connection itself. The lock must cover `build_digest` and the
+    caller's `session.commit()`, otherwise the next builder would still see the posts without
+    `digest_id`. The lock is released and the own connection closed even on an exception.
+    """
+    bind = session.get_bind()
+    own = None if isinstance(bind, Connection) else bind.connect()
+    connection = bind if own is None else own
+    got = False
+    try:
+        got = bool(
+            connection.execute(
+                text("SELECT pg_try_advisory_lock(:key)"), {"key": DIGEST_LOCK_KEY}
+            ).scalar()
+        )
+        yield got
+    finally:
+        try:
+            if got:
+                connection.execute(
+                    text("SELECT pg_advisory_unlock(:key)"), {"key": DIGEST_LOCK_KEY}
+                )
+        except Exception:
+            # A dead connection loses its session-level lock; do not let the pool reuse it.
+            if own is not None:
+                own.invalidate()
+            logger.warning("digest lock: unlock failed", exc_info=True)
+        finally:
+            if own is not None:
+                own.close()
 
 
 class DigestSchemaError(ValueError):
@@ -82,19 +129,55 @@ def estimate_input_posts(session: Session, now: datetime) -> int:
     return len(collect_input(session, now)[0]["posts"])
 
 
-def clean_stories(response: DigestResponse, digest_input: dict[str, Any]) -> list[dict[str, Any]]:
-    """Keep only what the input backs, then sort the stories.
+def _free_key(base: str, taken: set[str]) -> str:
+    """`base`, else `base-2`, `base-3`, ... (cut to fit STORY_KEY_RE): the first one not taken."""
+    n = 1
+    while True:
+        suffix = "" if n == 1 else f"-{n}"
+        candidate = base[: 63 - len(suffix)] + suffix
+        if candidate not in taken and STORY_KEY_RE.fullmatch(candidate):
+            return candidate
+        n += 1
 
-    A position keeps the post ids that are in the input (foreign ones are removed); a position
-    without such posts or with a channel that is not in the input is removed; a story without
-    positions is removed. Order: more distinct channels first, then the newest post of the
-    story (dates from the input), then the key.
+
+def _unique_keys(keys: list[tuple[int, str]]) -> list[str]:
+    """Safe unique keys for stories given as (1-based number in the answer, model key).
+
+    A valid key stays; a repeated one becomes `<key>-2`, `<key>-3`; an invalid one becomes
+    `story-<N>`. A replacement never takes a key that another story keeps.
+    """
+    taken = {key for _, key in keys if STORY_KEY_RE.fullmatch(key)}
+    seen: set[str] = set()
+    result: list[str] = []
+    for number, key in keys:
+        valid = STORY_KEY_RE.fullmatch(key) is not None
+        if valid and key not in seen:
+            seen.add(key)
+            result.append(key)
+            continue
+        new_key = _free_key(key if valid else f"story-{number}", taken)
+        taken.add(new_key)
+        result.append(new_key)
+        logger.warning("digest: story key %r replaced with %r", key, new_key)
+    return result
+
+
+def clean_stories(response: DigestResponse, digest_input: dict[str, Any]) -> list[dict[str, Any]]:
+    """Keep only what the input backs, fix the story keys, then sort the stories.
+
+    A position keeps the post ids that are in the input and belong to the position's channel
+    (foreign ones are removed); a position without such posts or with a channel that is not in
+    the input is removed; a story without positions is removed. A story key that does not match
+    `STORY_KEY_RE` becomes `story-<N>`, a repeated key gets `-2`, `-3` (`continues` is not
+    touched). Order: more distinct channels first, then the newest post of the story (dates
+    from the input), then the key.
     """
     post_dates = {p["id"]: datetime.fromisoformat(p["date"]) for p in digest_input["posts"]}
+    post_channels = {p["id"]: int(p["channel_id"]) for p in digest_input["posts"]}
     channel_ids = {int(c) for c in digest_input["channels"]}
 
-    cleaned: list[tuple[tuple[int, float, str], dict[str, Any]]] = []
-    for story in response.stories:
+    kept_stories: list[tuple[int, Story]] = []
+    for number, story in enumerate(response.stories, start=1):
         positions = []
         for position in story.positions:
             if position.channel_id not in channel_ids:
@@ -104,7 +187,11 @@ def clean_stories(response: DigestResponse, digest_input: dict[str, Any]) -> lis
                     position.channel_id,
                 )
                 continue
-            post_ids = [pid for pid in dict.fromkeys(position.post_ids) if pid in post_dates]
+            post_ids = [
+                pid
+                for pid in dict.fromkeys(position.post_ids)
+                if post_channels.get(pid) == position.channel_id
+            ]
             if len(post_ids) != len(set(position.post_ids)):
                 logger.warning("digest: story %s: foreign post ids dropped", story.key)
             if not post_ids:
@@ -113,12 +200,15 @@ def clean_stories(response: DigestResponse, digest_input: dict[str, Any]) -> lis
         if not positions:
             logger.warning("digest: story %s has no usable positions, dropped", story.key)
             continue
-        channels = {p.channel_id for p in positions}
-        newest = max(post_dates[pid] for p in positions for pid in p.post_ids)
-        kept = story.model_copy(update={"positions": positions})
-        cleaned.append(
-            ((-len(channels), -newest.timestamp(), story.key), kept.model_dump(mode="json"))
-        )
+        kept_stories.append((number, story.model_copy(update={"positions": positions})))
+
+    keys = _unique_keys([(number, story.key) for number, story in kept_stories])
+    cleaned: list[tuple[tuple[int, float, str], dict[str, Any]]] = []
+    for (_, story), key in zip(kept_stories, keys, strict=True):
+        kept = story.model_copy(update={"key": key})
+        channels = {p.channel_id for p in kept.positions}
+        newest = max(post_dates[pid] for p in kept.positions for pid in p.post_ids)
+        cleaned.append(((-len(channels), -newest.timestamp(), key), kept.model_dump(mode="json")))
     cleaned.sort(key=lambda item: item[0])
     return [story for _, story in cleaned]
 

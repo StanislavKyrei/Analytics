@@ -18,7 +18,7 @@ from core.db.models import LlmUsage
 from core.db.settings import get_setting
 from core.llm_gateway.errors import LLMAuthError, LLMBadResponse, LLMError, LLMRejected
 from core.llm_gateway.pricing import call_cost, check_budget, is_peak
-from core.llm_gateway.stats import month_spent
+from core.llm_gateway.stats import base_purpose, month_spent
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +31,19 @@ RETRYABLE = (
     openai.RateLimitError,
     openai.InternalServerError,
 )
+
+# Output limit per base purpose (`*_trial` share the limit of the real purpose); it caps
+# the cost of a runaway answer. A larger answer is cut and treated as a bad response.
+MAX_TOKENS: dict[str, int] = {
+    "extraction": 16000,
+    "metric_run": 4000,
+    "digest": 16000,
+    "draft": 4000,
+    "channel_quick": 2000,
+    "profile": 4000,
+    "ping": 50,
+}
+DEFAULT_MAX_TOKENS = 8000
 
 _DEFAULT_PRICES = {"input": 0.15, "input_cached": 0.003, "output": 0.60, "peak_multiplier": 2}
 
@@ -130,6 +143,7 @@ def call_llm(
     json_mode: bool = True,
     thinking: bool = False,
     items: int | None = None,
+    max_tokens: int | None = None,
     client: Any = None,
     now: datetime | None = None,
     sleep: Callable[[float], None] = time.sleep,
@@ -141,6 +155,8 @@ def call_llm(
     retries exhausted or other API error; a failed row is recorded), and its subclasses
     LLMRejected (HTTP 4xx except 401/403/429) and LLMAuthError (401/403); neither is retried.
     The thinking mode of the model is ON by default, so it is always set explicitly.
+    `max_tokens` defaults to MAX_TOKENS[base_purpose(purpose)] (else DEFAULT_MAX_TOKENS);
+    an answer cut by it (`finish_reason == "length"`) is recorded and raised as LLMBadResponse.
     """
     now = now or datetime.now(UTC)
     peak = is_peak(now, get_setting(session, "peak_hours_utc", [[1, 4], [6, 10]]))
@@ -162,6 +178,7 @@ def call_llm(
             {"role": "user", "content": user},
         ],
         "extra_body": {"thinking": {"type": "enabled" if thinking else "disabled"}},
+        "max_tokens": max_tokens or MAX_TOKENS.get(base_purpose(purpose), DEFAULT_MAX_TOKENS),
     }
     if json_mode:
         kwargs["response_format"] = {"type": "json_object"}
@@ -239,7 +256,10 @@ def call_llm(
 
     data: dict[str, Any] | None = None
     error: str | None = None
-    if not text.strip():
+    truncated = bool(choices) and getattr(choices[0], "finish_reason", None) == "length"
+    if truncated:
+        error = "truncated by max_tokens"
+    elif not text.strip():
         error = "empty response"
     elif json_mode:
         try:
@@ -254,6 +274,8 @@ def call_llm(
 
     # The call is paid in any case, so usage is recorded before a bad answer is raised.
     _record(session, tokens=tokens, cost=cost, ok=error is None, error=error, **record)
+    if truncated:
+        raise LLMBadResponse("Некорректный ответ модели: ответ обрезан по max_tokens")
     if error:
         raise LLMBadResponse(f"Некорректный ответ модели: {error}")
     return LLMResult(text=text, data=data, cost_usd=cost, usage=usage, model=DEFAULT_MODEL)

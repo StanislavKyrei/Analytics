@@ -5,19 +5,21 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace as NS
 
 import pytest
-from sqlalchemy import func, select
-from telethon.errors import UsernameInvalidError, UsernameNotOccupiedError
+from sqlalchemy import func, select, update
+from telethon.errors import FloodWaitError, UsernameInvalidError, UsernameNotOccupiedError
 
 from core.collector import worker_tasks
 from core.collector.telegram import TelegramCollector
 from core.collector.worker_tasks import (
     ERROR_NOT_AUTHORIZED,
     ERROR_SECRET_UNREADABLE,
+    backfill_step,
     poll_interval,
     resolve_step,
     run_tick,
 )
 from core.db.models import Channel, Post
+from core.db.settings import get_setting, set_setting
 from core.secrets_box import encrypt
 from core.telegram_setup import active_account, create_account, set_active_account
 from tests.test_telegram import FakeClient, msg
@@ -148,6 +150,29 @@ def test_backfill_stops_at_since_and_does_not_save_older_posts(db):
     assert ch.last_msg_id == 20
     ids = sorted(db.scalars(select(Post.tg_msg_id).where(Post.channel_id == ch.id)))
     assert ids == list(range(12, 21))
+
+
+def test_backfill_step_does_not_override_pause_set_during_batch(db):
+    # The admin pauses the channel after the step read it but before the batch ends:
+    # the row is changed in SQL, the loaded object still says 'backfill'.
+    channel = add_channel(db)
+    db.refresh(channel)
+    assert channel.status == "backfill"
+    db.execute(
+        update(Channel)
+        .where(Channel.id == channel.id)
+        .values(status="paused")
+        .execution_options(synchronize_session=False)
+    )
+    assert channel.status == "backfill"  # stale on purpose
+
+    collector = TelegramCollector(FakeClient([]), pause=0, sleep=_no_sleep)
+    finished = asyncio.run(backfill_step(db, collector, channel, now=NOW))
+    db.expire_all()
+
+    assert finished is True
+    assert channel.status == "paused"
+    assert channel.last_polled_at is None
 
 
 def test_poll_adds_new_posts_and_repeat_does_not_duplicate(db):
@@ -458,6 +483,134 @@ def test_whoami_failure_does_not_stop_the_tick(db, caplog):
     assert "secret-looking text" not in caplog.text
     db.refresh(env.account)
     assert env.account.me is None and env.account.last_check_at == NOW
+
+
+FLOOD_KEY = "telegram_flood_until"
+
+
+class FloodClient(FakeClient):
+    """get_messages raises a FloodWait of `seconds` until `seconds` is set to None."""
+
+    def __init__(self, messages, seconds=3600):
+        super().__init__(messages)
+        self.seconds = seconds
+
+    async def get_messages(self, *args, **kwargs):
+        if self.seconds is not None:
+            self.calls.append(("get_messages", "flood"))
+            raise FloodWaitError(request=None, capture=self.seconds)
+        return await super().get_messages(*args, **kwargs)
+
+
+def test_long_flood_wait_sets_the_key_and_stops_the_tick(db):
+    client = FloodClient(messages([1, 2]))
+    env = Env(db, client)
+    first = add_channel(db, tg_id=1, username="one")
+    second = add_channel(db, tg_id=2, username="two")
+
+    result = tick_result(db, env)
+    assert result == (0, 0, 0, 0, "flood_wait")
+    until = get_setting(db, FLOOD_KEY)
+    assert datetime.fromisoformat(until) == NOW + timedelta(seconds=3600 + 5)
+    requests = [c for c in client.calls if c[0] == "get_messages"]
+    assert len(requests) == 1  # the second channel was not tried
+    for channel in (first, second):
+        db.refresh(channel)
+        assert channel.status == "backfill" and channel.backfill_done == 0
+
+
+def test_flood_until_in_the_future_skips_telegram_without_connecting(db):
+    client = FloodClient(messages([1, 2]))
+    env = Env(db, client)
+    add_channel(db)
+    assert tick_result(db, env).telegram == "flood_wait"
+    assert env.connects == 1
+    calls = len(client.calls)
+
+    later = NOW + timedelta(minutes=30)
+    assert tick_result(db, env, later) == (0, 0, 0, 0, "flood_wait")
+    assert env.connects == 1  # no collector was created
+    assert len(client.calls) == calls  # and no request was made
+
+
+def test_work_resumes_after_the_flood_until_time(db):
+    client = FloodClient(messages([1, 2]))
+    env = Env(db, client)
+    channel = add_channel(db)
+    assert tick_result(db, env).telegram == "flood_wait"
+
+    client.seconds = None
+    after = NOW + timedelta(seconds=3600 + 6)
+    result = tick_result(db, env, after)
+    assert result == (0, 1, 0, 0, "ok")
+    assert env.connects == 2
+    db.refresh(channel)
+    assert channel.backfill_done == 2
+
+
+def test_short_flood_wait_is_waited_out_inside_the_tick(db):
+    client = FakeClient(messages([1, 2]), flood=[10])
+    env = Env(db, client)
+    add_channel(db)
+    result = tick_result(db, env)
+    assert result == (0, 1, 0, 0, "ok")
+    assert get_setting(db, FLOOD_KEY) is None
+
+
+@pytest.mark.parametrize("junk", ["not a date", 123, ["x"], "", None])
+def test_garbage_flood_key_is_ignored(db, junk):
+    set_setting(db, FLOOD_KEY, junk)
+    db.commit()
+    env = Env(db, FakeClient(messages([1, 2])))
+    add_channel(db)
+    assert tick_result(db, env) == (0, 1, 0, 0, "ok")
+
+
+def test_flood_until_without_timezone_is_read_as_utc(db):
+    set_setting(db, FLOOD_KEY, (NOW + timedelta(minutes=5)).replace(tzinfo=None).isoformat())
+    db.commit()
+    env = Env(db, FakeClient(messages([1, 2])))
+    add_channel(db)
+    assert tick_result(db, env).telegram == "flood_wait"
+    assert env.connects == 0
+
+
+def test_flood_until_is_checked_after_the_account_checks(db):
+    set_setting(db, FLOOD_KEY, (NOW + timedelta(hours=1)).isoformat())
+    db.commit()
+    env = Env(db, FakeClient([]), account=False)
+    assert tick_result(db, env).telegram == "no_account"
+
+
+def test_long_flood_wait_while_resolving_a_new_channel(db):
+    env = Env(db, FloodClient([]))
+    channel = add_channel(db, status="new")
+    assert tick_result(db, env) == (0, 0, 0, 0, "flood_wait")
+    db.refresh(channel)
+    assert channel.status == "new"
+    assert get_setting(db, FLOOD_KEY) is not None
+
+
+def test_long_flood_wait_while_polling(db):
+    env = Env(db, FloodClient([]))
+    channel = add_channel(db, status="active", last_msg_id=5)
+    assert tick_result(db, env) == (0, 0, 0, 0, "flood_wait")
+    db.refresh(channel)
+    assert channel.last_polled_at is None
+    assert get_setting(db, FLOOD_KEY) is not None
+
+
+def test_long_flood_wait_in_whoami_also_sets_the_key(db):
+    client = FakeClient(messages([1, 2]))
+
+    async def get_me():
+        raise FloodWaitError(request=None, capture=900)
+
+    client.get_me = get_me
+    env = Env(db, client)
+    add_channel(db)
+    assert tick_result(db, env).telegram == "flood_wait"
+    assert datetime.fromisoformat(get_setting(db, FLOOD_KEY)) == NOW + timedelta(seconds=905)
 
 
 class FailingEntityClient(FakeClient):

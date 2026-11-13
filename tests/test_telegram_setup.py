@@ -6,7 +6,7 @@ from sqlalchemy import select, text
 from core import secrets_box
 from core.bot import BotError
 from core.config import Settings
-from core.db.models import TgAccount, TgTarget
+from core.db.models import TgAccount, TgBot, TgTarget
 from core.secrets_box import SecretUnreadable, decrypt, encrypt
 from core.telegram_setup import (
     ClientParams,
@@ -250,6 +250,20 @@ def test_create_bot_encrypts_token_and_bot_token(db):
         create_bot(db, title="x", token=" ", username=None)
     with pytest.raises(SetupError):
         bot_token(db, 999999)
+
+
+@pytest.mark.parametrize("token", ["123:abc/../x", "abc", "123:abc?x=1", "123:", ":abc", "1 2:a"])
+def test_create_bot_rejects_bad_token_format(db, token):
+    with pytest.raises(SetupError) as info:
+        create_bot(db, title="x", token=token, username=None)
+    assert str(info.value) == "Токен бота должен иметь вид 123456:ABC…"
+    assert token not in str(info.value)
+    assert db.execute(select(TgBot.id)).first() is None
+
+
+def test_create_bot_accepts_valid_token_format(db):
+    bot = create_bot(db, title="x", token="123456:AA-b_c", username=None)
+    assert bot_token(db, bot.id) == "123456:AA-b_c"
 
 
 def test_delete_bot_in_use(db):

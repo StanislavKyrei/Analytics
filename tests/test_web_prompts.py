@@ -21,7 +21,7 @@ from core.db.models import (
     PromptSnapshot,
 )
 from core.llm_gateway import BudgetExceeded, LLMError, LLMRejected, LLMResult, PeakHoursDeferred
-from core.prompts import activate, create_version, save_snapshot
+from core.prompts import PROMPT_TEXT_MAX, activate, create_version, save_snapshot
 from web.app import app
 from web.deps import get_llm, get_session
 from web.routes.prompts import (
@@ -199,6 +199,14 @@ def test_create_version_rejects_empty_text(client, db):
     assert db.scalar(select(func.count()).select_from(Prompt)) == 0
 
 
+def test_create_version_too_long_text_is_400(client, db):
+    response = client.post("/prompts/extraction", data={"text": "я" * (PROMPT_TEXT_MAX + 1)})
+
+    assert response.status_code == 400
+    assert "не длиннее" in response.text
+    assert db.scalar(select(func.count()).select_from(Prompt)) == 0
+
+
 def test_create_version_unknown_kind_is_404(client, db):
     response = client.post("/prompts/nonsense", data={"text": "x"})
 
@@ -247,7 +255,7 @@ def test_prompts_is_not_a_stub(client):
 
 # --- Trial run of an extraction version ---
 
-POST_RE = re.compile(r"=== Пост (\d+) \|")
+POST_RE = re.compile(r'\{"id": (\d+), "date"')  # posts go to the model as a JSON array
 
 
 class FakeLLM:

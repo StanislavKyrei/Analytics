@@ -34,7 +34,7 @@ FORECAST_OUTCOMES = ("yes", "no", "void")
 METRIC_TYPES = ("number", "scale", "boolean", "choice", "text", "list")
 METRIC_STATUSES = ("draft", "active", "off")
 METRIC_RUN_STATUSES = ("pending", "running", "done", "stopped")
-DRAFT_STATUSES = ("draft", "approved", "published")
+DRAFT_STATUSES = ("draft", "approved", "publishing", "published")
 TG_ACCOUNT_STATUSES = ("new", "code_sent", "password_needed", "authorized", "error", "disabled")
 TG_TARGET_KINDS = ("publish", "notify")
 

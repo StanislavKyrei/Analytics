@@ -26,6 +26,7 @@ from core.metrics.runs import metric_runs_step
 from core.profile.profile import profile_step
 from core.profile.quick import quick_analysis_step
 from core.prompts import sync_prompts_at_startup
+from core.secrets_box import fallback_key_in_use
 from core.telegram_setup import ClientParams
 from core.worker_status import build_status, write_status
 
@@ -34,6 +35,14 @@ EXTRACTION_BATCHES_PER_TICK = 10
 METRIC_RUN_BATCHES_PER_TICK = 10
 
 log = logging.getLogger("worker")
+
+
+def configure_logging() -> None:
+    """Root logging at INFO; httpx/httpcore at WARNING (their INFO lines contain the Bot API
+    URL with the bot token)."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 def _collector(params: ClientParams, pause) -> TelegramCollector:
@@ -226,6 +235,15 @@ def tick(force_poll: bool = False) -> None:
     _send_alerts(SessionLocal, status)
 
 
+def warn_if_fallback_key(settings: Settings) -> None:
+    """Log once at startup if secrets are encrypted with the key derived from POSTGRES_PASSWORD."""
+    if fallback_key_in_use(settings):
+        log.warning(
+            "SECRETS_KEY is not set: the encryption key is derived from POSTGRES_PASSWORD. "
+            "Set SECRETS_KEY and re-encrypt the stored secrets."
+        )
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="python -m worker.main")
     parser.add_argument("--once", action="store_true", help="выполнить один тик и выйти")
@@ -234,7 +252,8 @@ def main(argv: list[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    configure_logging()
+    warn_if_fallback_key(get_settings())
     from core.db.session import SessionLocal
 
     sync_prompts_at_startup(SessionLocal)

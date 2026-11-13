@@ -8,8 +8,16 @@ MIN_TEXT_LENGTH = 40
 
 _DIGIT_RE = re.compile(r"\d")
 _LINK_RE = re.compile(r"https?://|www\.|t\.me/", re.IGNORECASE)
-# "erid" is a token of the Russian ad-labelling marker; "реклама" also covers "#реклама"
-_AD_RE = re.compile(r"\berid\b|реклама|партн[её]рский\s+пост", re.IGNORECASE)
+# Narrow ad rule: "erid" is a token of the Russian ad-labelling marker; the bare word
+# "реклама" counts only as a whole line (optionally "#", ".", ":"), not inside a phrase
+_AD_RE = re.compile(
+    r"\berid\b"
+    r"|#реклама\b"
+    r"|на\s+правах\s+рекламы"
+    r"|партн[её]рский\s+пост"
+    r"|^[ \t]*реклама[ \t]*[.:]?[ \t\r]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def skip_reason(text: str | None) -> str | None:

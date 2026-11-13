@@ -8,6 +8,7 @@ link to the admin. The caller commits.
 """
 
 import logging
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
@@ -113,9 +114,12 @@ def _step_error(status: dict[str, Any], admin_url: str) -> Check:
     if not isinstance(error, dict) or not error.get("step"):
         return Check(False, "", "")
     step = _one_line(error["step"])
-    detail = _one_line(error.get("text") or "")[:STEP_SIG_TEXT_LIMIT]
+    full = _one_line(error.get("text") or "")
+    detail = full[:STEP_SIG_TEXT_LIMIT]
     text = f"Ошибка шага «{step}»: {detail}\n{_link('step_error', admin_url)}"
-    return Check(True, f"{step}: {detail}", text)
+    # digits (ids, times, counters) change on every retry: they must not make a "new" error
+    sig_detail = re.sub(r"\d+", "#", full)[:STEP_SIG_TEXT_LIMIT]
+    return Check(True, f"{step}: {sig_detail}", text)
 
 
 def evaluate(

@@ -330,3 +330,35 @@ def test_check_publish_target_with_mock_transport_never_leaks_token(monkeypatch)
 
     assert "ConnectError" in verdict
     assert TOKEN not in verdict
+
+
+class _ListHandler(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.lines: list[str] = []
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+
+def test_httpx_logs_token_at_info_by_default(caplog):
+    # Baseline: without the fix, httpx logs the full URL (with the token) at INFO.
+    caplog.set_level(logging.INFO)
+
+    send_message("-100500", "x", token=TOKEN, client=_client(_ok()))
+
+    assert TOKEN in caplog.text
+
+
+def test_worker_configure_logging_keeps_token_out_of_logs(restore_logging):
+    from worker.main import configure_logging
+
+    configure_logging()
+    handler = _ListHandler()
+    logging.getLogger().addHandler(handler)
+
+    send_message("-100500", "x", token=TOKEN, client=_client(_ok()))
+
+    assert TOKEN not in "\n".join(handler.lines)
+    assert logging.getLogger("httpx").level == logging.WARNING
+    assert logging.getLogger("httpcore").level == logging.WARNING

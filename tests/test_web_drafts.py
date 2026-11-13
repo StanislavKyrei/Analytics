@@ -403,3 +403,130 @@ def test_no_llm_usage_for_non_llm_actions(client, db, digest):  # noqa: F811
     client.post(f"/drafts/{draft.id}/save", data={"text": "x"})
     client.post(f"/drafts/{draft.id}/approve")
     assert db.scalar(select(func.count()).select_from(LlmUsage)) == 0
+
+
+@pytest.mark.parametrize("page", ["0", "-1", "10001", str(10**20)])
+def test_list_page_out_of_range_is_422(client, page):  # noqa: F811
+    assert client.get("/drafts", params={"page": page}).status_code == 422
+
+
+# --- publishing: the status written before the send and the two ways out ---
+
+
+def test_publish_sees_publishing_status_during_send(client, db, digest):  # noqa: F811
+    draft = make_draft(db, digest, status="approved")
+    configure_chat(db)
+    seen = []
+
+    def sender(chat_id, text, *, token):
+        seen.append(db.scalar(select(Draft.status).where(Draft.id == draft.id)))
+        return 12
+
+    use_sender(sender)
+
+    assert client.post(f"/drafts/{draft.id}/publish").status_code == 303
+    assert seen == ["publishing"]
+    db.refresh(draft)
+    assert (draft.status, draft.published_msg_id) == ("published", 12)
+
+
+def test_publish_of_publishing_is_400_without_send(client, db, digest):  # noqa: F811
+    draft = make_draft(db, digest, status="publishing")
+    sender = FakeSender()
+    use_sender(sender)
+    configure_chat(db)
+
+    response = client.post(f"/drafts/{draft.id}/publish")
+
+    assert response.status_code == 400 and "проверьте канал" in response.text
+    assert sender.calls == []
+    db.refresh(draft)
+    assert draft.status == "publishing"
+
+
+def test_publishing_page_has_warning_and_two_buttons(client, db, digest):  # noqa: F811
+    draft = make_draft(db, digest, status="publishing", text="Висящий пост")
+    configure_chat(db)
+
+    page = client.get(f"/drafts/{draft.id}").text
+
+    assert "Статус публикации неизвестен: проверьте канал" in page
+    assert f'action="/drafts/{draft.id}/mark-published"' in page
+    assert f'action="/drafts/{draft.id}/back-to-approved"' in page
+    assert page.count("hx-confirm=") == 2
+    assert "Отметить опубликованным" in page and "Вернуть в одобренные" in page
+    assert "Висящий пост" in page
+    assert "<textarea" not in page and f"/drafts/{draft.id}/publish" not in page
+    assert f"/drafts/{draft.id}/save" not in page
+
+
+@pytest.mark.parametrize("status", ["draft", "approved", "published"])
+def test_resolve_buttons_only_for_publishing(client, db, digest, status):  # noqa: F811
+    draft = make_draft(
+        db, digest, status=status, published_msg_id=1 if status == "published" else None
+    )
+    configure_chat(db)
+
+    page = client.get(f"/drafts/{draft.id}").text
+
+    assert "mark-published" not in page and "back-to-approved" not in page
+    assert "Статус публикации неизвестен" not in page
+
+
+def test_mark_published_moves_publishing_to_published(client, db, digest):  # noqa: F811
+    draft = make_draft(db, digest, status="publishing")
+    sender = FakeSender()
+    use_sender(sender)
+
+    response = client.post(f"/drafts/{draft.id}/mark-published", headers=HX)
+
+    assert response.status_code == 200
+    assert response.headers["HX-Redirect"] == f"/drafts/{draft.id}?notice=marked_published"
+    db.refresh(draft)
+    assert (draft.status, draft.published_msg_id) == ("published", None)
+    assert sender.calls == []
+    page = client.get(f"/drafts/{draft.id}?notice=marked_published").text
+    assert "отмечен опубликованным" in page
+
+
+def test_back_to_approved_moves_publishing_to_approved(client, db, digest):  # noqa: F811
+    draft = make_draft(db, digest, status="publishing")
+    sender = FakeSender()
+    use_sender(sender)
+
+    response = client.post(f"/drafts/{draft.id}/back-to-approved")
+
+    assert response.status_code == 303
+    assert response.headers["location"] == f"/drafts/{draft.id}?notice=returned"
+    db.refresh(draft)
+    assert draft.status == "approved"
+    assert sender.calls == []
+
+
+@pytest.mark.parametrize("action", ["mark-published", "back-to-approved"])
+@pytest.mark.parametrize("status", ["draft", "approved", "published"])
+def test_resolve_posts_are_400_outside_publishing(client, db, digest, action, status):  # noqa: F811
+    draft = make_draft(
+        db, digest, status=status, published_msg_id=1 if status == "published" else None
+    )
+
+    response = client.post(f"/drafts/{draft.id}/{action}")
+
+    assert response.status_code == 400 and "status fail" in response.text
+    db.refresh(draft)
+    assert draft.status == status
+
+
+@pytest.mark.parametrize("action", ["mark-published", "back-to-approved"])
+def test_resolve_unknown_draft_is_404(client, action):  # noqa: F811
+    assert client.post(f"/drafts/999999/{action}").status_code == 404
+
+
+def test_save_of_publishing_is_400(client, db, digest):  # noqa: F811
+    draft = make_draft(db, digest, status="publishing", text="Старый")
+
+    response = client.post(f"/drafts/{draft.id}/save", data={"text": "Новый"})
+
+    assert response.status_code == 400
+    db.refresh(draft)
+    assert (draft.status, draft.text) == ("publishing", "Старый")

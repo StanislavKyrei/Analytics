@@ -15,6 +15,8 @@ from core.db.session import SessionLocal
 from core.db.settings import get_setting
 from core.forecasts import count_forecasts
 from core.llm_gateway.stats import month_spent
+from core.metrics.store import METRIC_INSTRUCTION_MAX, METRIC_NAME_MAX
+from core.prompts import PROMPT_TEXT_MAX
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +62,7 @@ STATUS_TONES = {
     # drafts
     "draft": "muted",
     "approved": "accent",
+    "publishing": "warn",
     "published": "ok",
     # metrics
     "off": "muted",
@@ -170,7 +173,7 @@ def nav_counts() -> dict[str, int]:
             n_drafts = session.scalar(
                 select(func.count())
                 .select_from(Draft)
-                .where(Draft.status.in_(("draft", "approved")))
+                .where(Draft.status.in_(("draft", "approved", "publishing")))
             )
             n_due = count_forecasts(session, None, "due")
     except Exception:
@@ -229,6 +232,11 @@ templates.env.filters["local_dt"] = local_dt
 templates.env.filters["clip"] = clip
 templates.env.filters["usd"] = usd
 templates.env.filters["metric_value"] = format_metric_value
+templates.env.globals["text_limits"] = {
+    "prompt_text": PROMPT_TEXT_MAX,
+    "metric_name": METRIC_NAME_MAX,
+    "metric_instruction": METRIC_INSTRUCTION_MAX,
+}
 templates.env.globals["menu"] = MENU
 templates.env.globals["menu_groups"] = menu_groups()
 templates.env.globals["status_label"] = status_label

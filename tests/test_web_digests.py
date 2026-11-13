@@ -5,13 +5,13 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.orm import Session
 
 from core.config import Settings, get_settings
 from core.db.models import Channel, Digest, Extraction, Post, Prompt, PromptSnapshot
 from core.db.settings import get_setting, set_setting
-from core.digest.build import estimate_input_posts
+from core.digest.build import DIGEST_LOCK_KEY, estimate_input_posts
 from core.digest.schedule import due_slot
 from core.llm_gateway import (
     BudgetExceeded,
@@ -457,3 +457,35 @@ def test_home_hides_error_of_another_slot(client, db):
         },
     )
     assert "старая ошибка" not in client.get("/").text
+
+
+@pytest.mark.parametrize("page", ["0", "-1", "10001", str(10**20)])
+def test_page_out_of_range_is_422(client, db, page):
+    digest = make_digest(db)
+    for url in ("/", "/digests", f"/digests/{digest.id}"):
+        assert client.get(url, params={"page": page}).status_code == 422
+
+
+def test_build_now_while_digest_is_being_built_elsewhere_answers_400(client, db, migrated_db_url):
+    add_prompt(db)
+    channel = make_channel(db)
+    post = add_input_post(db, channel, 1)
+    llm = FakeLLM(answer(channel, post))
+    use_llm(llm)
+    db.commit()  # the 400 path rolls back: keep the prepared rows
+    engine = create_engine(migrated_db_url)
+    holder = engine.connect()
+    holder.execute(text("SELECT pg_advisory_lock(:k)"), {"k": DIGEST_LOCK_KEY})
+    try:
+        response = client.post("/digests/build")
+        assert response.status_code == 400
+        assert "Сводка уже собирается — обновите страницу через минуту" in response.text
+        assert llm.calls == []
+        assert db.scalar(select(func.count()).select_from(Digest)) == 0
+    finally:
+        holder.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": DIGEST_LOCK_KEY})
+        holder.close()
+        engine.dispose()
+
+    assert client.post("/digests/build").status_code == 303
+    assert len(llm.calls) == 1

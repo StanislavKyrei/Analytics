@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Iterator
 
 import pytest
@@ -31,3 +32,17 @@ def db(migrated_db_url: URL) -> Iterator[Session]:
         transaction.rollback()
         connection.close()
         engine.dispose()
+
+
+@pytest.fixture
+def restore_logging() -> Iterator[None]:
+    """Undo changes made by `configure_logging`/`setup_logging` (root handlers and levels)."""
+    root = logging.getLogger()
+    names = ("httpx", "httpcore")
+    saved_levels = {n: logging.getLogger(n).level for n in names}
+    saved_handlers, saved_level = list(root.handlers), root.level
+    yield
+    root.handlers[:] = saved_handlers
+    root.setLevel(saved_level)
+    for n, level in saved_levels.items():
+        logging.getLogger(n).setLevel(level)

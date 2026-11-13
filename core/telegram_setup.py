@@ -6,6 +6,7 @@ and templates get only "is set", usernames and masked phones. No function commit
 """
 
 import json
+import re
 from collections.abc import Callable
 from datetime import datetime
 from typing import NamedTuple
@@ -19,6 +20,9 @@ from core.db.settings import get_setting, set_setting
 from core.secrets_box import SecretUnreadable, decrypt, encrypt
 
 ROUTES = ("urgent", "digest")
+# Bot token: `<digits>:<letters, digits, _ or ->`; `fullmatch` so a trailing newline does not pass.
+BOT_TOKEN_RE = re.compile(r"\d+:[A-Za-z0-9_-]+", re.ASCII)
+BOT_TOKEN_HINT = "Токен бота должен иметь вид 123456:ABC…"
 
 
 class SetupError(ValueError):
@@ -214,6 +218,11 @@ def _bot(session: Session, bot_id: int) -> TgBot:
     return bot
 
 
+def is_valid_bot_token(token: str) -> bool:
+    """Format check only: the token goes into a Bot API URL path, so no '/', '?' or '..'."""
+    return BOT_TOKEN_RE.fullmatch(token) is not None
+
+
 def create_bot(session: Session, *, title: str, token: str, username: str | None) -> TgBot:
     title = (title or "").strip()
     if not title:
@@ -221,6 +230,8 @@ def create_bot(session: Session, *, title: str, token: str, username: str | None
     token = (token or "").strip()
     if not token:
         raise SetupError("Укажите токен бота")
+    if not is_valid_bot_token(token):
+        raise SetupError(BOT_TOKEN_HINT)  # never echo the value
     bot = TgBot(title=title, token_enc=encrypt(token), username=(username or "").strip() or None)
     session.add(bot)
     session.flush()

@@ -24,6 +24,7 @@ from core.telegram_setup import (
     create_account,
     create_bot,
     create_target,
+    is_valid_bot_token,
     notify_routes,
     set_active_account,
     set_notify_route,
@@ -72,7 +73,10 @@ def import_from_env(
 
     token = _secret(settings.bot_token)
     bot = None
-    if token:
+    if token and not is_valid_bot_token(token):
+        # Skipped before any request; the label has no value. Chats need a bot: skipped too.
+        imported.append("бот пропущен: неверный формат токена")
+    elif token:
         try:
             username = get_me(token).get("username")
         except Exception:

@@ -178,6 +178,8 @@ def test_save_limits_htmx_returns_section_only(client: TestClient, db: Session):
         ("0", "0", "больше нуля"),
         ("-5", "0", "больше нуля"),
         ("10", "-1", "отрицательным"),
+        ("100.01", "0", "не больше $100"),
+        ("1000000", "0", "не больше $100"),
         ("abc", "1", "ожидается число"),
         ("nan", "1", "ожидается число"),
         ("10", "", "ожидается число"),
@@ -209,11 +211,26 @@ def test_save_prices(client: TestClient, db: Session):
     }
 
 
+def test_limit_upper_bound_is_accepted(client: TestClient, db: Session):
+    response = client.post("/settings/limits", data={"limit": "100", "reserve": "8"})
+    assert response.status_code == 200
+    assert get_setting(db, "monthly_limit_usd") == 100
+
+
+def test_zero_cached_price_is_allowed(client: TestClient, db: Session):
+    data = {"input": "0.15", "input_cached": "0", "output": "0.6", "peak_multiplier": "2"}
+    assert client.post("/settings/prices", data=data).status_code == 200
+    assert get_setting(db, "llm_prices")["input_cached"] == 0
+
+
 @pytest.mark.parametrize(
     ("field", "value", "text"),
     [
-        ("input", "-1", "отрицательной"),
-        ("output", "-0.1", "отрицательной"),
+        ("input", "-1", "больше нуля"),
+        ("input", "0", "цена должна быть больше нуля"),
+        ("output", "-0.1", "больше нуля"),
+        ("output", "0", "цена должна быть больше нуля"),
+        ("input_cached", "-0.001", "отрицательной"),
         ("input_cached", "x", "ожидается число"),
         ("peak_multiplier", "0.5", "не может быть меньше 1"),
     ],
@@ -314,6 +331,56 @@ def test_confidence_rejected(client: TestClient, db: Session, override, text):
     assert response.status_code == 400
     assert text in response.text
     assert snapshot(db) == before
+
+
+BROKEN_VALUES = [
+    ("confidence_scale", [{"probability": 0.5}]),
+    ("confidence_scale", [{"level": 1}]),
+    ("confidence_scale", [{"level": 2, "probability": "x"}]),
+    ("confidence_scale", [1, 2]),
+    ("confidence_scale", "x"),
+    ("peak_hours_utc", [[1]]),
+    ("peak_hours_utc", [["a", "b"]]),
+    ("peak_hours_utc", "1-4"),
+    ("llm_prices", {"input": "abc"}),
+    ("llm_prices", "x"),
+]
+
+
+@pytest.mark.parametrize(("key", "value"), BROKEN_VALUES)
+def test_page_survives_broken_setting(client: TestClient, db: Session, key, value):
+    set_setting(db, key, value)
+    db.commit()
+    response = client.get("/settings")
+    assert response.status_code == 200
+    assert "Шкала уверенности" in response.text
+
+
+@pytest.mark.parametrize("value", [v for k, v in BROKEN_VALUES if k == "confidence_scale"])
+def test_confidence_save_with_broken_scale_is_400(client: TestClient, db: Session, value):
+    set_setting(db, "confidence_scale", value)
+    db.commit()
+    response = client.post("/settings/confidence", data=confidence_data())
+    assert response.status_code == 400
+    assert "Шкала уверенности" in response.text
+    assert get_setting(db, "confidence_scale") == value
+
+
+def test_confidence_save_uses_only_valid_rows(client: TestClient, db: Session):
+    scale = [
+        {"level": 1, "probability": 0.2, "hedges": "a"},
+        {"probability": 0.5},
+        "junk",
+        {"level": 2, "probability": 0.6, "hedges": "b"},
+    ]
+    set_setting(db, "confidence_scale", scale)
+    db.commit()
+    response = client.post("/settings/confidence", data=confidence_data(p1="0.3", p2="0.7"))
+    assert response.status_code == 200
+    assert get_setting(db, "confidence_scale") == [
+        {"level": 1, "probability": 0.3, "hedges": "a"},
+        {"level": 2, "probability": 0.7, "hedges": "b"},
+    ]
 
 
 def test_save_roles_and_schools(client: TestClient, db: Session):
@@ -520,3 +587,32 @@ def test_worker_banner_database_error_does_not_break_page(client: TestClient, mo
     assert response.status_code == 200
     assert "Воркер не работает" not in response.text
     assert "Cannot read the worker status" in caplog.text
+
+
+def key_row(db: Session) -> dict | None:
+    rows = {r["label"]: r for r in build_context(db)["system"]["rows"]}
+    return rows.get("Ключ шифрования секретов")
+
+
+def test_system_block_warns_about_fallback_secrets_key(client: TestClient, db: Session):
+    put_status(db, status_dict(datetime.now(UTC), secrets_key_fallback=True))
+    row = key_row(db)
+    assert row["tone"] == "warn"
+    assert "запасной (из POSTGRES_PASSWORD)" in row["value"]
+    assert "задайте SECRETS_KEY и выполните перешифрование" in row["value"]
+    text = client.get("/settings").text
+    assert "Ключ шифрования секретов" in text
+    assert "запасной (из POSTGRES_PASSWORD)" in text
+
+
+def test_system_block_explicit_secrets_key_is_set(client: TestClient, db: Session):
+    put_status(db, status_dict(datetime.now(UTC), secrets_key_fallback=False))
+    row = key_row(db)
+    assert row["value"] == "задан" and row["ok"] is True
+    assert "запасной" not in client.get("/settings").text
+
+
+def test_old_status_without_secrets_key_field_has_no_key_row(client: TestClient, db: Session):
+    put_status(db, status_dict(datetime.now(UTC)))
+    assert key_row(db) is None
+    assert "Ключ шифрования секретов" not in client.get("/settings").text

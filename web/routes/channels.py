@@ -1,10 +1,11 @@
 """Channels section: list with progress, add form, pause/resume, per-channel post feed."""
 
 from datetime import UTC, date, datetime, timedelta
+from typing import Annotated
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Form, HTTPException, Request
+from fastapi import APIRouter, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
@@ -47,6 +48,8 @@ VERDICT_LABELS = {
 PERIODS = ((1, "1 месяц"), (3, "3 месяца"), (6, "6 месяцев"), (12, "12 месяцев"))
 DEFAULT_ANALYZE_MONTHS = 12
 PURPOSE_MAX = 200
+# Upper bound of the purpose text typed in the add form and the channel card (characters).
+CHANNEL_PURPOSE_MAX = 1000
 
 router = APIRouter()
 
@@ -149,6 +152,7 @@ def _render_list(
         ],
         "roles": _roles(session),
         "periods": PERIODS,
+        "purpose_max": CHANNEL_PURPOSE_MAX,
         "form": form or {"username": "", "months": 12, "role": "", "purpose": ""},
         "error": error,
         "message": message,
@@ -189,6 +193,8 @@ def channels_add(
         return fail("Период должен быть 1, 3, 6 или 12 месяцев.")
     if role and role not in _roles(session):
         return fail("Такой роли нет в настройках.")
+    if len(purpose.strip()) > CHANNEL_PURPOSE_MAX:
+        return fail(f"Цель не длиннее {CHANNEL_PURPOSE_MAX} символов.")
 
     try:
         result = queue_channel(
@@ -459,7 +465,7 @@ def channel_page(
     q: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
-    page: int = 1,
+    page: Annotated[int, Query(ge=1, le=10_000)] = 1,
     forecast: str | None = None,
     topic: str | None = None,
     reviewed: str | None = None,
@@ -500,6 +506,8 @@ def channel_card_save(
         "school": school,
     }
     try:
+        if len(purpose.strip()) > CHANNEL_PURPOSE_MAX:
+            raise ValueError(f"Цель не длиннее {CHANNEL_PURPOSE_MAX} символов.")
         update_card(session, channel, **form)
     except ValueError as e:
         session.rollback()
@@ -753,7 +761,7 @@ def channel_posts(
     q: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
-    page: int = 1,
+    page: Annotated[int, Query(ge=1, le=10_000)] = 1,
     forecast: str | None = None,
     topic: str | None = None,
     reviewed: str | None = None,

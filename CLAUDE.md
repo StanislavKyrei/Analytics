@@ -13,6 +13,7 @@
 
 ## Стек
 - Python 3.12, FastAPI, Jinja2, HTMX (подключается тегом `<script>`), SQLAlchemy 2 + Alembic, psycopg 3, pydantic v2, pydantic-settings, httpx, pytest, ruff
+- Версии всех зависимостей закреплены в `constraints.txt` (Dockerfile ставит с `-c constraints.txt`); обновление — отдельной задачей
 - PostgreSQL 16 (образ `postgres:16`). Поиск — встроенный полнотекстовый (tsvector). Без pgvector, TimescaleDB, Redis
 - Telethon (версия закреплена) — только в `core/collector`
 - `cryptography` (Fernet) — только в `core/secrets_box.py`: шифрование секретов в базе
@@ -34,7 +35,8 @@ core/                     общий Python-пакет
   metrics/                метрики: типы, версии, пробный прогон, пересчёт → свой CLAUDE.md
   digest/                 сводки по расписанию и сюжеты → свой CLAUDE.md
   profile/                быстрый анализ канала и профиль → свой CLAUDE.md
-  secrets_box.py          шифрование секретов в базе (Fernet; ключ — SECRETS_KEY или из POSTGRES_PASSWORD)
+  secrets_box.py          шифрование секретов в базе (Fernet; ключ — SECRETS_KEY или из POSTGRES_PASSWORD); rekey_value — перешифровка запасного ключа
+  secrets_rekey.py        разовая команда `python -m core.secrets_rekey`: секреты в базе с запасного ключа на SECRETS_KEY (одна транзакция, печатает счётчики)
   telegram_setup.py       аккаунты, боты, каналы публикации и уведомлений в базе; секреты зашифрованы (secrets_box.py); без Telethon и сети
   env_import.py           разовый импорт Telegram-переменных из .env в базу при старте воркера (settings.env_import)
   prompts.py              загрузка промптов из файлов, активная версия, снимки
@@ -54,7 +56,7 @@ docs/                     ARCHITECTURE.md, CHECKLIST.md, spec/, requests/ (по�
 docs/tasks/               планы и STATUS.md; законченные планы — в docs/tasks/archive/
 .claude/                  агенты, команды /task и /auto, settings.json
 ```
-Корень: `Dockerfile`, `docker-compose.yml`, `Makefile`, `alembic.ini`, `pyproject.toml`, `.mcp.json`, `.env.example`.
+Корень: `Dockerfile`, `docker-compose.yml`, `Makefile`, `alembic.ini`, `pyproject.toml`, `constraints.txt`, `.mcp.json`, `.env.example`.
 
 ## Где что читать
 - `docs/ARCHITECTURE.md` — перед любой задачей, затрагивающей больше одного модуля: поток данных, статусы, тик воркера, шлюз LLM, настройки, миграции
@@ -72,13 +74,14 @@ docs/tasks/               планы и STATUS.md; законченные пла
 ## Команды
 make на хосте нет (Python тоже); `Makefile` — справка для Linux. Всё выполняется через docker compose.
 - Подъём и пересборка: `docker compose up -d --build`. Код запечён в образ: после любых правок на хосте пересобирай, иначе тесты гоняют старый код. Остановка: `docker compose down` (без `-v`); логи: `docker compose logs -f --tail=100`
+- Контейнеры `web`, `worker`, `mcp` работают от пользователя `app` (uid 1000), не от root; `db` — свой образ postgres. Каталоги bind-mount (`core/db/migrations/versions`, `secrets/`) в Docker Desktop под Windows доступны на чтение и запись для любого uid. На Linux-хосте владелец этих каталогов должен быть uid 1000 (или права шире), иначе `alembic revision` и файл сессии Telethon не запишутся
 - Все тесты: `docker compose exec -T web pytest -q`; один файл или тест: `docker compose exec -T web pytest -q tests/test_x.py -k name`
 - Линтер: `docker compose exec -T web sh -c "ruff check . && ruff format --check ."`
 - Форматирование — в контейнере, результат копируется на хост: `docker compose exec -T web ruff format .`, затем `docker compose cp web:/app/<файл> <файл>` для каждого изменённого файла
 - Запрос к базе (psql нет): `docker compose exec -T web python -c "from sqlalchemy import text; from core.db.session import SessionLocal; s = SessionLocal(); print(s.execute(text('SELECT 1')).scalar())"`
 - Пути контейнера (`/app`, `/secrets`) в Git Bash пиши с префиксом `MSYS_NO_PATHCONV=1`, иначе путь превратится в Windows-путь
 - Миграции применяются автоматически при старте `web` (`alembic upgrade head`); вручную: `docker compose exec -T web alembic upgrade head`. Новую миграцию пишут вручную — см. `core/db/CLAUDE.md`
-- Роль `mcp_reader` создаётся при старте `web`; `MCP_DB_PASSWORD` необязателен (без него пароль выводится из `POSTGRES_PASSWORD`)
+- Роль `mcp_reader` создаётся при старте `web`; `MCP_DB_PASSWORD` обязателен для MCP: у контейнера `mcp` нет `.env` и `POSTGRES_PASSWORD`, без него MCP не стартует и пишет причину в stderr (web без него выводит пароль роли из `POSTGRES_PASSWORD`, но MCP этот пароль не узнает)
 
 ## Жёсткие правила
 1. Вызовы LLM — только через `core/llm_gateway`. Режим размышления DeepSeek выключен по умолчанию и включается только явным параметром.
@@ -89,7 +92,7 @@ make на хосте нет (Python тоже); `Makefile` — справка д�
 6. Идемпотентность: повторный запуск любой операции не создаёт дублей (уникальные ключи + upsert).
 7. Каждое извлечение хранит хеш собранного промпта и модель. Старые версии промптов и метрик не удаляются.
 8. Без сторонних планировщиков и очередей: воркер — простой цикл, работа выбирается по статусам в таблицах.
-9. Админка слушает только 127.0.0.1. Авторизации пока нет.
+9. Админка слушает только 127.0.0.1. Авторизации пока нет. Изменяющие запросы принимаются только с разрешённым `Origin` (`ADMIN_URL`, `127.0.0.1:8000`, `localhost:8000`), `Host` — по списку (`web/security.py`).
 10. Не реализовывать функции будущих этапов. Если для задачи нужно что-то за её границами — написать в отчёте, а не делать.
 11. Тесты pytest на каждую функцию с логикой. Telegram и DeepSeek в тестах — только моки.
 12. Код, идентификаторы и комментарии — на английском; тексты интерфейса, промпты и документация — на русском.

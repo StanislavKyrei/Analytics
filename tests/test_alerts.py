@@ -76,7 +76,8 @@ def test_telegram_ok_and_missing(db):
 def test_deepseek(db):
     bad = run(db, status(deepseek="rejected"))["deepseek"]
     assert bad.bad
-    assert_text(bad.text, "/settings")
+    assert_text(bad.text, "/llm")
+    assert bad.text.startswith("Ключ LLM не принят")
     assert not run(db, status(deepseek="no_key"))["deepseek"].bad
     assert not run(db, status(deepseek="ok"))["deepseek"].bad
 
@@ -90,6 +91,7 @@ def test_budget_over_limit(db):
     assert check.bad
     assert_text(check.text, "/settings")
     assert "$5.00" in check.text
+    assert check.text.startswith("Месячный бюджет LLM исчерпан")
 
 
 def test_budget_counts_only_current_month(db):
@@ -178,7 +180,7 @@ def test_default_admin_url_from_settings(db, monkeypatch):
     ("event", "path"),
     [
         ("telegram", "/dev"),
-        ("deepseek", "/settings"),
+        ("deepseek", "/llm"),
         ("budget", "/settings"),
         ("disk", "/settings"),
     ],
@@ -186,7 +188,13 @@ def test_default_admin_url_from_settings(db, monkeypatch):
 def test_recovery_text(event, path):
     text = recovery_text(event, URL)
     assert text.startswith("Восстановлено")
+    assert "DeepSeek" not in text
     assert_text(text, path)
+
+
+def test_recovery_texts_say_llm():
+    assert recovery_text("deepseek", URL).startswith("Восстановлено: ключ LLM снова принимается.")
+    assert "бюджет LLM" in recovery_text("budget", URL)
 
 
 def test_recovery_text_step_error_has_none():
@@ -210,6 +218,7 @@ def test_texts_have_no_secrets(db):
     )
     assert all(c.bad for c in result.values())
     for check in result.values():
+        assert "DeepSeek" not in check.text
         assert "api_hash" not in check.text
         assert "session" not in check.text.lower()
         assert len(check.text.split("\n")) <= 3

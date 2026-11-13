@@ -551,9 +551,9 @@ def test_trial_run_rejected_post_shows_error_and_others_results(client, db):
 @pytest.mark.parametrize(
     "error, text",
     [
-        (BudgetExceeded("limit"), "Месячный лимит расходов на DeepSeek исчерпан."),
+        (BudgetExceeded("limit"), "Месячный лимит расходов на LLM исчерпан."),
         (PeakHoursDeferred("peak"), "Сейчас часы пик"),
-        (LLMError("boom"), "Ошибка обращения к DeepSeek: boom"),
+        (LLMError("boom"), "Ошибка обращения к LLM: boom"),
     ],
 )
 def test_trial_run_gateway_error_without_results_answers_400(client, db, error, text):
@@ -577,7 +577,7 @@ def test_trial_run_gateway_error_after_a_batch_keeps_finished_rows(client, db):
 
     assert response.status_code == 200
     html = response.text
-    assert "Месячный лимит расходов на DeepSeek исчерпан." in html
+    assert "Месячный лимит расходов на LLM исчерпан." in html
     assert "не обработано: 2" in html
     assert html.count("НОВЫЙ итог") == 8
     assert "постов: 8" in html
@@ -750,9 +750,9 @@ def test_digest_trial_without_digests_answers_400(client, db):
 @pytest.mark.parametrize(
     "error, text",
     [
-        (BudgetExceeded("limit"), "Месячный лимит расходов на DeepSeek исчерпан."),
+        (BudgetExceeded("limit"), "Месячный лимит расходов на LLM исчерпан."),
         (PeakHoursDeferred("peak"), "Сейчас часы пик"),
-        (LLMError("boom"), "Ошибка обращения к DeepSeek: boom"),
+        (LLMError("boom"), "Ошибка обращения к LLM: boom"),
     ],
 )
 def test_digest_trial_gateway_errors_answer_400(client, db, error, text):
@@ -965,10 +965,10 @@ def test_profile_trial_channel_without_analyzed_posts_answers_400(client, db):
 @pytest.mark.parametrize(
     "error, text",
     [
-        (BudgetExceeded("limit"), "Месячный лимит расходов на DeepSeek исчерпан."),
+        (BudgetExceeded("limit"), "Месячный лимит расходов на LLM исчерпан."),
         (PeakHoursDeferred("peak"), "Сейчас часы пик"),
-        (LLMRejected("отказ"), "Ошибка обращения к DeepSeek: отказ"),
-        (LLMError("boom"), "Ошибка обращения к DeepSeek: boom"),
+        (LLMRejected("отказ"), "Ошибка обращения к LLM: отказ"),
+        (LLMError("boom"), "Ошибка обращения к LLM: boom"),
     ],
 )
 def test_profile_trial_gateway_errors_answer_400(client, db, error, text):
@@ -1093,9 +1093,9 @@ def test_draft_trial_bad_story_answers_400(client, db):
 @pytest.mark.parametrize(
     "error, text",
     [
-        (BudgetExceeded("limit"), "Месячный лимит расходов на DeepSeek исчерпан."),
+        (BudgetExceeded("limit"), "Месячный лимит расходов на LLM исчерпан."),
         (PeakHoursDeferred("peak"), "Сейчас часы пик"),
-        (LLMError("boom"), "Ошибка обращения к DeepSeek: boom"),
+        (LLMError("boom"), "Ошибка обращения к LLM: boom"),
     ],
 )
 def test_draft_trial_gateway_errors_answer_400(client, db, error, text):

@@ -467,7 +467,7 @@ def test_system_block_shows_labels_and_hints(client: TestClient, db: Session):
     text = client.get("/settings").text
     assert "нет активного аккаунта" in text
     assert "ключ не принят" in text
-    assert "docs/CHECKLIST.md" in text  # DeepSeek is still configured in .env
+    assert "Модели LLM" in text and "(/llm)" in text
     assert "Срочные уведомления" in text and "Уведомление о сводке" in text
     assert "Канал уведомлений" not in text
     assert "Постов в очереди" in text and ">7<" in text.replace(" ", "")
@@ -497,13 +497,13 @@ def test_hints_point_to_dev_section(client: TestClient, db: Session):
     hints = hints_by_label(db)
     assert set(hints) == {
         "Telegram",
-        "DeepSeek",
+        "LLM",
         "Бот",
         "Срочные уведомления",
         "Уведомление о сводке",
         "Канал публикации",
     }
-    assert hints["DeepSeek"] is None
+    assert hints["LLM"] is None
     for label in ("Telegram", "Бот", "Срочные уведомления", "Уведомление о сводке"):
         assert "«Разработчик» (/dev)" in hints[label]
     assert "«Разработчик» (/dev)" in hints["Канал публикации"]

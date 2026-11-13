@@ -13,7 +13,8 @@ from sqlalchemy import select
 
 from core.config import Settings
 from core.db.models import Channel, Post, Setting
-from core.db.settings import get_setting
+from core.db.settings import get_setting, set_setting
+from core.llm_gateway import registry as reg
 from core.telegram_setup import (
     create_account,
     create_bot,
@@ -29,6 +30,7 @@ from core.worker_status import (
     redact,
     write_status,
 )
+from tests.test_llm_registry import env_settings, new_model, new_provider, route
 from worker import main as worker_main
 
 NOW = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
@@ -92,10 +94,45 @@ def test_telegram_code_is_passed_through_and_has_a_label(db, code):
 
 
 def test_deepseek_no_key(db):
+    # the seeded model has no key in the database: only DEEPSEEK_API_KEY of the environment
     status = _status(db, _settings(deepseek_api_key=None))
     assert status["deepseek"] == "no_key"
-    status = _status(db, _settings(deepseek_api_key=SecretStr("  ")))
-    assert status["deepseek"] == "no_key"
+
+
+def test_deepseek_no_key_if_routed_model_is_not_ready(db):
+    env = env_settings("sk-env-key")  # the seeded default model is ready through the environment
+    provider = new_provider(db, key="sk-other-provider-key")
+    model = new_model(db, provider)
+    reg.save_routes(db, route(db, extraction=model.id))
+    assert _status(db, env)["deepseek"] == "ok"
+
+    provider.api_key_enc = None  # the extraction model (not default) lost its key
+    db.flush()
+    assert _status(db, env)["deepseek"] == "no_key"
+    assert _status(db, env, auth_failed=True)["deepseek"] == "no_key"
+
+
+def test_deepseek_no_key_if_routed_model_is_disabled(db):
+    env = env_settings("sk-env-key")
+    provider = new_provider(db)
+    model = new_model(db, provider)
+    reg.save_routes(db, route(db, digest=model.id))
+    model.is_enabled = False
+    db.flush()
+    assert _status(db, env)["deepseek"] == "no_key"
+
+
+def test_deepseek_no_key_without_default_route(db):
+    set_setting(db, "llm_routes", {})
+    assert _status(db)["deepseek"] == "no_key"
+
+
+def test_last_error_hides_provider_key(db):
+    key = "sk-provider-secret-key-777"
+    new_provider(db, key=key)
+    status = _status(db, last_error=("extraction", f"Incorrect API key: {key}"))
+    assert status["last_error"]["text"] == "Incorrect API key: ***"
+    assert key not in json.dumps(status)
 
 
 def test_deepseek_rejected_when_auth_failed(db):
@@ -118,6 +155,7 @@ def test_labels_cover_all_codes():
     assert TELEGRAM_LABELS["flood_wait"] == "Telegram просит паузу (FloodWait)"
     assert TELEGRAM_LABELS["no_account"] == "нет активного аккаунта"
     assert DEEPSEEK_LABELS["rejected"] == "ключ не принят"
+    assert DEEPSEEK_LABELS["no_key"] == "модель не готова (нет ключа или выключена)"
 
 
 def test_flags_when_nothing_in_database(db):

@@ -24,7 +24,7 @@
   </label>
 {% endcall %}
 {% elif name == "prices" %}
-{% call frame("prices", "Цены, $ за 1 млн токенов", s, "/settings/prices", "Сверьте с прайсом DeepSeek. В пиковые часы цена умножается на множитель.") %}
+{% call frame("prices", "Цены, $ за 1 млн токенов", s, "/settings/prices", "Сверьте с прайсом провайдера. В пиковые часы цена умножается на множитель.") %}
   <label>Вход
     <input type="text" name="input" value="{{ s.form.input }}" inputmode="decimal" required>
   </label>

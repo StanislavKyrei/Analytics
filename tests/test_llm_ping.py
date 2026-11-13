@@ -6,6 +6,7 @@ from sqlalchemy import select
 from core.db.models import LlmUsage
 from core.llm_gateway.ping import main
 from tests.test_llm_client import FakeClient, bad_request, make_response
+from tests.test_llm_registry import env_settings
 
 
 def factory(db):
@@ -58,9 +59,7 @@ def test_ping_bad_json_returns_1(db, capsys):
 def test_ping_without_key_returns_1(db, monkeypatch, capsys):
     import core.llm_gateway.client as client_module
 
-    monkeypatch.setattr(client_module, "_client", None)
-    monkeypatch.setattr(
-        client_module, "get_settings", lambda: type("S", (), {"deepseek_api_key": None})()
-    )
+    monkeypatch.setattr(client_module, "_clients", {})
+    monkeypatch.setattr(client_module, "get_settings", lambda: env_settings(None))
     assert main([], session_factory=factory(db)) == 1
-    assert "DEEPSEEK_API_KEY" in capsys.readouterr().err
+    assert "нет ключа" in capsys.readouterr().err

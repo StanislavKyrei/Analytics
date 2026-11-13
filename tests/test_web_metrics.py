@@ -28,6 +28,7 @@ from core.metrics.store import (
     set_status,
 )
 from core.prompts import DEFAULT_PROMPTS_DIR, save_snapshot, sync_prompt_files
+from tests.test_llm_registry import seed_model_id
 from web.app import app
 from web.deps import get_llm, get_session
 from web.routes.metrics import (
@@ -656,7 +657,16 @@ def test_runs_estimate_counts_posts_and_price(client, db: Session):
 
 def test_runs_estimate_uses_average_price(client, db: Session):
     metric, _, _ = run_setup(db, n_posts=4)
-    db.add(LlmUsage(purpose="metric_run", priority="backfill", model="m", cost_usd=0.1, items=10))
+    db.add(
+        LlmUsage(
+            purpose="metric_run",
+            priority="backfill",
+            model="m",
+            model_id=seed_model_id(db),
+            cost_usd=0.1,
+            items=10,
+        )
+    )
     db.commit()
     page = client.get(f"/metrics/{metric.id}/runs/estimate")
     assert "К пересчёту: 4 поста, ≈ $0.0400" in page.text  # 0.01 per post

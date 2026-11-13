@@ -405,11 +405,11 @@ def trial_run(
         try:
             split_on_reject(posts[start : start + BATCH_SIZE], call, on_result, on_reject)
         except BudgetExceeded:
-            warning = "Месячный лимит расходов на DeepSeek исчерпан."
+            warning = "Месячный лимит расходов на LLM исчерпан."
         except PeakHoursDeferred:
             warning = "Сейчас часы пик: вызов отложен, попробуйте позже."
         except LLMError as e:
-            warning = f"Ошибка обращения к DeepSeek: {e}"
+            warning = f"Ошибка обращения к LLM: {e}"
         if warning:
             break
     if warning and not processed:
@@ -497,11 +497,11 @@ def trial_digest_run(request: Request, session: SessionDep, llm: LlmDep, prompt_
     except DigestFailed as e:
         return fail(str(e))
     except BudgetExceeded:
-        return fail("Месячный лимит расходов на DeepSeek исчерпан.")
+        return fail("Месячный лимит расходов на LLM исчерпан.")
     except PeakHoursDeferred:
         return fail("Сейчас часы пик: вызов отложен, попробуйте позже.")
     except LLMError as e:
-        return fail(f"Ошибка обращения к DeepSeek: {e}")
+        return fail(f"Ошибка обращения к LLM: {e}")
     session.rollback()
     return render(
         old=story_views(session, {"stories": result["old"]}),
@@ -599,11 +599,11 @@ def trial_profile_run(
     except LLMBadResponse as e:
         return fail(f"Модель ответила неверно: {e}")
     except BudgetExceeded:
-        return fail("Месячный лимит расходов на DeepSeek исчерпан.")
+        return fail("Месячный лимит расходов на LLM исчерпан.")
     except PeakHoursDeferred:
         return fail("Сейчас часы пик: вызов отложен, попробуйте позже.")
     except LLMError as e:
-        return fail(f"Ошибка обращения к DeepSeek: {e}")
+        return fail(f"Ошибка обращения к LLM: {e}")
     session.rollback()
     if not profile.get("answer"):
         return fail("У канала нет разобранных постов: профиль строить не из чего.")
@@ -695,10 +695,10 @@ def trial_draft_run(
     except DraftFailed as e:
         return fail(str(e))
     except BudgetExceeded:
-        return fail("Месячный лимит расходов на DeepSeek исчерпан.")
+        return fail("Месячный лимит расходов на LLM исчерпан.")
     except PeakHoursDeferred:
         return fail("Сейчас часы пик: вызов отложен, попробуйте позже.")
     except LLMError as e:
-        return fail(f"Ошибка обращения к DeepSeek: {e}")
+        return fail(f"Ошибка обращения к LLM: {e}")
     session.rollback()
     return render(old=old, new=text, story_title=story["title"])

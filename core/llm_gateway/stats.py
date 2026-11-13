@@ -10,24 +10,13 @@ from sqlalchemy.orm import Session
 from core.config import get_settings
 from core.db.models import Extraction, LlmUsage, Prompt, PromptSnapshot
 from core.llm_gateway.pricing import month_start
+from core.llm_gateway.purposes import base_purpose
+from core.llm_gateway.registry import routed_model_id
 
 # Fallback price (USD) of one post when there is no usage history yet.
 FALLBACK_COST_EXTRACTION = 0.0005
 FALLBACK_COST_METRIC_ONLY = 0.0001
 FALLBACK_COST_DIGEST = 0.0005  # per input post of a digest
-
-# Trial calls are priced like the real ones: statistics use the base purpose.
-BASE_PURPOSE = {
-    "extraction_trial": "extraction",
-    "metric_trial": "metric_run",
-    "digest_trial": "digest",
-    "profile_trial": "profile",
-    "draft_trial": "draft",
-}
-
-
-def base_purpose(purpose: str) -> str:
-    return BASE_PURPOSE.get(purpose, purpose)
 
 
 def fallback_cost(purpose: str) -> float:
@@ -79,23 +68,35 @@ def spent_by_day(session: Session, now: datetime | None = None) -> list[tuple[da
     return [(d, float(cost or 0.0)) for d, cost in rows]
 
 
-def avg_cost_per_item(session: Session, purpose: str) -> float | None:
-    """sum(cost_usd) / sum(items) over successful calls of the purpose; None without data."""
-    cost, items = session.execute(
-        select(func.sum(LlmUsage.cost_usd), func.sum(LlmUsage.items)).where(
-            LlmUsage.purpose == base_purpose(purpose),
-            LlmUsage.ok.is_(True),
-            LlmUsage.items > 0,
-        )
-    ).one()
+def avg_cost_per_item(session: Session, purpose: str, model_id: int | None = None) -> float | None:
+    """sum(cost_usd) / sum(items) over successful calls of the purpose; None without data.
+
+    With `model_id` only the calls of that model count.
+    """
+    query = select(func.sum(LlmUsage.cost_usd), func.sum(LlmUsage.items)).where(
+        LlmUsage.purpose == base_purpose(purpose),
+        LlmUsage.ok.is_(True),
+        LlmUsage.items > 0,
+    )
+    if model_id is not None:
+        query = query.where(LlmUsage.model_id == model_id)
+    cost, items = session.execute(query).one()
     if not items:
         return None
     return float(cost or 0.0) / float(items)
 
 
-def estimate_cost(session: Session, purpose: str, n_posts: int) -> float:
-    """Estimated cost of processing `n_posts`: average post price or the fallback price."""
-    avg = avg_cost_per_item(session, purpose)
+def estimate_cost(
+    session: Session, purpose: str, n_posts: int, model_id: int | None = None
+) -> float:
+    """Estimated cost of processing `n_posts`: average post price or the fallback price.
+
+    The price comes from the history of `model_id`; without it, of the model assigned to the
+    purpose. A model without history gets the fallback price (another model's history is not used).
+    """
+    if model_id is None:
+        model_id = routed_model_id(session, purpose)
+    avg = avg_cost_per_item(session, purpose, model_id) if model_id is not None else None
     if avg is None:
         avg = fallback_cost(purpose)
     return max(n_posts, 0) * avg
@@ -142,14 +143,56 @@ def version_stats(session: Session) -> list[dict]:
     ]
 
 
-def cache_share(session: Session, purpose: str) -> float | None:
-    """Share of cached input tokens (0..1) over calls of the purpose; None without input."""
-    cached, fresh = session.execute(
-        select(func.sum(LlmUsage.cached_tokens), func.sum(LlmUsage.input_tokens)).where(
-            LlmUsage.purpose == base_purpose(purpose), LlmUsage.ok.is_(True)
-        )
-    ).one()
+def cache_share(session: Session, purpose: str, model_id: int | None = None) -> float | None:
+    """Share of cached input tokens (0..1) over calls of the purpose; None without input.
+
+    With `model_id` only the calls of that model count.
+    """
+    query = select(func.sum(LlmUsage.cached_tokens), func.sum(LlmUsage.input_tokens)).where(
+        LlmUsage.purpose == base_purpose(purpose), LlmUsage.ok.is_(True)
+    )
+    if model_id is not None:
+        query = query.where(LlmUsage.model_id == model_id)
+    cached, fresh = session.execute(query).one()
     total = (cached or 0) + (fresh or 0)
     if not total:
         return None
     return float(cached or 0) / float(total)
+
+
+def model_stats(session: Session, now: datetime | None = None, days: int = 30) -> dict[int, dict]:
+    """Usage of every model over the last `days` days, by `llm_usage.model_id`.
+
+    Keys of a model: `calls`, `ok_share` (0..1), `cost` (USD, all calls), `avg_post_cost`
+    (extraction only: cost / items over ok calls with items, else None), `avg_input`
+    (`input_tokens + cached_tokens`) and `avg_output` per ok call (None without ok calls).
+    Models without calls in the window and rows without `model_id` are absent.
+    """
+    now = now or datetime.now(UTC)
+    ok = LlmUsage.ok.is_(True)
+    extraction_ok = (LlmUsage.purpose == "extraction") & ok & (LlmUsage.items > 0)
+    rows = session.execute(
+        select(
+            LlmUsage.model_id,
+            func.count(),
+            func.count().filter(ok),
+            func.sum(LlmUsage.cost_usd),
+            func.sum(LlmUsage.cost_usd).filter(extraction_ok),
+            func.sum(LlmUsage.items).filter(extraction_ok),
+            func.avg(LlmUsage.input_tokens + LlmUsage.cached_tokens).filter(ok),
+            func.avg(LlmUsage.output_tokens).filter(ok),
+        )
+        .where(LlmUsage.model_id.is_not(None), LlmUsage.ts >= now - timedelta(days=days))
+        .group_by(LlmUsage.model_id)
+    ).all()
+    return {
+        model_id: {
+            "calls": calls,
+            "ok_share": ok_calls / calls,
+            "cost": float(cost or 0.0),
+            "avg_post_cost": float(post_cost or 0.0) / float(items) if items else None,
+            "avg_input": None if avg_in is None else float(avg_in),
+            "avg_output": None if avg_out is None else float(avg_out),
+        }
+        for model_id, calls, ok_calls, cost, post_cost, items, avg_in, avg_out in rows
+    }

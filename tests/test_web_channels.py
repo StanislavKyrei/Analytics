@@ -13,6 +13,7 @@ from core.config import Settings
 from core.db.models import Channel, Extraction, Forecast, LlmUsage, Post, Prompt, PromptSnapshot
 from core.db.settings import set_setting
 from core.llm_gateway import BudgetExceeded, LLMError, LLMResult, PeakHoursDeferred
+from tests.test_llm_registry import seed_model_id
 from web.app import app
 from web.deps import get_app_settings, get_llm, get_session
 from web.routes.channels import CHANNEL_PURPOSE_MAX, channel_costs, progress_percent
@@ -838,6 +839,7 @@ def test_period_options_estimate_uses_average_price(db):
             purpose="extraction",
             priority="daily",
             model="m",
+            model_id=seed_model_id(db),
             cost_usd=0.4,
             items=100,
         )
@@ -1214,7 +1216,7 @@ def test_rebuild_without_analyzed_posts_makes_no_call(client, profile_ready):
     [
         (BudgetExceeded("limit"), "Месячный лимит"),
         (PeakHoursDeferred("peak"), "часы пик"),
-        (LLMError("boom"), "Ошибка обращения к DeepSeek: boom"),
+        (LLMError("boom"), "Ошибка обращения к LLM: boom"),
     ],
 )
 def test_rebuild_llm_errors_are_400_and_keep_profile(client, profile_ready, error, text):

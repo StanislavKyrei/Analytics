@@ -201,7 +201,7 @@ def budget_banner(meter: dict | None = None) -> str | None:
         return None
     return (
         f"Лимит исчерпан: за месяц потрачено {usd(spent)} из {usd(limit)}. "
-        "Вызовы DeepSeek остановлены до следующего месяца или до повышения лимита."
+        "Вызовы LLM остановлены до следующего месяца или до повышения лимита."
     )
 
 

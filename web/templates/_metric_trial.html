@@ -16,7 +16,7 @@
 <div id="metric-trial">
   <div class="card-body">
     <p class="meta">Метрика считается по выбранным постам без сохранения: в базу значения не пишутся,
-      это платный вызов DeepSeek.</p>
+      это платный вызов LLM.</p>
     <form hx-post="/metrics/{{ m.id }}/trial" hx-target="#trial-result" hx-swap="innerHTML"
           hx-indicator="#trial-wait" hx-disabled-elt="find button" class="filters">
       <label>Канал

@@ -40,7 +40,7 @@
 <div id="prompt-trial">
   <div class="card-body">
   <p class="meta">Версия прогоняется по выбранным постам без сохранения: в базу ничего не пишется,
-    метрики не считаются, это платный вызов DeepSeek. Слева — сохранённое извлечение поста,
+    метрики не считаются, это платный вызов LLM. Слева — сохранённое извлечение поста,
     справа — результат этой версии.</p>
   <form hx-post="/prompts/{{ prompt.id }}/trial" hx-target="#trial-result" hx-swap="innerHTML"
         hx-indicator="#trial-wait" hx-disabled-elt="find button" class="filters">

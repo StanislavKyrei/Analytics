@@ -402,7 +402,7 @@ def test_build_now_rejected_request_shows_error_and_creates_nothing(client, db):
     response = client.post("/digests/build")
 
     assert response.status_code == 400
-    assert "Ошибка обращения к DeepSeek" in response.text
+    assert "Ошибка обращения к LLM" in response.text
     assert "HTTP 400" in response.text
     assert db.scalar(select(func.count()).select_from(Digest)) == 0
 

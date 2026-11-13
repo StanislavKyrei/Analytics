@@ -53,7 +53,7 @@ def test_touch_heartbeat_swallows_errors(tmp_path):
 # --- run_llm_steps -----------------------------------------------------------------------------
 
 
-def test_run_llm_steps_beats_after_every_step_including_failed():
+def test_run_llm_steps_beats_after_every_step_including_failed(db):
     events: list[str] = []
 
     def ok(session):
@@ -71,7 +71,7 @@ def test_run_llm_steps_beats_after_every_step_including_failed():
     )
 
     worker_main.run_llm_steps(
-        settings, lambda: nullcontext(None), steps, heartbeat=lambda: events.append("beat")
+        settings, lambda: nullcontext(db), steps, heartbeat=lambda: events.append("beat")
     )
 
     assert events == ["ok", "beat", "broken", "beat", "ok", "beat"]

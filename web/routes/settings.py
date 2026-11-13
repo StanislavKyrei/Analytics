@@ -69,21 +69,17 @@ def recent_calls(session: Session, n: int = CALLS_LIMIT) -> list[LlmUsage]:
     )
 
 
-CHECKLIST = "docs/CHECKLIST.md"
-
-# Hints for what is not set / not working. DeepSeek is configured in `.env` (the checklist is
-# named by path: the admin does not serve repository files); Telegram, the bot and the chats live
-# in the database and are set up in the developer section. Secret values are never shown.
+# Hints for what is not set / not working. LLM providers and models are set up in the "LLM models"
+# section (/llm); Telegram, the bot and the chats live in the database and are set up in the
+# developer section. Secret values are never shown.
 DEV_SECTION = "в разделе «Разработчик» (/dev)"
 TELEGRAM_HINTS = {
     "no_account": f"Добавьте аккаунт и сделайте его активным {DEV_SECTION}",
     "not_authorized": f"Аккаунт не авторизован: войдите заново {DEV_SECTION}",
     "secret_unreadable": f"Секрет не читается: введите данные заново {DEV_SECTION}",
 }
-DEEPSEEK_HINTS = {
-    "no_key": f"Заполните DEEPSEEK_API_KEY в .env — см. {CHECKLIST}",
-    "rejected": f"Проверьте DEEPSEEK_API_KEY в .env: ключ не принят — см. {CHECKLIST}",
-}
+LLM_HINT = "Проверьте ключ и включённость назначенных моделей в разделе «Модели LLM» (/llm)"
+DEEPSEEK_HINTS = {"no_key": LLM_HINT, "rejected": LLM_HINT}
 FLAG_ROWS = (
     ("bot", "Бот"),
     ("urgent_chat", "Срочные уведомления"),
@@ -156,7 +152,7 @@ def system_state(session: Session) -> dict:
             "hint": TELEGRAM_HINTS.get(telegram),
         },
         {
-            "label": "DeepSeek",
+            "label": "LLM",
             "value": worker_status.DEEPSEEK_LABELS.get(deepseek, deepseek),
             "ok": deepseek == "ok",
             "hint": DEEPSEEK_HINTS.get(deepseek),

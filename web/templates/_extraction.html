@@ -120,7 +120,7 @@
 {% if can_reextract %}
 <form hx-post="/posts/{{ post.id }}/reextract" hx-target="{{ target }}" hx-swap="innerHTML"
       hx-indicator="#reextract-wait-{{ post.id }}" hx-disabled-elt="find button"
-      hx-confirm="Извлечь заново? Это платный вызов DeepSeek." class="review">
+      hx-confirm="Извлечь заново? Это платный вызов LLM." class="review">
   <button type="submit" class="paid">Извлечь заново (≈ {{ estimate|usd }})</button>
   <span id="reextract-wait-{{ post.id }}" class="htmx-indicator">идёт извлечение…</span>
 </form>

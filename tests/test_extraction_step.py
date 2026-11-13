@@ -8,7 +8,7 @@ from pydantic import SecretStr
 from sqlalchemy import select
 
 from core.config import Settings
-from core.db.models import Channel, Extraction, Post, Prompt
+from core.db.models import Channel, Extraction, LlmModel, Post, Prompt
 from core.extraction.step import BATCH_SIZE, extraction_step, retry_errors
 from core.llm_gateway import (
     BudgetExceeded,
@@ -18,6 +18,8 @@ from core.llm_gateway import (
     LLMResult,
     PeakHoursDeferred,
 )
+from core.llm_gateway import registry as reg
+from tests.test_llm_registry import new_model, new_provider, route, seed_model_id
 from worker import main as worker_main
 
 LONG = "Министр сообщил, что поставки нефти в регионе вырастут на пять процентов."
@@ -345,18 +347,89 @@ def _settings(key):
     return Settings(deepseek_api_key=SecretStr(key) if key is not None else None)
 
 
-def test_worker_skips_llm_steps_without_key(monkeypatch, caplog):
-    monkeypatch.setattr(worker_main, "_warned_no_key", False)
+def test_worker_skips_llm_steps_without_key(db, monkeypatch, caplog):
+    monkeypatch.setattr(worker_main, "_warned", set())
     called = []
     steps = [("one", lambda s: called.append(1) or 1)]
 
     with caplog.at_level(logging.WARNING, logger="worker"):
-        for key in (None, "  "):
-            result = worker_main.run_llm_steps(_settings(key), lambda: nullcontext(None), steps)
+        for _ in range(2):
+            result = worker_main.run_llm_steps(_settings(None), lambda: nullcontext(db), steps)
             assert result == worker_main.LLMStepsResult({}, False, None)
 
     assert called == []
-    assert sum("DEEPSEEK_API_KEY" in r.message for r in caplog.records) == 1  # warned once
+    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1  # one warning per process
+    assert "нет ключа" in warnings[0]
+
+
+def test_worker_seed_model_with_env_key_runs_all_steps(db, monkeypatch):
+    monkeypatch.setattr(worker_main, "_warned", set())
+    steps = [(name, lambda s: 1) for name, _ in worker_main.LLM_STEPS]
+    assert [name for name, _ in steps] == list(worker_main.STEP_ROUTES)
+
+    result = worker_main.run_llm_steps(_settings("key"), lambda: nullcontext(db), steps)
+
+    assert result.results == dict.fromkeys(worker_main.STEP_ROUTES, 1)
+
+
+def test_worker_skips_only_the_step_whose_model_is_not_ready(db, monkeypatch, caplog):
+    monkeypatch.setattr(worker_main, "_warned", set())
+    provider = new_provider(db, name="NoKey")
+    model = new_model(db, provider)
+    reg.save_routes(db, route(db, extraction=model.id))
+    provider.api_key_enc = None
+    db.flush()
+    called = []
+
+    def step(name):
+        return lambda s: called.append(name) or 1
+
+    steps = [("extraction", step("extraction")), ("digest", step("digest"))]
+
+    with caplog.at_level(logging.WARNING, logger="worker"):
+        for _ in range(2):
+            result = worker_main.run_llm_steps(_settings("key"), lambda: nullcontext(db), steps)
+            assert result.results == {"digest": 1}  # digest uses the default (ready) model
+
+    assert called == ["digest", "digest"]
+    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "extraction" in warnings[0] and "NoKey" in warnings[0]
+
+
+def test_worker_new_reason_warns_again(db, monkeypatch, caplog):
+    monkeypatch.setattr(worker_main, "_warned", set())
+    steps = [("extraction", lambda s: 1)]
+    model = db.get(LlmModel, seed_model_id(db))
+
+    with caplog.at_level(logging.WARNING, logger="worker"):
+        worker_main.run_llm_steps(_settings(None), lambda: nullcontext(db), steps)
+        model.is_enabled = False
+        db.flush()
+        worker_main.run_llm_steps(_settings("key"), lambda: nullcontext(db), steps)
+
+    assert sum(r.levelno == logging.WARNING for r in caplog.records) == 2
+
+
+def test_worker_failed_model_check_skips_all_steps(monkeypatch, caplog):
+    called = []
+
+    class Broken:
+        def __enter__(self):
+            raise RuntimeError("no database")
+
+        def __exit__(self, *exc):
+            return False
+
+    with caplog.at_level(logging.ERROR, logger="worker"):
+        result = worker_main.run_llm_steps(
+            _settings("key"), Broken, [("one", lambda s: called.append(1) or 1)]
+        )
+
+    assert called == []
+    assert result == worker_main.LLMStepsResult({}, False, None)
+    assert any("checking LLM models failed" in r.message for r in caplog.records)
 
 
 def test_worker_step_errors_do_not_stop_other_steps(db):

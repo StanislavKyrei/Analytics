@@ -35,10 +35,11 @@ DISK_FREE_MIN_PCT = 15  # free space below this (percent) is a bad `disk` event
 TELEGRAM_BAD = ("no_account", "not_authorized", "secret_unreadable")
 STEP_SIG_TEXT_LIMIT = 100
 
-# Admin page the message links to: Telegram problems are fixed in /dev, the rest in /settings.
+# Admin page the message links to: Telegram problems are fixed in /dev, the LLM key in /llm,
+# the rest in /settings.
 EVENT_PATH = {
     "telegram": "/dev",
-    "deepseek": "/settings",
+    "deepseek": "/llm",
     "budget": "/settings",
     "disk": "/settings",
     "step_error": "/settings",
@@ -53,8 +54,8 @@ TELEGRAM_TEXTS = {
 }
 RECOVERY_TEXTS = {
     "telegram": "Восстановлено: аккаунт Telegram снова работает, сбор постов идёт.",
-    "deepseek": "Восстановлено: ключ DeepSeek снова принимается.",
-    "budget": "Восстановлено: месячный бюджет DeepSeek больше не исчерпан.",
+    "deepseek": "Восстановлено: ключ LLM снова принимается.",
+    "budget": "Восстановлено: месячный бюджет LLM больше не исчерпан.",
     "disk": "Восстановлено: на диске снова достаточно места.",
 }
 
@@ -92,8 +93,7 @@ def _telegram(status: dict[str, Any], admin_url: str) -> Check:
 def _deepseek(status: dict[str, Any], admin_url: str) -> Check:
     if status.get("deepseek") == "rejected":
         text = (
-            "Ключ DeepSeek не принят: извлечение и сводки остановлены.\n"
-            f"{_link('deepseek', admin_url)}"
+            f"Ключ LLM не принят: извлечение и сводки остановлены.\n{_link('deepseek', admin_url)}"
         )
         return Check(True, "rejected", text)
     return Check(False, "", "")
@@ -104,7 +104,7 @@ def _budget(session: Session, now: datetime, admin_url: str) -> Check:
     spent = month_spent(session, now)
     if spent >= limit:
         text = (
-            f"Месячный бюджет DeepSeek исчерпан: ${spent:.2f} из ${limit:.2f}. "
+            f"Месячный бюджет LLM исчерпан: ${spent:.2f} из ${limit:.2f}. "
             "Обработка постов приостановлена до начала следующего месяца или до повышения лимита.\n"
             f"{_link('budget', admin_url)}"
         )

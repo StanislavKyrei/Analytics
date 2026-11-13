@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, date, datetime
 
 import pytest
@@ -7,11 +8,14 @@ from sqlalchemy.exc import IntegrityError
 
 from core.db.models import (
     DRAFT_STATUSES,
+    LLM_PROVIDER_KINDS,
     Channel,
     Digest,
     Draft,
     Extraction,
     Forecast,
+    LlmModel,
+    LlmProvider,
     LlmUsage,
     Metric,
     MetricRun,
@@ -1332,4 +1336,236 @@ def test_migration_0014_adds_telegram_tables_and_downgrades_to_0013():
 
         command.upgrade(config, "head")
         assert "target_id" in {c["name"] for c in inspect(engine).get_columns("drafts")}
+        engine.dispose()
+
+
+_PRICES = {"input": 1, "input_cached": 0.1, "output": 2, "peak_multiplier": 3}
+
+
+def _provider(db, name="Other", kind="openai_compat") -> LlmProvider:
+    provider = LlmProvider(name=name, kind=kind, base_url="https://api.example.com/v1")
+    db.add(provider)
+    db.flush()
+    return provider
+
+
+def _llm_model(db, provider, model_name="m1") -> LlmModel:
+    model = LlmModel(
+        provider_id=provider.id, model_name=model_name, label=model_name, prices=_PRICES
+    )
+    db.add(model)
+    db.flush()
+    return model
+
+
+def _usage(db, **kwargs) -> LlmUsage:
+    row = LlmUsage(purpose="extraction", priority="daily", model="x", **kwargs)
+    db.add(row)
+    db.flush()
+    return row
+
+
+def test_llm_seed_on_clean_database(db):
+    provider = db.scalars(select(LlmProvider)).one()
+    model = db.scalars(select(LlmModel)).one()
+
+    assert (provider.name, provider.kind, provider.base_url) == (
+        "DeepSeek",
+        "deepseek",
+        "https://api.deepseek.com",
+    )
+    assert provider.api_key_enc is None and provider.is_enabled
+    assert provider.last_check_at is None and provider.updated_at is not None
+    assert (model.provider_id, model.model_name, model.label) == (
+        provider.id,
+        "deepseek-flash",
+        "DeepSeek Flash",
+    )
+    assert model.json_mode and model.is_enabled and model.max_output_tokens is None
+    assert model.prices == {
+        "input": 0.15,
+        "input_cached": 0.003,
+        "output": 0.60,
+        "peak_multiplier": 2,
+    }
+    assert model.peak_hours_utc == [[1, 4], [6, 10]]
+    routes = db.get(Setting, "llm_routes").value
+    assert routes == {
+        "default": model.id,
+        "extraction": None,
+        "metric_run": None,
+        "digest": None,
+        "draft": None,
+        "channel_quick": None,
+        "profile": None,
+    }
+
+
+def test_llm_provider_kind_check(db):
+    assert LLM_PROVIDER_KINDS == ("deepseek", "openai_compat")
+    _provider(db, "A", "deepseek")
+    _provider(db, "B", "openai_compat")
+
+    with pytest.raises(IntegrityError):
+        _provider(db, "C", "weird")
+
+
+def test_llm_provider_name_unique(db):
+    _provider(db, "Same")
+
+    with pytest.raises(IntegrityError):
+        _provider(db, "Same")
+
+
+def test_llm_model_unique_per_provider(db):
+    first = _provider(db, "A")
+    second = _provider(db, "B")
+    _llm_model(db, first, "m")
+    _llm_model(db, second, "m")  # same name under another provider is fine
+
+    with pytest.raises(IntegrityError):
+        _llm_model(db, first, "m")
+
+
+def test_llm_model_defaults(db):
+    provider = _provider(db)
+    model = LlmModel(provider_id=provider.id, model_name="m", label="M", prices=_PRICES)
+    db.add(model)
+    db.flush()
+    db.refresh(model)
+
+    assert model.peak_hours_utc == []
+    assert model.json_mode and model.is_enabled
+    assert model.note is None and model.max_output_tokens is None
+
+
+def test_llm_provider_with_models_is_not_deleted(db):
+    provider = _provider(db)
+    _llm_model(db, provider)
+
+    with pytest.raises(IntegrityError):
+        db.execute(text("DELETE FROM llm_providers WHERE id = :id"), {"id": provider.id})
+
+
+def test_llm_usage_model_id_set_null_on_model_delete(db):
+    model = _llm_model(db, _provider(db))
+    row = _usage(db, model_id=model.id)
+    plain = _usage(db)
+    assert plain.model_id is None
+
+    db.execute(text("DELETE FROM llm_models WHERE id = :id"), {"id": model.id})
+    db.expire(row)
+
+    assert row.model_id is None
+
+
+def test_llm_usage_model_id_requires_model(db):
+    with pytest.raises(IntegrityError):
+        _usage(db, model_id=999999)
+
+
+def _llm_state(url):
+    engine = create_engine(url)
+    with engine.connect() as conn:
+        rows = conn.execute(text("SELECT model, model_id FROM llm_usage ORDER BY id")).all()
+        model = conn.execute(
+            text(
+                "SELECT id, prices, peak_hours_utc FROM llm_models "
+                "WHERE model_name = 'deepseek-flash'"
+            )
+        ).one()
+    engine.dispose()
+    return rows, model
+
+
+def _seed_usage_0015(engine, prices, peaks):
+    with engine.begin() as conn:
+        for key, value in (("llm_prices", prices), ("peak_hours_utc", peaks)):
+            conn.execute(
+                text("UPDATE settings SET value = CAST(:v AS jsonb) WHERE key = :k"),
+                {"k": key, "v": json.dumps(value)},
+            )
+        for model in ("deepseek-flash", "other-model"):
+            conn.execute(
+                text(
+                    "INSERT INTO llm_usage (purpose, priority, model) "
+                    "VALUES ('extraction', 'daily', :m)"
+                ),
+                {"m": model},
+            )
+
+
+def test_migration_0016_backfills_usage_and_takes_prices_from_settings():
+    prices = {"input": 0.5, "input_cached": 0.05, "output": 1.5, "peak_multiplier": 4}
+    peaks = [[2, 3]]
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0015")
+        engine = create_engine(url)
+        _seed_usage_0015(engine, prices, peaks)
+        command.upgrade(config, "0016")
+
+        rows, model = _llm_state(url)
+        assert rows[0][0] == "deepseek-flash" and rows[0][1] == model[0]
+        assert rows[1][0] == "other-model" and rows[1][1] is None
+        assert model[1] == prices and model[2] == peaks
+        engine.dispose()
+
+
+def test_migration_0016_uses_fallback_prices_when_settings_are_broken():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0015")
+        engine = create_engine(url)
+        _seed_usage_0015(engine, "broken", "broken")
+        command.upgrade(config, "0016")
+
+        _rows, model = _llm_state(url)
+        assert model[1] == {
+            "input": 0.15,
+            "input_cached": 0.003,
+            "output": 0.60,
+            "peak_multiplier": 2,
+        }
+        assert model[2] == [[1, 4], [6, 10]]
+        engine.dispose()
+
+
+def test_migration_0016_keeps_existing_llm_routes():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0015")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO settings (key, value) VALUES ('llm_routes', '{\"default\": 7}')")
+            )
+        command.upgrade(config, "0016")
+        with engine.connect() as conn:
+            value = conn.execute(
+                text("SELECT value FROM settings WHERE key = 'llm_routes'")
+            ).scalar()
+        assert value == {"default": 7}
+        engine.dispose()
+
+
+def test_migration_0016_downgrades_to_0015_and_returns():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "head")
+        engine = create_engine(url)
+        assert {"llm_providers", "llm_models"} <= set(inspect(engine).get_table_names())
+
+        command.downgrade(config, "0015")
+        assert not {"llm_providers", "llm_models"} & set(inspect(engine).get_table_names())
+        assert "model_id" not in {c["name"] for c in inspect(engine).get_columns("llm_usage")}
+        with engine.connect() as conn:
+            keys = {r[0] for r in conn.execute(text("SELECT key FROM settings"))}
+        assert "llm_routes" not in keys
+        assert {"llm_prices", "peak_hours_utc"} <= keys  # the old settings stay
+
+        command.upgrade(config, "head")
+        assert "model_id" in {c["name"] for c in inspect(engine).get_columns("llm_usage")}
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM llm_models")).scalar() == 1
         engine.dispose()

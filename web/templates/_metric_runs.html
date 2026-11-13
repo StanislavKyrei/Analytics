@@ -66,7 +66,7 @@
 <div id="metric-run-section">
   <div class="card-body">
     <p class="meta">Значения метрики (текущая версия {{ m.version }}) считаются для уже разобранных постов
-      в фоне, воркером; это платные вызовы DeepSeek. Ни один канал не отмечен — все каналы.</p>
+      в фоне, воркером; это платные вызовы LLM. Ни один канал не отмечен — все каналы.</p>
     <form hx-post="/metrics/{{ m.id }}/runs" hx-target="#metric-runs" hx-swap="outerHTML">
       <div hx-get="/metrics/{{ m.id }}/runs/estimate" hx-trigger="change" hx-include="closest form"
            hx-target="#run-confirm" hx-swap="outerHTML">

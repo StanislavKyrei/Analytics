@@ -8,7 +8,7 @@
 
 ## Инварианты
 - Схема меняется только миграцией. Миграции применяются при старте web (`alembic upgrade head` в `docker-compose.yml`, сервис `web`); вручную — команда «Команды» в корневом `CLAUDE.md`.
-- Новая миграция — отдельный файл `versions/NNNN_<что>.py`, где `NNNN` — следующий после последнего в `versions/` (сейчас последний `0015_draft_publishing.py`). `revision = "NNNN"`, `down_revision` — `revision` предыдущего: цепочка без ветвлений. Образец — самый новый файл (шапка `Revision ID` / `Revises` / `Create Date`, `upgrade`, `downgrade`).
+- Новая миграция — отдельный файл `versions/NNNN_<что>.py`, где `NNNN` — следующий после последнего в `versions/` (сейчас последний `0016_llm_models.py`). `revision = "NNNN"`, `down_revision` — `revision` предыдущего: цепочка без ветвлений. Образец — самый новый файл (шапка `Revision ID` / `Revises` / `Create Date`, `upgrade`, `downgrade`).
 - `downgrade` есть всегда и обратен `upgrade`; на миграции в `tests/test_models.py` есть тесты `test_migration_NNNN_…downgrades_to_…` (`upgrade` до прошлой версии, данные, `upgrade`, `downgrade`, снова `head`). Данные при откате не теряют молча: `0009` переводит `review` в `rejected`, `0004` удаляет только свои ключи настроек.
 - Модель в `models.py` правят в той же подзадаче, что и миграцию. Расхождение моделей и миграций тесты сами не ловят: схему они строят из миграций, а не из моделей.
 - Время — `DateTime(timezone=True)`, в базе UTC; показ в Asia/Tbilisi (`app_tz` в `core/config.py`) — задача слоя отображения, не этого пакета. `created_at` — `server_default=func.now()`.
@@ -27,6 +27,8 @@
 - `uq_tg_accounts_active` — частичный по `is_active`: один активный аккаунт-коллектор; `uq_tg_accounts_phone` — телефон уникален, `NULL` не конфликтует.
 - `uq_tg_targets_kind_chat` (`kind`, `chat_id`) — один чат на вид цели; `uq_tg_targets_default_publish` — частичный по `kind` `WHERE is_default`: один основной канал публикации; `ck_tg_targets_default_publish` — `is_default` только у `publish`.
 - `tg_targets.bot_id` → `tg_bots` `ON DELETE RESTRICT` (бота с целями не удалить); `drafts.target_id` → `tg_targets` `ON DELETE SET NULL` (удаление канала не ломает историю черновиков).
+- `uq_llm_providers_name` (`name`) — одно имя провайдера LLM; `uq_llm_models_provider_model` (`provider_id`, `model_name`) — одна модель с таким именем у провайдера; `ck_llm_providers_kind` — `kind` из `LLM_PROVIDER_KINDS`.
+- `llm_models.provider_id` → `llm_providers` `ON DELETE RESTRICT` (провайдера с моделями не удалить); `llm_usage.model_id` → `llm_models` `ON DELETE SET NULL` (удаление модели не ломает историю расходов).
 - `metrics.code` `unique`; `settings.key` — первичный ключ, на нём построен upsert в `set_setting`.
 
 ## Ловушки
@@ -41,6 +43,6 @@
 - Новая таблица или колонка: тест умолчаний, тест каждого `CHECK` / уникального ограничения, тест отката по образцу `test_migration_0013_adds_cursor_columns_and_downgrades_to_0012`.
 
 ## Связи
-- `docs/ARCHITECTURE.md`, «Миграции» (таблица 0001–0015), «Настройки (таблица settings)», «Статусы каналов и постов».
+- `docs/ARCHITECTURE.md`, «Миграции» (таблица 0001–0016), «Настройки (таблица settings)», «Статусы каналов и постов».
 - `mcp_server/db_role.py` — роль только на чтение поверх этих таблиц.
 - Запись и upsert по этим индексам делают `core/collector/`, `core/extraction/`, `core/metrics/`, `core/digest/`.

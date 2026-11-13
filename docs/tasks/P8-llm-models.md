@@ -134,37 +134,37 @@
 Результат: провайдеры и модели — в базе; шлюз выбирает модель по задаче или явному `model_id`, берёт её цены, пики, ключ, параметры; работает на засеянной модели DeepSeek с ключом из `.env`, как раньше.
 Проверка пункта: все тесты и линтер зелёные; миграции применяются на чистой базе и на копии рабочей; после `docker compose up -d --build` воркер работает (в логах нет «LLM steps are skipped», новые строки `llm_usage` с `model_id`).
 
-- [ ] 2.1 Миграция 0016 и модели
+- [x] 2.1 Миграция 0016 и модели
   Файлы: `core/db/migrations/versions/0016_llm_models.py`, `core/db/models.py` (`LlmProvider`, `LlmModel`, `LlmUsage.model_id`, `LLM_PROVIDER_KINDS`), `tests/test_models.py`.
   Что сделать: по «Общим решениям» (Таблицы). Образец шапки — `0015_draft_publishing.py`; ключ настроек — `ON CONFLICT DO NOTHING` (образец `0004_llm_usage.py`). Тесты: сид на чистой базе (провайдер, модель, `llm_routes.default` = id модели, остальные `null`); CHECK `kind`; уникальность имени провайдера и пары (провайдер, model_name); FK `RESTRICT` (провайдер с моделью не удаляется); `SET NULL` у `llm_usage.model_id`; на `temp_database()`: `upgrade 0015` → строки `llm_usage` с `model='deepseek-flash'` и другой моделью + свои `llm_prices`/`peak_hours_utc` → `upgrade head` → у первой `model_id` проставлен, у второй `NULL`, цены и пики модели взяты из настроек; с повреждённым `llm_prices` (строка) — запасные цены; `downgrade 0015` убирает таблицы, колонку, `llm_routes`, а `llm_prices` остаётся; снова `head`.
   Готово, когда: тесты `tests/test_models.py` и все тесты зелёные, линтер зелёный.
   Документация: `docs/ARCHITECTURE.md` «Миграции» (строка 0016, цепочка до 0016), «Настройки» (`llm_routes`; у `llm_prices`, `peak_hours_utc` — «после 0016 не читаются»); `core/db/CLAUDE.md` (последняя миграция 0016, новые уникальные и FK в «Идемпотентность держится на индексах»).
 
-- [ ] 2.2 `core/llm_gateway/registry.py`
+- [x] 2.2 `core/llm_gateway/registry.py`
   Файлы: `core/llm_gateway/registry.py` (новый), `core/llm_gateway/__init__.py` (экспорт `LLMSetupError`, `resolve_model`), `tests/test_llm_registry.py` (новый).
   Что сделать: всё из «Общих решений» (Модуль registry). Шифрование ключа — `core.secrets_box.encrypt`/`decrypt` (как `create_bot`/`bot_token` в `core/telegram_setup.py`). Тесты: `resolve_model` — явный id, маршрут по `purpose` и по `*_trial` (`extraction_trial` → `extraction`), `null` → default, `ping` → default; выключенная модель / выключенный провайдер / несуществующий id → `LLMError`; `provider_api_key`: ключ из базы, `kind=deepseek` без ключа → из окружения (подменить `Settings`), `openai_compat` без ключа → `None`, нечитаемый шифротекст → `None`; `validate_base_url` (https ок; `http://localhost:11434/v1`, `http://127.0.0.1`, `http://host.docker.internal` ок; `http://example.com`, `ftp://`, `https://user:pass@host`, пустой, длинный → `LLMSetupError`); `update_provider` со сменой `base_url` стирает ключ, без смены — нет; `updated_at` меняется при каждом изменении; запреты: выключить/удалить назначенную модель (в т. ч. default), выключить провайдера назначенной модели, удалить провайдера с моделями, удалить модель с историей `llm_usage`; `save_routes` (без default, выключенная модель, неизвестная → ошибка); `provider_secrets` возвращает ключи и пропускает нечитаемые; ключ не встречается в тексте ни одной `LLMSetupError`.
   Готово, когда: новые тесты, все тесты и линтер зелёные.
   Документация: `core/llm_gateway/CLAUDE.md` — точка входа `registry.py` и её инварианты (не коммитит, ключ только шифротекстом, смена `base_url` стирает ключ, запасной ключ окружения только для `deepseek`).
 
-- [ ] 2.3 `call_llm` по модели
+- [x] 2.3 `call_llm` по модели
   Файлы: `core/llm_gateway/client.py`, `tests/test_llm_client.py`.
   Что сделать: всё из «Общих решений» (Шлюз). Существующие тесты, которые пишут `llm_prices`/`peak_hours_utc` в `settings`, переписать на цены и пики модели (сидовой или созданной в тесте через `registry`). Новые тесты (на `FakeClient`): маршрут по `purpose` и `default`; явный `model_id` важнее маршрута; выключенная модель / провайдер → `LLMError`, `FakeClient.calls` пуст, строки `llm_usage` нет; без `client` и без ключа → `LLMError` без записи (подменить `get_client`-путь: `openai_compat` без ключа); цены и пики берутся у модели (модель без пиков: `backfill` в 2:00 UTC не откладывается); `extra_body.thinking` есть у `deepseek` и нет у `openai_compat`; `json_mode=false` у модели → нет `response_format`, ответ в обёртке ```` ```json ```` разбирается, мусор → `LLMBadResponse`; кеш из `prompt_tokens_details.cached_tokens`; `max_output_tokens` модели уменьшает `max_tokens`; `llm_usage.model`/`model_id` и `LLMResult.model`/`model_id`; текст `LLMAuthError` содержит имя провайдера и не содержит текста API; кеш клиентов: смена `updated_at` провайдера даёт новый клиент (проверить через подмену `openai.OpenAI` фабрикой-фейком, без сети).
   Готово, когда: `tests/test_llm_client.py`, все тесты и линтер зелёные.
   Документация: `core/llm_gateway/CLAUDE.md` — переписать инварианты «Модель одна» (→ модель по маршруту), «thinking передаётся всегда» (→ только `deepseek`), JSON-режим (→ по `json_mode` модели, иначе снятие обёртки), ловушку «нет `DEEPSEEK_API_KEY`» (→ нет ключа у провайдера); `docs/ARCHITECTURE.md` «Шлюз LLM» — выбор модели, цены и пики модели, бюджет общий, таблица исключений (`LLMError` — «нет ключа у провайдера модели»).
 
-- [ ] 2.4 Статистика и оценка по модели
+- [x] 2.4 Статистика и оценка по модели
   Файлы: `core/llm_gateway/stats.py`, `tests/test_llm_stats.py`.
   Что сделать: `avg_cost_per_item`, `cache_share`, `estimate_cost` с `model_id`; `model_stats(session, now, days=30)` — по «Общим решениям». Импорт `routed_model_id` из `registry` (без циклического импорта: `registry` не импортирует `stats`). Тесты: история двух моделей — оценка по назначенной на задачу и по явному `model_id`; нет истории у модели → `FALLBACK_COST_*` даже при истории другой; `model_stats` — вызовы, доля ok, расход, средняя цена поста извлечения, средние токены; строки старше 30 дней не входят; модель без вызовов отсутствует в словаре.
   Готово, когда: тесты и линтер зелёные.
   Документация: `docs/ARCHITECTURE.md` «Шлюз LLM», абзац «Оценка в админке» (по модели задачи).
 
-- [ ] 2.5 Воркер, статус и уведомления по моделям
+- [x] 2.5 Воркер, статус и уведомления по моделям
   Файлы: `worker/main.py`, `core/worker_status.py`, `core/alerts.py`, тесты воркера (найти `grep -rln "run_llm_steps\|_has_llm_key" tests`), `tests/test_worker_status.py`, `tests/test_alerts.py`.
   Что сделать: по «Общим решениям» (Воркер, статус, уведомления). `run_llm_steps(settings, session_factory, steps=None, heartbeat=...)` сохраняет сигнатуру из 1.1. `_deepseek_code(settings, session, auth_failed)` — по `model_ready` моделей из `llm_routes`. `DEEPSEEK_LABELS`: `no_key` → «модель не готова (нет ключа или выключена)». Тексты `core/alerts.py`: «Ключ LLM не принят…», «Месячный бюджет LLM исчерпан…», «Восстановлено: ключ LLM снова принимается.», ссылка для `deepseek` — `/llm`. Тесты: шаг с готовой моделью идёт, шаг с моделью без ключа пропускается, предупреждение одно за процесс; сидовая модель + `DEEPSEEK_API_KEY` → все шаги идут; `build_status` — `deepseek=no_key`, если у модели маршрута `extraction` (не default) нет ключа; ключ провайдера в тексте ошибки шага заменён на `***`; тексты уведомлений без «DeepSeek».
   Готово, когда: тесты и линтер зелёные.
   Документация: `docs/ARCHITECTURE.md` «Тик воркера» (вместо «Без `DEEPSEEK_API_KEY`…» — проверка моделей по шагам), «Состояние системы» (`deepseek` = состояние LLM, `provider_secrets` в `redact`), «Срочные уведомления» (тексты, ссылка `/llm`).
 
-- [ ] 2.6 Тексты «DeepSeek» в админке
+- [x] 2.6 Тексты «DeepSeek» в админке
   Файлы: `web/routes/channels.py`, `digests.py`, `drafts.py`, `metrics.py`, `posts.py`, `prompts.py`, `settings.py` (`system_state`: подпись «LLM», `DEEPSEEK_HINTS` → «Проверьте ключ и включённость назначенных моделей в разделе «Модели LLM» (/llm)»), `web/templating.py` (баннер бюджета), тесты, которые проверяют эти строки (`grep -rn "DeepSeek" tests`).
   Что сделать: заменить тексты на «Месячный лимит расходов на LLM исчерпан.» и «Ошибка обращения к LLM: …»; поправить тесты. Логику не трогать. Найти все места: `grep -rn "DeepSeek" web core --include=*.py --include=*.html` (комментарии про кеш DeepSeek в `core/extraction/build.py` — оставить).
   Готово, когда: `grep -rn "DeepSeek" web` находит только комментарии; тесты и линтер зелёные.

@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from core.config import Settings
 from core.db.models import Post, TgBot
 from core.db.settings import get_setting, set_setting
+from core.llm_gateway.registry import llm_routes, model_ready, provider_secrets
 from core.secrets_box import fallback_key_in_use, key_material
 from core.telegram_setup import default_publish_target, known_secrets, notify_routes
 
@@ -35,7 +36,7 @@ TELEGRAM_LABELS = {
 }
 DEEPSEEK_LABELS = {
     "ok": "ок",
-    "no_key": "нет ключа",
+    "no_key": "модель не готова (нет ключа или выключена)",
     "rejected": "ключ не принят",
 }
 
@@ -92,17 +93,18 @@ def redact(text: str, settings: Settings, extra: Iterable[str] = ()) -> str:
     return text[:ERROR_TEXT_LIMIT]
 
 
-def _is_set(value: Any) -> bool:
-    if value is None:
-        return False
-    if hasattr(value, "get_secret_value"):
-        value = value.get_secret_value()
-    return bool(str(value).strip())
+def _deepseek_code(settings: Settings, session: Session, auth_failed: bool) -> str:
+    """State of the LLM (the field keeps its old name `deepseek`).
 
-
-def _deepseek_code(settings: Settings, auth_failed: bool) -> str:
-    if not _is_set(settings.deepseek_api_key):
+    `no_key`: some model of `llm_routes` (default or assigned) is not ready (`model_ready`);
+    `rejected`: a provider did not accept the key; otherwise `ok`.
+    """
+    routes = llm_routes(session)
+    if routes["default"] is None:
         return "no_key"
+    for model_id in {v for v in routes.values() if v is not None}:
+        if model_ready(session, model_id, settings) is not None:
+            return "no_key"
     return "rejected" if auth_failed else "ok"
 
 
@@ -150,7 +152,11 @@ def build_status(
     if last_error is not None:
         error: dict[str, str] | None = {
             "step": last_error[0],
-            "text": redact(last_error[1], settings, extra=known_secrets(session)),
+            "text": redact(
+                last_error[1],
+                settings,
+                extra=[*known_secrets(session), *provider_secrets(session)],
+            ),
             "at": now.isoformat(),
         }
     else:
@@ -162,7 +168,7 @@ def build_status(
     return {
         "ts": now.isoformat(),
         "telegram": telegram,
-        "deepseek": _deepseek_code(settings, auth_failed),
+        "deepseek": _deepseek_code(settings, session, auth_failed),
         "bot": (session.scalar(select(func.count()).select_from(TgBot)) or 0) > 0,
         "urgent_chat": routes["urgent"] is not None,
         "digest_chat": routes["digest"] is not None,

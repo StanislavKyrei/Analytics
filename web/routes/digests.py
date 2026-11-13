@@ -167,13 +167,13 @@ def digests_build(request: Request, session: SessionDep, llm: LlmDep):
             # The LLM call goes first: the gateway commits the session after writing llm_usage.
             digest = build_digest(session, datetime.now(UTC), llm=llm)
         except BudgetExceeded:
-            return fail("Месячный лимит расходов на DeepSeek исчерпан.")
+            return fail("Месячный лимит расходов на LLM исчерпан.")
         except PeakHoursDeferred:
             return fail("Сейчас часы пик: вызов отложен, попробуйте позже.")
         except DigestFailed as e:
             return fail(str(e))
         except LLMError as e:
-            return fail(f"Ошибка обращения к DeepSeek: {e}")
+            return fail(f"Ошибка обращения к LLM: {e}")
         except LookupError:
             return fail("Нет активного промпта сводки.")
         if digest is None:

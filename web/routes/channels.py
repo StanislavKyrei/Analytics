@@ -561,13 +561,13 @@ def profile_rebuild(request: Request, channel_id: int, session: SessionDep, llm:
         build_profile(session, channel, llm)
         session.commit()
     except BudgetExceeded:
-        return fail("Месячный лимит расходов на DeepSeek исчерпан.")
+        return fail("Месячный лимит расходов на LLM исчерпан.")
     except PeakHoursDeferred:
         return fail("Сейчас часы пик: вызов отложен, попробуйте позже.")
     except LLMBadResponse as e:
         return fail(f"Модель ответила неверно дважды подряд: {e}")
     except LLMError as e:
-        return fail(f"Ошибка обращения к DeepSeek: {e}")
+        return fail(f"Ошибка обращения к LLM: {e}")
     except LookupError:
         return fail("Нет активного промпта профиля.")
     return _render_profile(request, session, channel, message="Профиль пересчитан.")

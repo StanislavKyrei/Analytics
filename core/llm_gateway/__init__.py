@@ -7,6 +7,7 @@ from core.llm_gateway.errors import (
     LLMRejected,
     PeakHoursDeferred,
 )
+from core.llm_gateway.registry import LLMSetupError, resolve_model
 from core.llm_gateway.split import split_on_reject
 
 __all__ = [
@@ -16,7 +17,9 @@ __all__ = [
     "LLMError",
     "LLMRejected",
     "LLMResult",
+    "LLMSetupError",
     "PeakHoursDeferred",
     "call_llm",
+    "resolve_model",
     "split_on_reject",
 ]

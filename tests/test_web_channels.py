@@ -1526,3 +1526,42 @@ def test_feed_page_out_of_range_is_422(client, db, page):
     ch = make_channel(db)
     assert client.get(f"/channels/{ch.id}", params={"page": page}).status_code == 422
     assert client.get(f"/channels/{ch.id}/posts", params={"page": page}).status_code == 422
+
+
+# --- topics come from settings.topics ---
+
+NEW_TOPIC = {"code": "ai_tech", "title": "ИИ и технологии", "hint": "модели, чипы"}
+
+
+def test_new_topic_from_settings_is_a_filter_option_and_filter(client, db):
+    from core.topics import DEFAULT_TOPICS
+
+    set_setting(db, "topics", [*DEFAULT_TOPICS, NEW_TOPIC])
+    ch = make_channel(db)
+    add_extraction(db, make_post(db, ch, 1, "post A"), ["ai_tech"])
+    add_extraction(db, make_post(db, ch, 2, "post B"), ["politics"])
+
+    html = feed_posts(client, ch, topic="ai_tech")
+
+    assert '<option value="ai_tech"' in html and "ИИ и технологии" in html
+    assert shown(html) == "A"
+
+
+def test_topic_removed_from_settings_is_ignored_in_filter(client, db):
+    set_setting(db, "topics", [NEW_TOPIC])
+    ch = make_channel(db)
+    make_post(db, ch, 1, "post A")
+    db.commit()
+
+    html = feed_posts(client, ch, topic="politics")
+
+    assert shown(html) == "A" and '<option value="politics"' not in html
+
+
+def test_review_shows_titles_from_settings_and_code_for_unknown(client, db):
+    set_setting(db, "topics", [NEW_TOPIC])
+    ch = make_review(db, suggestion={**SUGGESTION, "topics": ["ai_tech", "old_code"]})
+
+    html = client.get(f"/channels/{ch.id}").text
+
+    assert "ИИ и технологии, old_code" in html

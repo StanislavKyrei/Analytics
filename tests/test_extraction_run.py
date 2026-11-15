@@ -9,8 +9,9 @@ from core.extraction.build import build_prefix, prefix_hash
 from core.extraction.run import ExtractionFailed, extract_posts, save_results
 from core.forecasts import probability_for
 from core.llm_gateway import LLMBadResponse, LLMResult
+from core.topics import DEFAULT_TOPICS
 
-PROMPT = SimpleNamespace(id=None, text="ПРОМПТ извлечения")
+PROMPT = SimpleNamespace(id=None, text="ПРОМПТ извлечения", version=2)
 TEXT1 = "Аналитик считает, что нефть подорожает к весне до 100 долларов. Это точно."
 TEXT2 = "Сегодня ОПЕК+ обсуждает квоты на добычу нефти."
 
@@ -114,7 +115,7 @@ def test_extract_posts_builds_batch_without_saving(db):
     call = llm.calls[0]
     assert call["purpose"] == "extraction" and call["priority"] == "daily"
     assert call["items"] == 2
-    assert call["system"] == batch.prefix == build_prefix(PROMPT.text, "")
+    assert call["system"] == batch.prefix == build_prefix(PROMPT.text, "", DEFAULT_TOPICS, 2)
     assert f'{{"id": {posts[0].id}, "date"' in call["user"]
     assert batch.snapshot_hash == prefix_hash(batch.prefix)
     assert batch.model == "fake-model"
@@ -235,6 +236,50 @@ def test_forecast_level_outside_scale_and_no_deadline(db):
     assert forecast.confidence_level == 3
     assert forecast.probability is None
     assert forecast.deadline is None
+
+
+def test_forecast_keeps_condition_and_hedge(db):
+    _set_scale(db)
+    posts = _posts(db, (TEXT1,))
+    claim = _forecast_claim("нефть подорожает к весне до 100 долларов")
+    claim["hedge"] = "скорее всего"
+    claim["forecast"]["condition"] = "если ОПЕК+ сократит добычу"
+    batch = extract_posts(
+        db,
+        posts,
+        "daily",
+        "extraction",
+        prompt=PROMPT,
+        llm=FakeLLM({"posts": [_answer(posts[0], [claim])]}),
+    )
+    save_results(db, batch)
+
+    forecast = db.scalars(select(Forecast)).one()
+    assert forecast.condition == "если ОПЕК+ сократит добычу"
+    assert forecast.hedge == "скорее всего"
+
+
+@pytest.mark.parametrize("empty", [None, "", "  "])
+def test_forecast_without_condition_and_hedge_is_null(db, empty):
+    _set_scale(db)
+    posts = _posts(db, (TEXT1,))
+    claim = _forecast_claim("нефть подорожает к весне до 100 долларов")
+    if empty is not None:
+        claim["hedge"] = empty
+        claim["forecast"]["condition"] = empty
+    batch = extract_posts(
+        db,
+        posts,
+        "daily",
+        "extraction",
+        prompt=PROMPT,
+        llm=FakeLLM({"posts": [_answer(posts[0], [claim])]}),
+    )
+    save_results(db, batch)
+
+    forecast = db.scalars(select(Forecast)).one()
+    assert forecast.condition is None
+    assert forecast.hedge is None
 
 
 def test_skip_does_not_create_forecasts(db):
@@ -492,7 +537,7 @@ def test_active_metric_goes_to_prefix_and_changes_hash(db):
         db, posts, "daily", "extraction", prompt=PROMPT, llm=FakeLLM({"posts": [_answer(posts[0])]})
     )
     assert plain.metrics == []
-    assert plain.prefix == build_prefix(PROMPT.text, "")
+    assert plain.prefix == build_prefix(PROMPT.text, "", DEFAULT_TOPICS, 2)
 
     metric = _make_metric(db)
     _make_metric(db, "draft_one", status="draft")  # draft metrics are not requested
@@ -500,7 +545,7 @@ def test_active_metric_goes_to_prefix_and_changes_hash(db):
     batch = extract_posts(db, posts, "daily", "extraction", prompt=PROMPT, llm=llm)
 
     assert batch.metrics == [metric]
-    assert batch.prefix == build_prefix(PROMPT.text, metrics_block([metric]))
+    assert batch.prefix == build_prefix(PROMPT.text, metrics_block([metric]), DEFAULT_TOPICS, 2)
     assert "### tone_x" in llm.calls[0]["system"]
     assert "draft_one" not in batch.prefix
     assert batch.snapshot_hash != plain.snapshot_hash
@@ -528,7 +573,7 @@ def test_metric_scope_by_channel(db):
     batch = extract_posts(
         db, posts, "daily", "extraction", prompt=PROMPT, llm=FakeLLM({"posts": [_answer(posts[0])]})
     )
-    assert batch.metrics == [] and batch.prefix == build_prefix(PROMPT.text, "")
+    assert batch.metrics == [] and batch.prefix == build_prefix(PROMPT.text, "", DEFAULT_TOPICS, 2)
 
 
 def test_save_results_saves_valid_metric_values_only(db, caplog):
@@ -589,7 +634,7 @@ def test_explicit_metrics_block_is_used_as_is_without_saving_values(db):
         db, posts, "daily", "extraction", prompt=PROMPT, llm=llm, metrics_block="## X"
     )
 
-    assert batch.prefix == build_prefix(PROMPT.text, "## X")
+    assert batch.prefix == build_prefix(PROMPT.text, "## X", DEFAULT_TOPICS, 2)
     assert batch.metrics == []
     save_results(db, batch)
     assert _metric_values(db) == {}
@@ -695,3 +740,33 @@ def test_repeated_saves_move_outcome_along_without_duplicates(db):
     resolved = db.scalars(select(Forecast).where(Forecast.outcome.is_not(None))).all()
     assert [f.extraction_id for f in resolved] == [last.id]
     assert resolved[0].resolved_at == datetime(2026, 11, 1, tzinfo=UTC)
+
+
+def test_extract_posts_reads_topics_setting(db):
+    from core.db.settings import set_setting
+
+    custom = [
+        {"code": "politics", "title": "Политика", "hint": ""},
+        {"code": "ai_tech", "title": "ИИ", "hint": ""},
+    ]
+    set_setting(db, "topics", custom)
+    db.flush()
+    posts = _posts(db, (TEXT2,))
+    llm = FakeLLM({"posts": [_answer(posts[0], topics=["ai_tech", "war_security"])]})
+
+    batch = extract_posts(db, posts, "daily", "extraction", prompt=PROMPT, llm=llm)
+
+    assert batch.prefix == build_prefix(PROMPT.text, "", custom, 2)
+    assert "war_security" not in batch.prefix
+    assert batch.snapshot_hash == prefix_hash(build_prefix(PROMPT.text, "", custom, 2))
+    assert batch.items[0].data["topics"] == ["ai_tech"]
+    assert batch.items[0].data["warnings"] == ['тема "war_security" не из списка — отброшена']
+
+
+def test_extract_posts_default_topics_hash_for_v2(db):
+    posts = _posts(db, (TEXT2,))
+    llm = FakeLLM({"posts": [_answer(posts[0])]})
+
+    batch = extract_posts(db, posts, "daily", "extraction", prompt=PROMPT, llm=llm)
+
+    assert batch.prefix == build_prefix(PROMPT.text, "", DEFAULT_TOPICS, 2)

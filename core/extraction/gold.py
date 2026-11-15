@@ -18,6 +18,7 @@ from core.extraction.run import ExtractionBatch, ExtractionFailed, extract_posts
 from core.extraction.schema import validate_extraction
 from core.extraction.step import BATCH_SIZE
 from core.llm_gateway import LLMResult, resolve_model, split_on_reject
+from core.topics import load_topics, topic_codes
 
 GOLD_MATCH_THRESHOLD = 80  # min fuzz.ratio of normalized claim texts to count as a pair
 
@@ -221,9 +222,8 @@ def update_item(session: Session, item_id: int, raw_json: str, note: str | None)
         raw = json.loads(raw_json)
     except ValueError as exc:
         raise ValueError(f"Неверный JSON: {exc}") from exc
-    data, _warnings = validate_extraction(
-        raw, item.post_id
-    )  # ExtractionSchemaError is a ValueError
+    # ExtractionSchemaError is a ValueError
+    data, _warnings = validate_extraction(raw, item.post_id, topic_codes(load_topics(session)))
     item.data = _clean_copy(data, item.post_id)
     item.note = (note or "").strip() or None
     session.flush()

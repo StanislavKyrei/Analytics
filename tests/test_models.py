@@ -30,6 +30,7 @@ from core.db.models import (
     TgBot,
     TgTarget,
 )
+from core.topics import DEFAULT_TOPICS, topic_codes
 from tests.dbutil import alembic_config, temp_database
 
 
@@ -1636,4 +1637,46 @@ def test_migration_0017_downgrades_to_0016_and_returns():
 
         command.upgrade(config, "head")
         assert {"gold_items", "gold_runs"} <= set(inspect(engine).get_table_names())
+        engine.dispose()
+
+
+def _topics_value(engine):
+    with engine.connect() as conn:
+        return conn.execute(text("SELECT value FROM settings WHERE key = 'topics'")).scalar()
+
+
+def test_migration_0018_seeds_topics_and_adds_forecast_columns(db):
+    columns = {c["name"]: c for c in inspect(db.get_bind()).get_columns("forecasts")}
+    assert columns["condition"]["nullable"] and columns["hedge"]["nullable"]
+
+    value = db.execute(text("SELECT value FROM settings WHERE key = 'topics'")).scalar()
+    assert [t["code"] for t in value] == list(topic_codes(DEFAULT_TOPICS))
+    assert all(set(t) == {"code", "title", "hint"} for t in value)
+    assert all(t["title"] and t["hint"] for t in value)
+    assert not any(t["hint"].endswith((";", ".")) for t in value)
+
+
+def test_migration_0018_keeps_existing_topics_and_downgrades_to_0017():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0017")
+        engine = create_engine(url)
+        custom = json.dumps([{"code": "x", "title": "X", "hint": "h"}])
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO settings (key, value) VALUES ('topics', CAST(:v AS jsonb))"),
+                {"v": custom},
+            )
+        command.upgrade(config, "head")
+        assert _topics_value(engine) == [{"code": "x", "title": "X", "hint": "h"}]
+
+        command.downgrade(config, "0017")
+        names = {c["name"] for c in inspect(engine).get_columns("forecasts")}
+        assert not {"condition", "hedge"} & names
+        assert _topics_value(engine) is None
+
+        command.upgrade(config, "head")
+        names = {c["name"] for c in inspect(engine).get_columns("forecasts")}
+        assert {"condition", "hedge"} <= names
+        assert [t["code"] for t in _topics_value(engine)] == list(topic_codes(DEFAULT_TOPICS))
         engine.dispose()

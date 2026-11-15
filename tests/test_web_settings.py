@@ -10,6 +10,7 @@ from core import worker_status
 from core.config import get_settings
 from core.db.models import Channel, Extraction, Forecast, LlmUsage, Post, PromptSnapshot
 from core.db.settings import get_setting, set_setting
+from core.topics import DEFAULT_TOPICS, load_topics
 from web.app import app
 from web.deps import get_session
 from web.routes.settings import (
@@ -147,13 +148,14 @@ def snapshot(db: Session) -> dict:
         "confidence_scale",
         "roles",
         "schools",
+        "topics",
     )
     return {k: get_setting(db, k) for k in keys}
 
 
 def test_page_has_all_forms(client: TestClient, db: Session):
     html = client.get("/settings").text
-    for action in ("limits", "digest-times", "confidence", "roles", "schools"):
+    for action in ("limits", "digest-times", "confidence", "roles", "schools", "topics"):
         assert f'hx-post="/settings/{action}"' in html
     assert 'value="08:30, 19:00"' in html
     assert 'name="p6" value="0.95"' in html
@@ -749,3 +751,96 @@ def test_old_status_without_expired_field_has_no_expired_row(client: TestClient,
     put_status(db, status_dict(datetime.now(UTC)))
     assert expired_row(db) is None
     assert "Посты без сводки за 7 дней" not in client.get("/settings").text
+
+
+# --- topics ---
+
+
+def topics_data(titles: dict[str, str] | None = None, hints: dict[str, str] | None = None, **new):
+    """Form of the topics section: one `code`/`title`/`hint` triple per saved topic."""
+    topics = DEFAULT_TOPICS
+    titles, hints = titles or {}, hints or {}
+    return {
+        "code": [t["code"] for t in topics],
+        "title": [titles.get(t["code"], t["title"]) for t in topics],
+        "hint": [hints.get(t["code"], t["hint"]) for t in topics],
+        "new_code": new.get("code", ""),
+        "new_title": new.get("title", ""),
+        "new_hint": new.get("hint", ""),
+    }
+
+
+def test_topics_form_shows_current_topics(client: TestClient, db: Session):
+    html = client.get("/settings").text
+    assert 'hx-post="/settings/topics"' in html
+    assert "<code>sanctions_trade</code>" in html
+    assert 'value="Санкции и торговля"' in html
+
+
+def test_topics_edit_title_and_hint_keeps_codes(client: TestClient, db: Session):
+    data = topics_data({"politics": "Власть"}, {"politics": "выборы и правительства"})
+    response = client.post("/settings/topics", data=data)
+    assert response.status_code == 200
+    saved = get_setting(db, "topics")
+    assert [t["code"] for t in saved] == [t["code"] for t in DEFAULT_TOPICS]
+    politics = next(t for t in saved if t["code"] == "politics")
+    assert politics == {"code": "politics", "title": "Власть", "hint": "выборы и правительства"}
+    assert load_topics(db) == saved
+
+
+def test_topics_add_new_topic(client: TestClient, db: Session):
+    data = topics_data(code="climate", title=" Климат ", hint="выбросы и  погода")
+    response = client.post("/settings/topics", data=data)
+    assert response.status_code == 200
+    saved = get_setting(db, "topics")
+    assert len(saved) == len(DEFAULT_TOPICS) + 1
+    assert saved[-1] == {"code": "climate", "title": "Климат", "hint": "выбросы и погода"}
+    assert 'value="Климат"' in client.get("/settings").text
+
+
+@pytest.mark.parametrize(
+    ("new", "text"),
+    [
+        ({"code": "politics", "title": "Дубль"}, "уже есть"),
+        ({"code": "Bad-Code", "title": "Тема"}, "Код новой темы"),
+        ({"code": "", "title": "Тема без кода"}, "Код новой темы"),
+        ({"code": "x", "title": "Тема"}, "Код новой темы"),
+        ({"code": "climate", "title": "  "}, "название обязательно"),
+        ({"code": "climate", "title": "я" * 101}, "длиннее"),
+        ({"code": "climate", "title": "Климат", "hint": "я" * 101}, "длиннее"),
+    ],
+)
+def test_topics_bad_new_topic_is_400(client: TestClient, db: Session, new, text):
+    before = get_setting(db, "topics")
+    response = client.post("/settings/topics", data=topics_data(**new))
+    assert response.status_code == 400
+    assert text in response.text
+    assert get_setting(db, "topics") == before
+
+
+def test_topics_empty_title_of_existing_is_400(client: TestClient, db: Session):
+    before = get_setting(db, "topics")
+    response = client.post("/settings/topics", data=topics_data({"other": " "}))
+    assert response.status_code == 400
+    assert "название обязательно" in response.text
+    assert get_setting(db, "topics") == before
+
+
+def test_topics_cannot_be_removed_or_renamed(client: TestClient, db: Session):
+    # A forged request without some topics and with an unknown code.
+    data = topics_data({"politics": "Власть"})
+    data["code"] = ["politics", "ghost"]
+    data["title"] = ["Власть", "Призрак"]
+    data["hint"] = ["h", "g"]
+    assert client.post("/settings/topics", data=data).status_code == 200
+    saved = get_setting(db, "topics")
+    assert [t["code"] for t in saved] == [t["code"] for t in DEFAULT_TOPICS]
+    by_code = {t["code"]: t for t in saved}
+    assert by_code["politics"]["title"] == "Власть"
+    assert by_code["other"]["title"] == "Другое"
+
+
+def test_topics_error_keeps_input_in_form(client: TestClient, db: Session):
+    response = client.post("/settings/topics", data=topics_data(code="climate", title=" "))
+    assert response.status_code == 400
+    assert 'name="new_code" value="climate"' in response.text

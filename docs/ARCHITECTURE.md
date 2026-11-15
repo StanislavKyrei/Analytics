@@ -178,7 +178,7 @@
 - Старые версии не удаляются; код ничего не удаляет из `prompts`.
 
 Снимок и хеш (только извлечение):
-- `build_prefix` (`core/extraction/build.py`) собирает префикс: текст промпта + описание схемы + блок метрик канала. Блок метрик входит в префикс, поэтому включение метрики или новая версия метрики меняют хеш.
+- `build_prefix(prompt_text, metrics_block, topics, schema_version)` (`core/extraction/build.py`) собирает префикс: текст промпта + описание схемы по версии (`schema_description(topics, version)`; версия — `prompt.version` промпта `extraction`, для версий ниже 3 текст прежний; с v3 в нём добавлены поля `claims[].origin`, `forecast.condition`, `numbers[].indicator` и темы списком «код — название: подсказка») + темы (коды из `settings.topics`, `load_topics(session)`) + блок метрик канала. Блок метрик, список тем и версия описания входят в префикс, поэтому включение метрики, правка списка тем и новая версия метрики меняют хеш; при шести стандартных темах хеш извлечений v2 прежний.
 - `save_snapshot(session, text, prompt_id)` кладёт префикс в `prompt_snapshots` под `sha256` (UTF-8) и возвращает хеш; повтор не меняет строку (`prompt_id` остаётся от первого записавшего). Зовёт `save_results` (`core/extraction/run.py`).
 - У извлечения (`extractions`) хранятся `snapshot_hash` (FK на `prompt_snapshots.hash`) и `model` (из `LLMResult.model`). Версия промпта — только через `prompt_snapshots.prompt_id` (может быть `NULL`, например у пробного прогона).
 - Остальные kind снимков не пишут: `metric_only`, `digest`, `channel_quick`, `profile`, `draft` берут активный текст без хеша.
@@ -210,7 +210,7 @@
 
 ## Настройки (таблица settings)
 
-Таблица `settings`: `key` → JSON `value`. Доступ только через `get_setting` / `set_setting` (`core/db/settings.py`); `set_setting` — upsert, коммитит вызывающий. Значение по умолчанию живёт в коде у читателя: ключа может не быть. Стартовые значения кладут миграции `0002` и `0004`; в «по умолчанию» — значение из кода, в скобках начальное из миграции, если оно другое.
+Таблица `settings`: `key` → JSON `value`. Доступ только через `get_setting` / `set_setting` (`core/db/settings.py`); `set_setting` — upsert, коммитит вызывающий. Значение по умолчанию живёт в коде у читателя: ключа может не быть. Стартовые значения кладут миграции `0002`, `0004` и `0018`; в «по умолчанию» — значение из кода, в скобках начальное из миграции, если оно другое.
 
 | Ключ | Смысл | По умолчанию | Читает / пишет |
 |---|---|---|---|
@@ -231,6 +231,7 @@
 | `env_import` | отметка разового импорта Telegram-переменных из `.env`: `{"done_at": ISO, "imported": [подписи без значений]}` | нет (`None`) | пишет и читает `core/env_import.py` при старте воркера; «Telegram: аккаунты, боты, цели» |
 | `notify_routes` | маршруты уведомлений: `{"urgent": id цели \| null, "digest": id цели \| null}`; цель — только `kind='notify'` | `{"urgent": null, "digest": null}` | читает и пишет `core/telegram_setup.py` (`notify_routes`, `set_notify_route`, `notify_target`); «Telegram: аккаунты, боты, цели» |
 | `alerts_state` | состояние срочных уведомлений: `{event: {"state": "bad"\|"ok", "sig": str, "sent_at": ISO\|null}}` | `{}` | пишет и читает `check_and_send` (`core/alerts.py`); только после успешной отправки; «Срочные уведомления» |
+| `topics` | список тем постов: `[{"code", "title", "hint"}]` (`hint` — пояснение для промпта) | `DEFAULT_TOPICS` в `core/topics.py` (те же шесть тем; миграция `0018`: шесть тем — `sanctions_trade`, `money_markets`, `war_security`, `energy_commodities`, `politics`, `other`) | читает `load_topics(session)` (`core/topics.py`: битое значение — умолчание `DEFAULT_TOPICS`, битая строка пропускается) — `core/extraction/run.py`, `core/extraction/gold.py`, `core/profile/quick.py` (быстрый анализ), `web/routes/channels.py` (фильтр по теме, подписи, совет быстрого анализа; подпись неизвестного кода — сам код); пишет `save_topics` на `/settings` (`parse_topics`: коды существующих тем не меняются и не удаляются, правятся `title`/`hint`, новая тема — одна строка, код `^[a-z][a-z0-9_]{1,39}$`, не занят) |
 
 - Админка (`web/routes/settings.py`) пишет ключи группами: `apply` проверяет ввод и сохраняет всё одной транзакцией; ошибка ввода ничего не меняет.
 - Новый ключ: читать только через `get_setting` с дефолтом в коде, добавить строку в таблицу. Начальное значение — миграцией.
@@ -252,12 +253,12 @@
 - Уведомление: сводка коммитится **до** отправки (сбой бота её не теряет). `send_via_target(session, notify_target(session, "digest"), format_notification(...))` — чат и бот берутся из маршрута `digest` в `settings.notify_routes`; маршрута нет — пропуск (`log.info`); `BotError` (в том числе нечитаемый токен бота) — warning, `sent_at` остаётся `NULL`, не повторяется. Ручная сборка (`POST /digests/build`) не уведомляет.
 
 Канал: быстрый анализ и профиль (`core/profile/`):
-- `quick_analysis_step`: каналы `review`, у которых в `channels.quick` есть выборка, но нет `suggestion`; пишет `quick["suggestion"]` (роль из `roles`, темы из `TOPICS`, сторона, цель). Без выборки вызова нет: пишется `{"no_sample": true}`. `LLMBadResponse`/`LLMRejected` → `suggestion = {"error", "failed_at"}`, канал сам не повторяется, только «Повторить анализ» (`channel_quick_retry`). Автор потом выбирает период (`review` → `backfill`).
+- `quick_analysis_step`: каналы `review`, у которых в `channels.quick` есть выборка, но нет `suggestion`; пишет `quick["suggestion"]` (роль из `roles`, темы из `settings.topics` (`load_topics`), сторона, цель). Без выборки вызова нет: пишется `{"no_sample": true}`. `LLMBadResponse`/`LLMRejected` → `suggestion = {"error", "failed_at"}`, канал сам не повторяется, только «Повторить анализ» (`channel_quick_retry`). Автор потом выбирает период (`review` → `backfill`).
 - `profile_step`: каналы `active` без профиля и без постов `new`; пишет `channels.profile` (статистика `channel_stats` + ответ модели), `profile_text`, `profile_verdict`, `profile_updated_at`. Ошибка модели → профиль со статистикой и `error`, без повтора; чинит «пересчитать» (`profile_rebuild`). Без проанализированных постов вызова нет.
 - Остальные ошибки шлюза обоих шагов — в таблице раздела «Шлюз LLM».
 
 Прогнозы (`core/forecasts.py`):
-- Источник — `_forecast_rows` в `core/extraction/run.py`: утверждения `kind = forecast` **только при `quote_ok`**; у извлечения `skip` прогнозов нет. `probability` = `probability_for(confidence, confidence_scale)`; уровня нет в шкале → `NULL`. Сохранение шкалы в админке (`save_confidence`) пересчитывает `probability` у всех прогнозов, в том числе неактуальных извлечений и с исходом, одним `UPDATE` (`recompute_probabilities(session, scale)`, только `flush`; коммитит роут в той же транзакции, что и шкалу); при ошибке ввода не меняется ничего.
+- Источник — `_forecast_rows` в `core/extraction/run.py`: утверждения `kind = forecast` **только при `quote_ok`**; у извлечения `skip` прогнозов нет. `probability` = `probability_for(confidence, confidence_scale)`; уровня нет в шкале → `NULL`. `condition` берётся из `claims[].forecast.condition`, `hedge` — из `claims[].hedge`; пустое или не строка → `NULL`. Условие показывается в строке прогноза (`_forecast_row.html`, «Условие: …»), оговорка хранится, но не показывается. Сохранение шкалы в админке (`save_confidence`) пересчитывает `probability` у всех прогнозов, в том числе неактуальных извлечений и с исходом, одним `UPDATE` (`recompute_probabilities(session, scale)`, только `flush`; коммитит роут в той же транзакции, что и шкалу); при ошибке ввода не меняется ничего.
 - Статус не хранится: `forecast_status` считает его из `outcome` и `deadline` по `local_today`: `resolved` (есть исход) / `unverifiable` (нет срока) / `due` (срок прошёл) / `open`. Исход `yes`/`no`/`void` ставит автор (`set_outcome`, `resolved_at` = UTC); `None` очищает.
 - Видимы прогнозы текущего извлечения или с исходом. Повторное извлечение поста создаёт новые прогнозы; `carry_outcomes` переносит исход на новый прогноз с тем же текстом (`fuzz.ratio` ≥ `QUOTE_THRESHOLD`, пары один к одному) и снимает со старого — дублей исхода нет. Не нашёлся двойник — старый остаётся видимым с `from_previous`.
 - Рейтинг канала (`channel_ratings`): Brier по прогнозам с исходом `yes`/`no` **и** вероятностью (`n`); `void` и прогнозы без вероятности в Brier не входят. Показывается с `MIN_RATED` = 10; сглаживание — к `B_mean`, вес `SMOOTHING_K` = 10; `B_mean` — Brier по всем таким прогнозам всех каналов вместе (канал со ста прогнозами весит в сто раз больше канала с одним), а не среднее по каналам. `hit_share` («доля верных») = верные / учтённые среди `yes`/`no`: верен прогноз с (`probability` > 0.5 или `NULL`) и исходом `yes` либо с `probability` < 0.5 и исходом `no`; ровно 0.5 не учитывается; нет учтённых — `None` (в интерфейсе «—»).
@@ -312,7 +313,7 @@
 
 ## Миграции
 
-Файлы — `core/db/migrations/versions/`, цепочка без ветвлений `0001` → `0017`; у каждой есть `downgrade`. `alembic upgrade head` выполняет web при старте (`make migrate` — ручной запуск). Как писать новую миграцию — в `core/db/CLAUDE.md`.
+Файлы — `core/db/migrations/versions/`, цепочка без ветвлений `0001` → `0018`; у каждой есть `downgrade`. `alembic upgrade head` выполняет web при старте (`make migrate` — ручной запуск). Как писать новую миграцию — в `core/db/CLAUDE.md`.
 
 | № | файл | что меняет |
 |---|---|---|
@@ -333,5 +334,6 @@
 | 0015 | `0015_draft_publishing.py` | `ck_drafts_status` с новым статусом `publishing` (черновик взят в публикацию); `downgrade` переводит `publishing` в `approved` |
 | 0016 | `0016_llm_models.py` | `llm_providers` (CHECK `ck_llm_providers_kind`, `uq_llm_providers_name`; ключ — шифротекст `api_key_enc`), `llm_models` (`uq_llm_models_provider_model`; FK на провайдера `RESTRICT`; цены и часы пик модели в JSONB), `llm_usage.model_id` (FK `llm_models.id`, `SET NULL`, `ix_llm_usage_model_id`); сид: провайдер `DeepSeek` и модель `deepseek-flash` (цены и пики — из `llm_prices`, `peak_hours_utc`, а при повреждённых значениях запасные), старым строкам `llm_usage` с `model = 'deepseek-flash'` проставлен `model_id`; ключ `llm_routes` (`ON CONFLICT DO NOTHING`); `downgrade` убирает таблицы, колонку и `llm_routes`, `llm_prices` и `peak_hours_utc` остаются |
 | 0017 | `0017_gold.py` | `gold_items` (эталонное извлечение поста: `data` JSONB, `note`; `uq_gold_items_post` — один эталон на пост; FK на `posts`), `gold_runs` (прогон промпта по эталонам: `prompt_id` FK `prompts`, `model_id` FK `llm_models` `SET NULL`, `model` — имя модели, `items`, `scores` JSONB, `cost_usd`); MCP эти таблицы не читает; `downgrade` удаляет обе таблицы |
+| 0018 | `0018_extraction_v3.py` | `forecasts.condition`, `forecasts.hedge` (Text, NULL); ключ `settings.topics` — шесть стартовых тем (`ON CONFLICT DO NOTHING`); `downgrade` удаляет колонки и ключ |
 
 - Тесты строят схему через `alembic upgrade head` (`tests/conftest.py`, `tests/dbutil.py`), не через `create_all`: частичные индексы и `search` живут только в миграциях.

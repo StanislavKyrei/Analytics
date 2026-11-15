@@ -532,3 +532,17 @@ def test_run_gold_empty_gold_does_not_call_llm(db):
     with pytest.raises(ValueError, match="Эталон пуст"):
         run_gold(db, _prompt(db), llm)
     assert llm.calls == []
+
+
+def test_update_item_uses_topics_setting(db):
+    from core.db.settings import set_setting
+
+    post = _mkpost(db, _channel(db, 9705), 1)
+    _gold(db, [post])
+    item = db.scalar(select(GoldItem))
+    set_setting(db, "topics", [{"code": "ai_tech", "title": "ИИ", "hint": ""}])
+    raw = json.dumps({"summary": "x", "topics": ["ai_tech", "politics"]})
+
+    result = update_item(db, item.id, raw, None)
+
+    assert result.data["topics"] == ["ai_tech"]

@@ -12,6 +12,7 @@
 | `drafts.py` | черновик по сюжету, одобрение, публикация | `test_drafts.py` | то же |
 | `forecasts.py` | исходы прогнозов, перенос исходов, рейтинг каналов | `test_forecasts.py` | то же |
 | `prompts.py` | версии промптов, `active_prompt`, снимки | `test_prompts.py` | «Промпты и снимки» |
+| `topics.py` | темы извлечения: `DEFAULT_TOPICS`, `load_topics(session)` (ключ `settings.topics`, битое значение — умолчание), `topic_codes` | `test_topics.py` | «Промпты и снимки», «Настройки (таблица settings)» |
 | `worker_status.py` | `settings.worker_status`, `redact` | `test_worker_status.py` | «Состояние системы» |
 | `alerts.py` | срочные уведомления, антиспам | `test_alerts.py` | «Срочные уведомления» |
 

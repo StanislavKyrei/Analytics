@@ -42,6 +42,12 @@ KIND_LABELS = {
     "forecast": "прогноз",
     "need": "потребность",
 }
+ORIGIN_LABELS = {
+    "own": "автор",
+    "named_source": "названный источник",
+    "anonymous_source": "анонимный источник",
+    "rumor": "слух",
+}
 STATUS_HINTS = {
     "new": "Пост ещё не обработан: он ждёт воркера.",
     "error": "Извлечение не удалось. Можно извлечь заново.",
@@ -101,6 +107,7 @@ def _render_block(
         "data": (extraction.data if extraction else None) or {},
         "probabilities": probabilities,
         "kind_labels": KIND_LABELS,
+        "origin_labels": ORIGIN_LABELS,
         "status_hint": STATUS_HINTS.get(post.status, ""),
         "can_reextract": post.status != "new",
         "estimate": estimate_cost(session, "extraction", 1),

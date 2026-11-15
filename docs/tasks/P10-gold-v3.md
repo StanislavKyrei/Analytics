@@ -218,7 +218,7 @@
 Результат: темы — данные в `settings.topics` с правкой на `/settings`. Схема принимает `origin`, `condition`, `indicator`. Описание формата для v3 — расширенное, для v2 — прежнее. Есть `prompts/extraction_v3.md` (неактивный), прогнозы хранят `condition` и `hedge`, блок «Извлечено» их показывает.
 Проверка пункта: все тесты и линтер; `test_schema_description_hash_unchanged` зелёный без правки ожидаемого хеша; извлечение v2-формы (без новых полей) открывается в блоке «Извлечено».
 
-- [ ] 3.1 Миграция `0018_extraction_v3.py`: колонки прогнозов и темы
+- [x] 3.1 Миграция `0018_extraction_v3.py`: колонки прогнозов и темы
   Файлы: `core/db/migrations/versions/0018_extraction_v3.py`, `core/db/models.py` (`Forecast.condition`, `Forecast.hedge`), `tests/test_models.py`, `core/db/CLAUDE.md`, `docs/ARCHITECTURE.md` («Миграции», «Настройки» — строка `topics`).
   Что сделать: `settings.topics` — `ON CONFLICT (key) DO NOTHING`, значение — «Ключи settings». `downgrade` удаляет колонки и ключ `topics`.
   Образец: `0004_llm_usage.py` (сид настроек), тест отката `0016`.
@@ -227,7 +227,7 @@
   Готово, когда: `tests/test_models.py` (ключ после миграции, откат) и `tests/test_docs.py` зелёные.
   Документация: `core/db/CLAUDE.md`, `docs/ARCHITECTURE.md`.
 
-- [ ] 3.2 `core/topics.py` и темы в схеме
+- [x] 3.2 `core/topics.py` и темы в схеме
   Файлы: `core/topics.py` (`DEFAULT_TOPICS`, `load_topics(session) -> list[dict]`, `topic_codes(topics) -> tuple[str, ...]`), `core/extraction/schema.py` (`TOPICS` убрать; `clean_post(raw, topic_codes)`, `parse_batch(data, expected_ids, topic_codes=..., indicators=None)`, `validate_extraction(data, post_id, topic_codes)`; проверка тем в `PostExtraction` — через уже очищенный список, без глобала; `schema_description(topics, version)` — «Версия описания формата», для `version < 3` пока прежний текст), `core/extraction/build.py` (`build_prefix(prompt_text, metrics_block, topics, schema_version)`), `core/extraction/run.py` (`extract_posts` читает темы и версию промпта), `core/extraction/gold.py` (`add`/`update` передают темы), `tests/test_extraction_schema.py`, `tests/test_extraction_build.py`, `tests/test_extraction_run.py`, `tests/test_topics.py`, `tests/CLAUDE.md` (строка в таблице «модуль → тесты» для `core/topics.py`).
   Что сделать: страж хеша вызывает `schema_description(DEFAULT_TOPICS, 2)` с прежним ожидаемым хешем. Битое значение ключа — `DEFAULT_TOPICS`.
   Образец: чтение настроек — `poll_interval` в `core/collector/worker_tasks.py`; тест — `tests/test_settings_store.py`.
@@ -236,7 +236,7 @@
   Готово, когда: хеш v2 не изменился; тема, добавленная в `settings.topics`, проходит проверку; удалённой из списка нет в описании; `tests/test_extraction_*.py`, `tests/test_topics.py`, `tests/test_docs.py` зелёные.
   Документация: `core/CLAUDE.md` (строка `topics.py`), `core/extraction/CLAUDE.md` (сигнатуры, хеш зависит от тем и версии), `docs/ARCHITECTURE.md` «Промпты и снимки» (префикс = текст + описание по версии + темы + метрики).
 
-- [ ] 3.3 Остальные читатели тем
+- [x] 3.3 Остальные читатели тем
   Файлы: `core/profile/quick.py` (`clean_suggestion` и `build_user` — коды и названия из `load_topics`), `web/routes/channels.py` (`TOPIC_LABELS` и `TOPICS` заменить на `load_topics`: фильтр по теме, подписи, совет быстрого анализа), `tests/test_profile_quick.py`, `tests/test_web_channels.py`.
   Что сделать: подпись неизвестного кода — сам код.
   Образец: `_roles` / `get_setting(session, "roles")` в `core/profile/quick.py`.
@@ -245,7 +245,7 @@
   Готово, когда: `grep -rn "TOPICS\b\|TOPIC_LABELS" core web` пусто (кроме `DEFAULT_TOPICS`); тест — новая тема из настроек доступна в фильтре канала и в быстром анализе.
   Документация: `docs/ARCHITECTURE.md` «Настройки» (строка `topics`: кто читает), «Сводки…» (абзац быстрого анализа: темы из `settings.topics`); `core/profile/CLAUDE.md`.
 
-- [ ] 3.4 Поля v3 в схеме и расширенное описание формата
+- [x] 3.4 Поля v3 в схеме и расширенное описание формата
   Файлы: `core/extraction/schema.py` (`CLAIM_ORIGINS`; `Claim.origin`, `Forecast.condition`, `NumberItem.indicator`; мягкая очистка в `clean_post`: неизвестный `origin` → `null` + предупреждение; `indicator` не из `indicators` → `null` + предупреждение; текст `schema_description(topics, 3)`), `tests/test_extraction_schema.py`.
   Что сделать: v3-описание = v2-описание + строки про `origin` (что значит каждое значение; «инсайдерский прогноз» — `kind = forecast`, `origin = anonymous_source`), `condition` (условие словами автора или null), `indicator` («код из блока индикаторов, если он есть в запросе, иначе null») и темы списком «код — название: подсказка».
   Образец: `_clean_confidence`, `_clean_claim`.
@@ -254,7 +254,7 @@
   Готово, когда: тесты — старое извлечение без полей валидно; `origin: "insider"` → `null` + предупреждение; `indicator: "x"` → `null`; v3-описание содержит `origin`, `condition`, `indicator` и подсказки тем; хеш v2 не изменился.
   Документация: `core/extraction/CLAUDE.md` (поля v3, версия описания).
 
-- [ ] 3.5 `condition` и `hedge` в прогнозах
+- [x] 3.5 `condition` и `hedge` в прогнозах
   Файлы: `core/extraction/run.py` (`_forecast_rows`: `condition` из `claim.forecast.condition`, `hedge` из `claim.hedge`), `web/templates/_forecast_row.html` (условие под текстом, если есть), `tests/test_extraction_run.py`, `tests/test_web_forecasts.py`.
   Образец: `_forecast_rows`; тесты прогнозов в `tests/test_extraction_run.py` (`grep -n "forecast"`).
   Рецепт: нет.
@@ -262,7 +262,7 @@
   Готово, когда: тест — прогноз с условием и оговоркой сохраняет обе колонки; без них — `NULL`.
   Документация: `docs/ARCHITECTURE.md`, абзац «Прогнозы» (источник колонок).
 
-- [ ] 3.6 Файл `prompts/extraction_v3.md`
+- [x] 3.6 Файл `prompts/extraction_v3.md`
   Файлы: `prompts/extraction_v3.md`, `tests/test_prompts.py`.
   Что сделать: копия v2 с правками. (1) Раздел «Темы» без списка кодов: «темы — только из списка в описании формата ниже, от одной до трёх, other не комбинировать». (2) Правило «один вопрос — один прогноз»: дополнение или отрицание того же прогноза отдельным прогнозом не записывать, альтернатива — в `hedge`. (3) Раздел «Происхождение (origin)» с четырьмя значениями. (4) `condition` в «Прогнозы и сроки». (5) «Если в запросе есть блок индикаторов — `indicator` = код из него, иначе null». (6) Пример переписан: ставка ЦБ — один прогноз (c2) с `hedge` про возможное откладывание; c1 остаётся `kind: "insider"` и получает `origin: "anonymous_source"`; у всех утверждений есть `origin`, у прогноза — `condition: null`, у цифры — `indicator: null`. Слово «JSON» есть.
   Образец: `prompts/extraction_v2.md`; правила — `prompts/CLAUDE.md`.
@@ -271,7 +271,7 @@
   Готово, когда: тест — файл грузится `sync_prompt_files`, на базе с активной v2 v3 неактивна; пример в файле разбирается `parse_batch` без предупреждений (вырезать JSON из раздела «Пример»).
   Документация: `prompts/CLAUDE.md` (есть `extraction_v3` — для схемы v3).
 
-- [ ] 3.7 Блок «Извлечено»: `origin` и `condition`
+- [x] 3.7 Блок «Извлечено»: `origin` и `condition`
   Файлы: `web/templates/_extraction.html` (подпись происхождения у утверждения, условие у прогноза; нет поля — ничего), `web/routes/posts.py` (словарь подписей `ORIGIN_LABELS`), `tests/test_web_posts.py`.
   Образец: `KIND_LABELS` в `web/routes/posts.py`.
   Рецепт: нет.
@@ -279,7 +279,7 @@
   Готово, когда: тесты — блок с v3-данными показывает «анонимный источник» и условие; блок со старыми данными (без полей) — 200 без ошибок.
   Документация: нет.
 
-- [ ] 3.8 Темы на `/settings`
+- [x] 3.8 Темы на `/settings`
   Файлы: `web/routes/settings.py` (раздел `topics` в `SECTIONS`, `parse_topics(raw, current)`: существующие коды — правка `title`/`hint`; строка новой темы — `code` по `CODE_RE` из `core/metrics/store.py` (или своё `^[a-z][a-z0-9_]{1,39}$`), не занят; `title` обязателен, длины ≤ `MAX_ITEM_LENGTH`; удалить нельзя; `save_topics`), `web/templates/_settings_forms.html` (форма: таблица существующих — код только текстом, поля названия и подсказки; пустая строка для новой), `tests/test_web_settings.py`.
   Образец: `save_roles` и `parse_lines`; раздел `confidence` (форма с полями на строку).
   Рецепт: 3 (запись `set_setting`, коммит в роуте), 6 (раздел страницы, без `style="`).
@@ -287,7 +287,7 @@
   Готово, когда: тесты — правка названия, добавление темы, отказ на занятый код и пустое название (400, ничего не сохранено), попытка удалить (тема остаётся).
   Документация: `docs/ARCHITECTURE.md` «Настройки» (строка `topics`: пишет `save_topics`).
 
-- [ ] 3.9 **СТОП**: эталон и выбор версии
+- [x] 3.9 **СТОП**: эталон и выбор версии — выполнено: автор ответил «оставляю v2» без прогона по эталону (v3 остаётся неактивной)
   Что сделать автору: (1) открыть 20–40 постов разных каналов, проверить и при нужде исправить блок «Извлечено», нажать «В эталон»; поправить JSON на `/gold`, где извлечение неверно. (2) На странице версии `extraction` v2 и v3 нажать «Прогон по эталону» (одна и та же модель). (3) Сравнить строки на `/gold`. Если v3 не хуже — активировать v3 на `/prompts`. Ответить в чат: «v3 активирован» или «оставляю v2».
   Готово, когда: автор ответил.
 

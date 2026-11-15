@@ -6,7 +6,6 @@ from sqlalchemy import select
 import worker.main as worker_main
 from core.db.models import Channel, Prompt
 from core.db.settings import set_setting
-from core.extraction.schema import TOPICS
 from core.llm_gateway import (
     BudgetExceeded,
     LLMAuthError,
@@ -16,6 +15,7 @@ from core.llm_gateway import (
     PeakHoursDeferred,
 )
 from core.profile.quick import analyze_quick, clean_suggestion, quick_analysis_step
+from core.topics import DEFAULT_TOPICS, topic_codes
 
 ROLES = ["Аналитик", "Инсайдер"]
 _counter = {"n": 0}
@@ -85,24 +85,30 @@ GOOD = {
 
 
 def test_clean_drops_role_outside_list():
-    assert clean_suggestion({**GOOD, "role": "Блогер"}, ROLES)["role"] is None
+    assert clean_suggestion({**GOOD, "role": "Блогер"}, ROLES, DEFAULT_TOPICS)["role"] is None
 
 
 def test_clean_role_matches_case_insensitive_and_returns_canonical():
-    assert clean_suggestion({**GOOD, "role": " аналитик "}, ROLES)["role"] == "Аналитик"
+    assert (
+        clean_suggestion({**GOOD, "role": " аналитик "}, ROLES, DEFAULT_TOPICS)["role"]
+        == "Аналитик"
+    )
 
 
 def test_clean_topics_filtered_deduped_limited():
-    data = {**GOOD, "topics": ["politics", "бред", "politics", *TOPICS, 5, None]}
-    topics = clean_suggestion(data, ROLES)["topics"]
+    data = {
+        **GOOD,
+        "topics": ["politics", "бред", "politics", *topic_codes(DEFAULT_TOPICS), 5, None],
+    }
+    topics = clean_suggestion(data, ROLES, DEFAULT_TOPICS)["topics"]
     assert topics[0] == "politics"
     assert len(topics) == 5 and len(set(topics)) == 5
-    assert all(t in TOPICS for t in topics)
+    assert all(t in topic_codes(DEFAULT_TOPICS) for t in topics)
 
 
 def test_clean_clips_strings_and_ignores_wrong_types():
     result = clean_suggestion(
-        {"side": "я" * 500, "purpose": 5, "comment": "  ", "topics": "x"}, ROLES
+        {"side": "я" * 500, "purpose": 5, "comment": "  ", "topics": "x"}, ROLES, DEFAULT_TOPICS
     )
     assert len(result["side"]) == 200
     assert result["purpose"] is None and result["comment"] is None
@@ -149,7 +155,7 @@ def test_analyze_input_has_channel_roles_topics_and_clipped_posts(ready):
 
     payload = json.loads(llm.calls[0]["user"])
     assert payload["channel"] == {"title": "Канал", "description": "Описание канала"}
-    assert payload["roles"] == ROLES and payload["topics"] == list(TOPICS)
+    assert payload["roles"] == ROLES and payload["topics"] == list(topic_codes(DEFAULT_TOPICS))
     assert len(payload["posts"]) == 50
     assert all(len(p["text"]) == 500 for p in payload["posts"])
 
@@ -344,3 +350,25 @@ def test_step_retry_after_clearing_mark_analyzes_again(ready):
 
     ready.refresh(first)
     assert first.quick["suggestion"]["role"] == "Аналитик"
+
+
+# --- topics from settings ---------------------------------------------------------------------
+
+NEW_TOPIC = {"code": "ai_tech", "title": "ИИ и технологии", "hint": "модели"}
+
+
+def test_clean_uses_given_topics():
+    data = {**GOOD, "topics": ["ai_tech", "politics"]}
+
+    assert clean_suggestion(data, ROLES, [NEW_TOPIC])["topics"] == ["ai_tech"]
+
+
+def test_analyze_new_topic_from_settings_is_offered_and_accepted(ready):
+    set_setting(ready, "topics", [*DEFAULT_TOPICS, NEW_TOPIC])
+    channel = _channel(ready)
+    llm = FakeLLM({**GOOD, "topics": ["ai_tech", "politics", "nope"]})
+
+    suggestion = analyze_quick(ready, channel, llm)
+
+    assert "ai_tech" in json.loads(llm.calls[0]["user"])["topics"]
+    assert suggestion["topics"] == ["ai_tech", "politics"]

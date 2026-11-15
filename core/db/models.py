@@ -309,6 +309,9 @@ class Forecast(Base):
     deadline: Mapped[date | None] = mapped_column(Date)
     deadline_text: Mapped[str | None] = mapped_column(String)
     criterion: Mapped[str | None] = mapped_column(Text)
+    # Condition the forecast depends on ("if ...") and the author's hedge words, as in the post.
+    condition: Mapped[str | None] = mapped_column(Text)
+    hedge: Mapped[str | None] = mapped_column(Text)
     confidence_level: Mapped[int | None] = mapped_column(Integer)
     probability: Mapped[float | None] = mapped_column(Float)
     outcome: Mapped[str | None] = mapped_column(String)

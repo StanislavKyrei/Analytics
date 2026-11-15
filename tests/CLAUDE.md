@@ -18,7 +18,7 @@
 | `core/metrics/` | `test_metric_*.py` |
 | `core/digest/` | `test_digest_*.py` |
 | `core/profile/` | `test_profile*.py` |
-| `core/prompts.py`, `core/config.py`, `core/bot.py` | `test_prompts.py`, `test_config.py`, `test_bot.py` |
+| `core/prompts.py`, `core/config.py`, `core/bot.py`, `core/topics.py` | `test_prompts.py`, `test_config.py`, `test_bot.py`, `test_topics.py` |
 | `core/drafts.py`, `core/forecasts.py`, `core/worker_status.py` | `test_drafts.py`, `test_forecasts.py`, `test_worker_status.py` |
 | `core/secrets_box.py`, `core/secrets_rekey.py`, `core/telegram_setup.py`, `core/alerts.py` | `test_secrets_box.py`, `test_secrets_rekey.py`, `test_telegram_setup.py`, `test_alerts.py` |
 | `worker/` | `test_worker_health.py` (пульс, пинг монитора), `test_worker_status.py` (`record_status`); порядок шагов — `test_profile_quick.py`, шаг сводки — `test_digest_schedule.py` |

@@ -5,6 +5,7 @@
 <blockquote>«{{ item.quote }}»{% if item.get("quote_ok") is sameas false %} {{ ui.badge("цитата не найдена", "fail") }}{% endif %}</blockquote>
 {% endif %}
 {% endmacro %}
+{% macro origin_note(item) %}{% if item.get("origin") %} <span class="meta">(источник: {{ origin_labels.get(item.origin, item.origin) }})</span>{% endif %}{% endmacro %}
 {% set target = "#extraction-" ~ post.id %}
 <div class="extraction">
 {% if message %}<p class="status ok">{{ message }}</p>{% endif %}
@@ -40,7 +41,7 @@
 <ul class="items">
 {% for c in claims %}
 <li>
-  {{ ui.badge(kind_labels.get(c.kind, c.kind), "muted") }}{% if c.get("confidence") is not none %} <span class="meta">(уверенность {{ c.confidence }})</span>{% endif %} {{ c.text }}
+  {{ ui.badge(kind_labels.get(c.kind, c.kind), "muted") }}{% if c.get("confidence") is not none %} <span class="meta">(уверенность {{ c.confidence }})</span>{% endif %} {{ c.text }}{{ origin_note(c) }}
   {{ quote_line(c) }}
 </li>
 {% endfor %}
@@ -53,8 +54,9 @@
 {% for c in forecasts %}
 {% set fc = c.get("forecast") or {} %}
 <li>
-  {{ c.text }}
+  {{ c.text }}{{ origin_note(c) }}
   <div class="meta">
+    {% if fc.get("condition") %}условие: {{ fc.condition }}<br>{% endif %}
     срок: {{ fc.get("deadline_text") or fc.get("deadline") or "не указан" }}{% if fc.get("deadline") and fc.get("deadline_text") %} ({{ fc.deadline }}){% endif %}
     · вероятность: {% set p = probabilities.get(c.id) %}{% if p is not none %}{{ ui.badge((p * 100)|round|int ~ "%", "accent") }}{% else %}—{% endif %}
     · уверенность {{ c.get("confidence", "—") }}

@@ -97,6 +97,25 @@ def test_due_row_fields(client, db):
     assert ">Сбросить<" not in html
 
 
+def test_condition_shown_under_text_only_when_present(client, db):
+    ids = seed(db)
+    db.get(Forecast, ids["due"]).condition = "если <b>ОПЕК+</b> договорится"
+    db.commit()
+    html = client.get("/forecasts").text
+    assert "Условие: если &lt;b&gt;ОПЕК+&lt;/b&gt; договорится" in html
+    assert html.count("Условие:") == 1  # rows with NULL show nothing
+
+
+def test_condition_shown_in_outcome_response(client, db):
+    ids = seed(db)
+    db.get(Forecast, ids["due"]).condition = "если рынок вырастет"
+    db.commit()
+    html = client.post(
+        f"/forecasts/{ids['due']}/outcome", data={"outcome": "yes", "tab": "all"}, headers=HX
+    ).text
+    assert "Условие: если рынок вырастет" in html
+
+
 def test_all_tab_shows_everything_with_outcome_and_reset(client, db):
     seed(db)
     html = client.get("/forecasts?tab=all").text

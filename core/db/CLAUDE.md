@@ -8,7 +8,7 @@
 
 ## Инварианты
 - Схема меняется только миграцией. Миграции применяются при старте web (`alembic upgrade head` в `docker-compose.yml`, сервис `web`); вручную — команда «Команды» в корневом `CLAUDE.md`.
-- Новая миграция — отдельный файл `versions/NNNN_<что>.py`, где `NNNN` — следующий после последнего в `versions/` (сейчас последний `0017_gold.py`). `revision = "NNNN"`, `down_revision` — `revision` предыдущего: цепочка без ветвлений. Образец — самый новый файл (шапка `Revision ID` / `Revises` / `Create Date`, `upgrade`, `downgrade`).
+- Новая миграция — отдельный файл `versions/NNNN_<что>.py`, где `NNNN` — следующий после последнего в `versions/` (сейчас последний `0018_extraction_v3.py`). `revision = "NNNN"`, `down_revision` — `revision` предыдущего: цепочка без ветвлений. Образец — самый новый файл (шапка `Revision ID` / `Revises` / `Create Date`, `upgrade`, `downgrade`).
 - `downgrade` есть всегда и обратен `upgrade`; на миграции в `tests/test_models.py` есть тесты `test_migration_NNNN_…downgrades_to_…` (`upgrade` до прошлой версии, данные, `upgrade`, `downgrade`, снова `head`). Данные при откате не теряют молча: `0009` переводит `review` в `rejected`, `0004` удаляет только свои ключи настроек.
 - Модель в `models.py` правят в той же подзадаче, что и миграцию. Расхождение моделей и миграций тесты сами не ловят: схему они строят из миграций, а не из моделей.
 - Время — `DateTime(timezone=True)`, в базе UTC; показ в Asia/Tbilisi (`app_tz` в `core/config.py`) — задача слоя отображения, не этого пакета. `created_at` — `server_default=func.now()`.
@@ -30,6 +30,7 @@
 - `uq_llm_providers_name` (`name`) — одно имя провайдера LLM; `uq_llm_models_provider_model` (`provider_id`, `model_name`) — одна модель с таким именем у провайдера; `ck_llm_providers_kind` — `kind` из `LLM_PROVIDER_KINDS`.
 - `llm_models.provider_id` → `llm_providers` `ON DELETE RESTRICT` (провайдера с моделями не удалить); `llm_usage.model_id` → `llm_models` `ON DELETE SET NULL` (удаление модели не ломает историю расходов).
 - `uq_gold_items_post` (`post_id`) — один эталон на пост; `gold_items.post_id` → `posts` и `gold_runs.prompt_id` → `prompts` без каскада (эталоны и прогоны не пропадают молча); `gold_runs.model_id` → `llm_models` `ON DELETE SET NULL` (имя модели остаётся в `gold_runs.model`). MCP эти таблицы не читает (`READER_TABLES` не меняется).
+- `forecasts.condition`, `forecasts.hedge` — необязательный текст (условие прогноза и оговорка автора); ключ `settings.topics` кладёт миграция `0018`, `downgrade` удаляет колонки и ключ.
 - `metrics.code` `unique`; `settings.key` — первичный ключ, на нём построен upsert в `set_setting`.
 
 ## Ловушки
@@ -44,6 +45,6 @@
 - Новая таблица или колонка: тест умолчаний, тест каждого `CHECK` / уникального ограничения, тест отката по образцу `test_migration_0013_adds_cursor_columns_and_downgrades_to_0012`.
 
 ## Связи
-- `docs/ARCHITECTURE.md`, «Миграции» (таблица 0001–0017), «Настройки (таблица settings)», «Статусы каналов и постов».
+- `docs/ARCHITECTURE.md`, «Миграции» (таблица 0001–0018), «Настройки (таблица settings)», «Статусы каналов и постов».
 - `mcp_server/db_role.py` — роль только на чтение поверх этих таблиц.
 - Запись и upsert по этим индексам делают `core/collector/`, `core/extraction/`, `core/metrics/`, `core/digest/`.

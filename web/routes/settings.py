@@ -4,6 +4,7 @@ import math
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import Annotated
 
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse
@@ -22,6 +23,7 @@ from core.llm_gateway.stats import (
     spent_by_day,
     spent_by_purpose,
 )
+from core.topics import load_topics
 from web.deps import SessionDep
 from web.templating import templates
 
@@ -380,9 +382,56 @@ def parse_lines(raw: str, name: str) -> list[str]:
     return items
 
 
+TOPIC_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
+
+
+def _one_line(text: str) -> str:
+    """Trim and collapse whitespace: topic titles and hints go into the prompt."""
+    return " ".join((text or "").split())
+
+
+def _topic_text(title: str, hint: str, label: str) -> tuple[str, str]:
+    title, hint = _one_line(title), _one_line(hint)
+    if not title:
+        raise ValueError(f"{label}: название обязательно.")
+    for field, value in (("название", title), ("подсказка", hint)):
+        if len(value) > MAX_ITEM_LENGTH:
+            raise ValueError(f"{label}: {field} длиннее {MAX_ITEM_LENGTH} символов.")
+    return title, hint
+
+
+def parse_topics(raw: dict, current: list[dict[str, str]]) -> dict:
+    """Topics after the form: existing codes (title/hint edited, never removed) + a new one.
+
+    `raw`: `rows` (list of `{code, title, hint}`; codes not in `current` are ignored, a missing
+    existing code keeps its saved values) and `new_code`/`new_title`/`new_hint` (all empty = no
+    new topic).
+    """
+    posted = {row.get("code"): row for row in raw.get("rows") or [] if isinstance(row, dict)}
+    topics = []
+    for topic in current:
+        row = posted.get(topic["code"])
+        title, hint = (row["title"], row["hint"]) if row else (topic["title"], topic["hint"])
+        title, hint = _topic_text(title, hint, f"Тема «{topic['code']}»")
+        topics.append({"code": topic["code"], "title": title, "hint": hint})
+    new_code = (raw.get("new_code") or "").strip()
+    new_title, new_hint = raw.get("new_title") or "", raw.get("new_hint") or ""
+    if new_code or _one_line(new_title) or _one_line(new_hint):
+        if not TOPIC_CODE_RE.match(new_code):
+            raise ValueError(
+                "Код новой темы: латиница в нижнем регистре, цифры и «_», "
+                "начинается с буквы, от 2 до 40 символов."
+            )
+        if new_code in {t["code"] for t in current}:
+            raise ValueError(f"Тема с кодом «{new_code}» уже есть.")
+        title, hint = _topic_text(new_title, new_hint, "Новая тема")
+        topics.append({"code": new_code, "title": title, "hint": hint})
+    return {"topics": topics}
+
+
 # --- Section state for the templates ---
 
-SECTIONS = ("limits", "digest_times", "confidence", "roles", "schools")
+SECTIONS = ("limits", "digest_times", "confidence", "roles", "schools", "topics")
 # Prices and peak hours are edited on the model card (/llm); parse_prices, parse_peak_hours and
 # PRICE_FIELDS are shared with it.
 PRICE_FIELDS = (
@@ -406,6 +455,8 @@ def section_form(session: Session, name: str) -> dict:
     if name == "confidence":
         scale = valid_scale(get_setting(session, "confidence_scale", []))
         return {f"p{row['level']}": fmt_num(float(row["probability"])) for row in scale}
+    if name == "topics":
+        return {"rows": load_topics(session), "new_code": "", "new_title": "", "new_hint": ""}
     return {"text": "\n".join(get_setting(session, name, []) or [])}
 
 
@@ -534,3 +585,25 @@ def save_schools(request: Request, session: SessionDep, text: str = Form("")):
         {"text": text},
         lambda: {"schools": parse_lines(text, "Школы")},
     )
+
+
+@router.post("/settings/topics", response_class=HTMLResponse)
+def save_topics(
+    request: Request,
+    session: SessionDep,
+    code: Annotated[list[str], Form()] = [],  # noqa: B006 - FastAPI copies the default
+    title: Annotated[list[str], Form()] = [],  # noqa: B006
+    hint: Annotated[list[str], Form()] = [],  # noqa: B006
+    new_code: str = Form(""),
+    new_title: str = Form(""),
+    new_hint: str = Form(""),
+):
+    """Existing topics arrive as parallel lists `code`/`title`/`hint`, matched by code."""
+    current = load_topics(session)
+    posted = {c: (t, h) for c, t, h in zip(code, title, hint, strict=False)}
+    rows = []
+    for topic in current:
+        t, h = posted.get(topic["code"], (topic["title"], topic["hint"]))
+        rows.append({"code": topic["code"], "title": t, "hint": h})
+    raw = {"rows": rows, "new_code": new_code, "new_title": new_title, "new_hint": new_hint}
+    return apply(request, session, "topics", raw, lambda: parse_topics(raw, current))

@@ -55,6 +55,7 @@
 <div class="stats">
   {{ ui.stat("Сюжетов", stories|length) }}
   {{ ui.stat("Постов на входе", (digest.content or {}).get("input_posts", "—")) }}
+  {% if left_posts > 0 %}{{ ui.stat("Ждут следующей сводки", left_posts) }}{% endif %}
   {{ ui.stat("Цена", digest.cost_usd|usd) }}
   {{ ui.stat("Отправлено в Telegram", "да" if digest.sent_at else "нет", (digest.sent_at|local_dt) if digest.sent_at else none) }}
 </div>

@@ -273,7 +273,7 @@ def trial_digest(
     ).first()
     if last is None:
         raise LookupError("Сводок ещё нет")
-    digest_input, _ = collect_input(session, last.created_at, digest=last)
+    digest_input, _, _ = collect_input(session, last.created_at, digest=last)
     response, cost, _model = _ask_model(session, prompt, digest_input, llm, "digest_trial")
     return {
         "old": (last.content or {}).get("stories") or [],
@@ -295,11 +295,12 @@ def build_digest(
     errors (`BudgetExceeded`, `PeakHoursDeferred`, other `LLMError`) propagate without retry.
     A digest whose stories are all dropped by the cleaning is still saved (with empty stories),
     otherwise the same posts would be sent to the model again on every tick.
-    After saving, all selected posts get `digest_id` - including those cut off by `MAX_POSTS`:
-    they do not move to the next digest. `period_from`/`period_to` are for display only.
+    After saving, only the posts sent to the model get `digest_id`; those cut off by `MAX_POSTS`
+    stay unmarked and wait for the next digest (their number is `content["left_posts"]`).
+    `period_from`/`period_to` are for display only.
     """
     period_from, period_to = period_for(session, now)
-    digest_input, post_ids = collect_input(session, now)
+    digest_input, post_ids, left_posts = collect_input(session, now)
     if not digest_input["posts"]:
         return None
 
@@ -314,6 +315,7 @@ def build_digest(
             "stories": clean_stories(response, digest_input),
             "model": model,
             "input_posts": len(digest_input["posts"]),
+            "left_posts": left_posts,
         },
         cost_usd=total_cost,
     )

@@ -382,7 +382,7 @@ def test_rating_tab_ignores_filters_and_keeps_other_tabs(client, db):
     assert client.get("/forecasts?tab=rating&status=bogus").status_code == 400
     assert client.get("/forecasts?tab=rating&channel_id=abc").status_code == 400
     html = client.get("/forecasts?tab=due").text
-    assert "Просроченный прогноз" in html and "Доля сбывшихся" not in html
+    assert "Просроченный прогноз" in html and "Доля верных" not in html
 
 
 # --- rating block on the channel page ---
@@ -401,7 +401,7 @@ def test_channel_page_rating_block_few_data(client, db):
     channel = rated(db, 1, "alpha", [("yes", 0.8)] * 3)
     html = client.get(f"/channels/{channel.id}").text
     assert "Мало данных (n = 3 из 10)" in html
-    assert "Доля сбывшихся" not in html
+    assert "Доля верных" not in html
 
 
 def test_channel_page_rating_block_values(client, db):
@@ -410,7 +410,7 @@ def test_channel_page_rating_block_values(client, db):
     assert "Мало данных" not in html
     assert "<dt>Brier</dt><dd>0.160</dd>" in html
     assert "<dt>Сглаженный</dt><dd>0.160</dd>" in html  # the only channel: mean equals itself
-    assert "<dt>Доля сбывшихся</dt><dd>80%</dd>" in html
+    assert "<dt>Доля верных</dt><dd>80%</dd>" in html
     assert "<dt>n</dt><dd>10</dd>" in html
 
 

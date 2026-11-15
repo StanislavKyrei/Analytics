@@ -16,14 +16,14 @@
 {% if shown|length > 1 %}
 {% set best_brier = shown|map(attribute="brier")|min %}
 {% set best_smoothed = shown|map(attribute="smoothed")|min %}
-{% set best_hit = shown|map(attribute="hit_share")|max %}
+{% set best_hit = shown|map(attribute="hit_share")|reject("none")|list|max %}
 {% endif %}
 <div class="table-wrap">
 <table>
   <thead>
     <tr>
       <th>Канал</th><th class="num">n</th><th class="num">Brier</th>
-      <th class="num">Сглаженный</th><th class="num">Доля сбывшихся</th>
+      <th class="num">Сглаженный</th><th class="num">Доля верных</th>
     </tr>
   </thead>
   <tbody>
@@ -34,7 +34,7 @@
       {% if r.shown %}
       <td class="num">{% if r.brier == best_brier %}<strong class="best">{{ "%.3f"|format(r.brier) }}</strong>{% else %}{{ "%.3f"|format(r.brier) }}{% endif %}</td>
       <td class="num">{% if r.smoothed == best_smoothed %}<strong class="best">{{ "%.3f"|format(r.smoothed) }}</strong>{% else %}{{ "%.3f"|format(r.smoothed) }}{% endif %}</td>
-      <td class="num">{% if r.hit_share == best_hit %}<strong class="best">{{ (r.hit_share * 100)|round|int }}%</strong>{% else %}{{ (r.hit_share * 100)|round|int }}%{% endif %}</td>
+      <td class="num">{% if r.hit_share is none %}—{% elif r.hit_share == best_hit %}<strong class="best">{{ (r.hit_share * 100)|round|int }}%</strong>{% else %}{{ (r.hit_share * 100)|round|int }}%{% endif %}</td>
       {% else %}
       <td class="num" colspan="3">{{ ui.badge("мало данных (n < " ~ min_rated ~ ")", "muted") }}</td>
       {% endif %}

@@ -14,6 +14,7 @@ from core import worker_status
 from core.alerts import DISK_FREE_MIN_PCT
 from core.db.models import LlmUsage
 from core.db.settings import get_setting, set_setting
+from core.forecasts import recompute_probabilities
 from core.llm_gateway.stats import (
     avg_cost_per_item,
     cache_share,
@@ -176,6 +177,17 @@ def system_state(session: Session) -> dict:
                 "value": KEY_FALLBACK_TEXT if fallback else "задан",
                 "ok": not fallback,
                 "tone": "warn" if fallback else None,
+                "hint": None,
+            }
+        )
+    expired = status.get("digest_expired_7d")
+    if isinstance(expired, int) and not isinstance(expired, bool):  # old status: no row
+        rows.append(
+            {
+                "label": "Посты без сводки за 7 дней",
+                "value": str(expired),
+                "ok": expired == 0,
+                "tone": "warn" if expired > 0 else None,
                 "hint": None,
             }
         )
@@ -443,8 +455,12 @@ def apply(
     name: str,
     raw: dict[str, str],
     parse: Callable[[], dict],
+    after: Callable[[Session, dict], None] | None = None,
 ):
-    """Validate, then save every setting in one transaction. Invalid input changes nothing."""
+    """Validate, then save every setting in one transaction. Invalid input changes nothing.
+
+    `after(session, updates)` runs after the settings are written, before the commit.
+    """
     try:
         updates = parse()
     except ValueError as e:
@@ -452,6 +468,8 @@ def apply(
         return respond(request, session, name, 400, raw=raw, error=str(e))
     for key, value in updates.items():
         set_setting(session, key, value)
+    if after is not None:
+        after(session, updates)
     session.commit()
     return respond(request, session, name, message="Сохранено.")
 
@@ -490,7 +508,14 @@ def save_confidence(
 ):
     raw = {"p0": p0, "p1": p1, "p2": p2, "p3": p3, "p4": p4, "p5": p5, "p6": p6}
     scale = get_setting(session, "confidence_scale", [])
-    return apply(request, session, "confidence", raw, lambda: parse_confidence(raw, scale))
+    return apply(
+        request,
+        session,
+        "confidence",
+        raw,
+        lambda: parse_confidence(raw, scale),
+        after=lambda s, updates: recompute_probabilities(s, updates["confidence_scale"]),
+    )
 
 
 @router.post("/settings/roles", response_class=HTMLResponse)

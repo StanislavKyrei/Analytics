@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from core.config import Settings
 from core.db.models import Post, TgBot
 from core.db.settings import get_setting, set_setting
+from core.digest.input import expired_without_digest
 from core.llm_gateway.registry import llm_routes, model_ready, provider_secrets
 from core.secrets_box import fallback_key_in_use, key_material
 from core.telegram_setup import default_publish_target, known_secrets, notify_routes
@@ -176,6 +177,7 @@ def build_status(
         "secrets_key_fallback": fallback_key_in_use(settings),
         "posts_new": _count_posts(session, "new"),
         "posts_error": _count_posts(session, "error"),
+        "digest_expired_7d": expired_without_digest(session, now),
         "disk_free_pct": disk_free_pct,
         "disk_free_gb": disk_free_gb,
         "db_size_bytes": db_size_bytes(session),

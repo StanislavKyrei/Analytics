@@ -61,7 +61,7 @@
           <dt>n</dt><dd>{{ rating.n }}</dd>
           <dt>Brier</dt><dd>{{ "%.3f"|format(rating.brier) }}</dd>
           <dt>Сглаженный</dt><dd>{{ "%.3f"|format(rating.smoothed) }}</dd>
-          <dt>Доля сбывшихся</dt><dd>{{ (rating.hit_share * 100)|round|int }}%</dd>
+          <dt>Доля верных</dt><dd>{% if rating.hit_share is none %}—{% else %}{{ (rating.hit_share * 100)|round|int }}%{% endif %}</dd>
         </dl>
         {% endif %}
         <p class="hint">Точность высказанных прогнозов, а не предсказательная сила. Brier: чем меньше, тем точнее.</p>

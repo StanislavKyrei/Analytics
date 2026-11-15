@@ -525,3 +525,39 @@ def test_worker_warns_once_about_fallback_key(caplog):
     with caplog.at_level(logging.WARNING, logger="worker"):
         worker_main.warn_if_fallback_key(_settings(secrets_key=SecretStr("explicit-key")))
     assert caplog.records == []
+
+
+def test_status_counts_posts_expired_without_digest(db):
+    from datetime import timedelta
+
+    from core.db.models import Extraction, PromptSnapshot
+    from core.digest.input import MAX_AGE
+
+    channel = Channel(tg_id=990002, username="chexp", status="active")
+    db.add(channel)
+    db.add(PromptSnapshot(hash="ws-expired", text="p"))
+    db.flush()
+    before = _status(db)["digest_expired_7d"]
+    # left the window 6 days ago: counted; 8 days ago: not counted
+    for n, days in enumerate([6, 8], start=1):
+        post = Post(
+            channel_id=channel.id,
+            tg_msg_id=n,
+            date=NOW,
+            created_at=NOW - MAX_AGE - timedelta(days=days),
+            text="t",
+            status="done",
+        )
+        db.add(post)
+        db.flush()
+        db.add(
+            Extraction(
+                post_id=post.id,
+                snapshot_hash="ws-expired",
+                model="m",
+                data={"summary": "s"},
+                is_current=True,
+            )
+        )
+    db.flush()
+    assert _status(db)["digest_expired_7d"] - before == 1

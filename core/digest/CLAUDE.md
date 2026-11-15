@@ -4,7 +4,7 @@
 
 ## Точки входа
 - `core/digest/schedule.py`: `digest_step` — шаг воркера `digest` (`worker/main.py`, `LLM_STEPS`), не более одной сводки за тик. `due_slot` — чистая функция слота; `last_digest_error` и `format_notification` зовут `web/routes/digests.py` и сам шаг.
-- `core/digest/input.py`: `collect_input` (вход модели и id выбранных постов), `period_for` (период только для показа).
+- `core/digest/input.py`: `collect_input` (вход модели, id ушедших в модель постов и число оставшихся — `(data, ids, left)`), `period_for` (период только для показа), `expired_without_digest` (посты, вышедшие из окна `MAX_AGE` без сводки за `EXPIRED_WINDOW`; поле `digest_expired_7d` статуса).
 - `core/digest/build.py`: `digest_lock` (замок сборки), `build_digest` (боевая сборка; её же зовёт `POST /digests/build` в `web/routes/digests.py`), `trial_digest` (пробный прогон промпта в `web/routes/prompts.py`), `estimate_input_posts` (счётчик на странице сводок), `clean_stories`, `parse_digest`.
 
 ## Инварианты
@@ -21,7 +21,7 @@
 - Слот закрывает любая сводка с `created_at` не раньше слота, и ручная `POST /digests/build` тоже: нажатие кнопки за минуту до слота пропускает его, а ручная сводка не уведомляет (`digest_step` в ней не участвует). `last_digest_error` для закрытого слота возвращает `None`.
 - Попытки считает `digest_step`, а не `build_digest`: ручная сборка счётчик не трогает. Одна неудачная попытка шага = до 2 платных вызовов, слот = до 3 попыток, то есть до 6 вызовов.
 - Переизвлечение поста (`save_results` в `core/extraction/run.py`) `digest_id` не сбрасывает: пост не попадёт в сводку второй раз.
-- Посты, отрезанные по `MAX_POSTS`, помечаются тоже и в следующую сводку не переходят; в `content["input_posts"]` лежит число ушедших в модель, а не помеченных.
+- Посты, не поместившиеся в `MAX_POSTS` (берутся самые новые по `date`), `digest_id` не получают и уходят в следующую сводку, пока не старше `MAX_AGE`; `collect_input` возвращает id только ушедших, число оставшихся пишется в `content["left_posts"]` (в старых сводках ключа нет). В `content["input_posts"]` — число ушедших в модель. Пробный прогон берёт посты по `digest_id`, поэтому оставшихся не видит.
 - `MAX_AGE` считается от `posts.created_at` (момент сбора), а не от `posts.date`; время слота — локальное, сравнение и хранение — в UTC.
 - Сводка без сюжетов (все отброшены очисткой) сохраняется и помечает посты — это не ошибка, иначе те же посты уходили бы в модель каждый тик.
 

@@ -117,6 +117,12 @@ def digest_rows(session: Session, page: int) -> tuple[list[dict[str, Any]], int]
     ], total
 
 
+def _left_posts(digest: Digest | None) -> int:
+    """Posts that did not fit into the digest and wait for the next one (0 for old digests)."""
+    value = ((digest.content if digest else None) or {}).get("left_posts")
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
 def _render_page(
     request: Request, session: Session, digest: Digest | None, page: int = 1
 ) -> HTMLResponse:
@@ -125,6 +131,7 @@ def _render_page(
     rows, total = digest_rows(session, page)
     context = {
         "digest": digest,
+        "left_posts": _left_posts(digest),
         "stories": story_views(session, digest.content) if digest else [],
         "rows": rows,
         "page": page,

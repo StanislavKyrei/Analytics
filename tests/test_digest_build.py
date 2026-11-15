@@ -25,7 +25,6 @@ from core.digest.build import (
     parse_digest,
     trial_digest,
 )
-from core.digest.input import MAX_POSTS
 from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMResult, PeakHoursDeferred
 
 NOW = datetime(2026, 11, 2, 8, 0, tzinfo=UTC)
@@ -347,21 +346,32 @@ def test_selected_posts_are_marked_and_not_taken_twice(db):
     assert build_digest(db, NOW + timedelta(hours=1), llm=FakeLLM()) is None
 
 
-def test_posts_cut_by_the_limit_are_marked_too(db):
+def test_posts_cut_by_the_limit_wait_for_the_next_digest(db, monkeypatch):
+    monkeypatch.setattr("core.digest.input.MAX_POSTS", 3)
     _prompt(db)
     channel = _channel(db)
-    posts = [_post(db, channel, 40 - i / 100) for i in range(MAX_POSTS + 1)]
+    posts = [_post(db, channel, 40 - i / 100) for i in range(5)]  # posts[0] is the oldest
     llm = FakeLLM({"stories": []})
 
     digest = build_digest(db, NOW, llm=llm)
 
     sent = json.loads(llm.calls[0]["user"])
-    assert len(sent["posts"]) == MAX_POSTS
-    assert posts[0].id not in [p["id"] for p in sent["posts"]]  # the oldest is cut
-    assert digest.content["input_posts"] == MAX_POSTS
+    assert [p["id"] for p in sent["posts"]] == [p.id for p in posts[2:]]
+    assert digest.content["input_posts"] == 3
+    assert digest.content["left_posts"] == 2
     marked = db.scalars(select(Post.id).where(Post.digest_id == digest.id)).all()
-    assert sorted(marked) == sorted(p.id for p in posts)  # all 401, the cut one included
-    assert build_digest(db, NOW, llm=FakeLLM()) is None
+    assert sorted(marked) == sorted(p.id for p in posts[2:])
+    assert db.get(Post, posts[0].id).digest_id is None
+    assert db.get(Post, posts[1].id).digest_id is None
+    assert estimate_input_posts(db, NOW) == 2
+
+    llm2 = FakeLLM({"stories": []})
+    second = build_digest(db, NOW + timedelta(hours=1), llm=llm2)
+
+    sent2 = json.loads(llm2.calls[0]["user"])
+    assert [p["id"] for p in sent2["posts"]] == [posts[0].id, posts[1].id]
+    assert second.content["left_posts"] == 0
+    assert db.get(Post, posts[0].id).digest_id == second.id
 
 
 def test_failed_build_does_not_mark_posts(db):

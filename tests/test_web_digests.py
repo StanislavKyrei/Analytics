@@ -489,3 +489,21 @@ def test_build_now_while_digest_is_being_built_elsewhere_answers_400(client, db,
 
     assert client.post("/digests/build").status_code == 303
     assert len(llm.calls) == 1
+
+
+def test_left_posts_shown_when_positive(client, db):
+    digest = make_digest(db)
+    digest.content = {**digest.content, "left_posts": 2}
+    db.flush()
+
+    assert "Ждут следующей сводки" in client.get(f"/digests/{digest.id}").text
+
+
+def test_left_posts_hidden_when_zero_or_missing(client, db):
+    old = make_digest(db)  # an old digest: no `left_posts` key
+    assert "Ждут следующей сводки" not in client.get(f"/digests/{old.id}").text
+
+    zero = make_digest(db, created_at=datetime(2026, 11, 1, 6, 0, tzinfo=UTC))
+    zero.content = {**zero.content, "left_posts": 0}
+    db.flush()
+    assert "Ждут следующей сводки" not in client.get(f"/digests/{zero.id}").text

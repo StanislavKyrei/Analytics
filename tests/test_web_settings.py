@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from core import worker_status
 from core.config import get_settings
-from core.db.models import LlmUsage
+from core.db.models import Channel, Extraction, Forecast, LlmUsage, Post, PromptSnapshot
 from core.db.settings import get_setting, set_setting
 from web.app import app
 from web.deps import get_session
@@ -324,6 +324,60 @@ def test_save_confidence_keeps_hedges(client: TestClient, db: Session):
     assert [r["level"] for r in after] == [r["level"] for r in before]
     probabilities = {r["level"]: r["probability"] for r in after}
     assert probabilities[6] == 1 and probabilities[0] == 0 and probabilities[3] == 0.5
+
+
+def make_forecast(db: Session, level: int | None, probability: float | None) -> Forecast:
+    channel = Channel(tg_id=7001 + (level or 0), username=f"cs{level}", status="active")
+    db.add(channel)
+    db.flush()
+    post = Post(
+        channel_id=channel.id,
+        tg_msg_id=1,
+        date=datetime.now(UTC),
+        text="t",
+        url="https://t.me/x/1",
+        status="done",
+    )
+    db.add(post)
+    db.add(PromptSnapshot(hash=f"cs-snap{level}", text="p"))
+    db.flush()
+    extraction = Extraction(
+        post_id=post.id, snapshot_hash=f"cs-snap{level}", model="m", data={}, is_current=True
+    )
+    db.add(extraction)
+    db.flush()
+    forecast = Forecast(
+        post_id=post.id,
+        extraction_id=extraction.id,
+        claim_local_id="c1",
+        text="Прогноз",
+        confidence_level=level,
+        probability=probability,
+    )
+    db.add(forecast)
+    db.commit()
+    return forecast
+
+
+def test_save_confidence_recomputes_forecast_probabilities(client: TestClient, db: Session):
+    f3 = make_forecast(db, 3, 0.5)
+    f6 = make_forecast(db, 6, 0.95)
+    outside = make_forecast(db, 9, 0.4)
+    empty = make_forecast(db, None, 0.4)
+    response = client.post("/settings/confidence", data=confidence_data(p3="0.6", p6="0.99"))
+    assert response.status_code == 200
+    for row in (f3, f6, outside, empty):
+        db.refresh(row)
+    assert (f3.probability, f6.probability) == (0.6, 0.99)
+    assert outside.probability is None and empty.probability is None
+
+
+def test_confidence_rejected_keeps_forecast_probabilities(client: TestClient, db: Session):
+    forecast = make_forecast(db, 3, 0.5)
+    response = client.post("/settings/confidence", data=confidence_data(p3="0.6", p6="1.5"))
+    assert response.status_code == 400
+    db.refresh(forecast)
+    assert forecast.probability == 0.5
 
 
 @pytest.mark.parametrize(
@@ -670,3 +724,28 @@ def test_old_status_without_secrets_key_field_has_no_key_row(client: TestClient,
     put_status(db, status_dict(datetime.now(UTC)))
     assert key_row(db) is None
     assert "Ключ шифрования секретов" not in client.get("/settings").text
+
+
+def expired_row(db: Session) -> dict | None:
+    rows = {r["label"]: r for r in build_context(db)["system"]["rows"]}
+    return rows.get("Посты без сводки за 7 дней")
+
+
+def test_system_block_warns_about_posts_expired_without_digest(client: TestClient, db: Session):
+    put_status(db, status_dict(datetime.now(UTC), digest_expired_7d=4))
+    row = expired_row(db)
+    assert row["value"] == "4" and row["tone"] == "warn" and row["ok"] is False
+    text = client.get("/settings").text
+    assert "Посты без сводки за 7 дней" in text and "внимание" in text
+
+
+def test_system_block_zero_expired_posts_is_ok(client: TestClient, db: Session):
+    put_status(db, status_dict(datetime.now(UTC), digest_expired_7d=0))
+    row = expired_row(db)
+    assert row["value"] == "0" and row["tone"] is None and row["ok"] is True
+
+
+def test_old_status_without_expired_field_has_no_expired_row(client: TestClient, db: Session):
+    put_status(db, status_dict(datetime.now(UTC)))
+    assert expired_row(db) is None
+    assert "Посты без сводки за 7 дней" not in client.get("/settings").text

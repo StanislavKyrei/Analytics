@@ -15,7 +15,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from rapidfuzz import fuzz
-from sqlalchemy import Select, func, or_, select
+from sqlalchemy import Float, Select, case, func, literal, null, or_, select, update
 from sqlalchemy.orm import Session
 
 from core.config import get_settings
@@ -43,6 +43,29 @@ def probability_for(level: int | None, scale: Iterable[dict[str, Any]] | None) -
             probability = row.get("probability")
             return None if probability is None else float(probability)
     return None
+
+
+def recompute_probabilities(session: Session, scale: Iterable[dict[str, Any]] | None) -> int:
+    """Set `forecasts.probability` of all forecasts by `scale` in one UPDATE; returns changed rows.
+
+    Covers every forecast (also of replaced extractions and with an outcome). A level that is
+    empty or not in the scale gives NULL, as in `probability_for`. Only flushes; the caller commits.
+    """
+    whens = []
+    for row in scale or []:
+        level = row.get("level")
+        probability = row.get("probability")
+        if isinstance(level, int) and not isinstance(level, bool) and probability is not None:
+            whens.append((Forecast.confidence_level == level, literal(float(probability), Float)))
+    new_value = case(*whens, else_=null()) if whens else null()
+    result = session.execute(
+        update(Forecast)
+        .where(Forecast.probability.is_distinct_from(new_value))
+        .values(probability=new_value)
+        .execution_options(synchronize_session=False)
+    )
+    session.flush()
+    return result.rowcount
 
 
 # --- statuses ---
@@ -289,7 +312,8 @@ class ChannelRating:
     brier: float | None
     # None while n < MIN_RATED.
     smoothed: float | None
-    # yes / (yes + no) over all forecasts with outcome yes/no (also those without probability).
+    # Correct / counted among forecasts with outcome yes/no. Correct: (probability > 0.5 or NULL)
+    # and yes, or probability < 0.5 and no. Exactly 0.5 is not counted; None if nothing is counted.
     hit_share: float | None
     # True when n >= MIN_RATED: Brier and the smoothed value are shown.
     shown: bool
@@ -298,8 +322,9 @@ class ChannelRating:
 def channel_ratings(session: Session) -> list[ChannelRating]:
     """Accuracy rating of channels by visible forecasts (current extraction or with an outcome).
 
-    Channels with at least one yes/no outcome. B_mean is the plain mean of Brier over all
-    channels with n >= 1. Shown channels first (best smoothed first), then the rest by n.
+    Channels with at least one yes/no outcome. B_mean is the Brier over all (probability, outcome)
+    pairs of all channels together (a channel with 100 forecasts weighs 100 times a channel with
+    one). Shown channels first (best smoothed first), then the rest by n.
     """
     stmt = (
         _visible_forecasts()
@@ -308,17 +333,19 @@ def channel_ratings(session: Session) -> list[ChannelRating]:
     )
     usernames: dict[int, str | None] = {}
     pairs: dict[int, list[tuple[float, float]]] = {}
-    yes: dict[int, int] = {}
-    total: dict[int, int] = {}
+    hits: dict[int, int] = {}
+    counted: dict[int, int] = {}
     for channel_id, username, outcome, probability in session.execute(stmt).all():
         usernames[channel_id] = username
-        total[channel_id] = total.get(channel_id, 0) + 1
-        yes[channel_id] = yes.get(channel_id, 0) + (outcome == "yes")
+        # NULL probability counts as "will happen" (> 0.5); exactly 0.5 says nothing either way.
+        if probability is None or probability != 0.5:
+            counted[channel_id] = counted.get(channel_id, 0) + 1
+            expected_yes = probability is None or probability > 0.5
+            hits[channel_id] = hits.get(channel_id, 0) + (expected_yes == (outcome == "yes"))
         if probability is not None:
             pairs.setdefault(channel_id, []).append((probability, 1.0 if outcome == "yes" else 0.0))
     briers = {cid: brier(p) for cid, p in pairs.items()}
-    values = [b for b in briers.values() if b is not None]
-    b_mean = sum(values) / len(values) if values else None
+    b_mean = brier(pair for channel_pairs in pairs.values() for pair in channel_pairs)
     ratings = []
     for channel_id, username in usernames.items():
         n = len(pairs.get(channel_id, []))
@@ -331,7 +358,9 @@ def channel_ratings(session: Session) -> list[ChannelRating]:
                 n=n,
                 brier=b,
                 smoothed=smoothed(n, b, b_mean) if shown else None,
-                hit_share=yes[channel_id] / total[channel_id],
+                hit_share=hits[channel_id] / counted[channel_id]
+                if counted.get(channel_id)
+                else None,
                 shown=shown,
             )
         )

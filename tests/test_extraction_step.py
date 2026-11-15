@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from core.config import Settings
 from core.db.models import Channel, Extraction, LlmModel, Post, Prompt
-from core.extraction.step import BATCH_SIZE, extraction_step, retry_errors
+from core.extraction.step import BATCH_SIZE, _live_posts, extraction_step, retry_errors
 from core.llm_gateway import (
     BudgetExceeded,
     LLMAuthError,
@@ -510,3 +510,118 @@ def test_worker_auth_error_does_not_stick_to_the_next_pass(db):
 def test_worker_default_steps_have_extraction_after_quick_analysis():
     assert [name for name, _ in worker_main.LLM_STEPS[:2]] == ["channel_quick", "extraction"]
     assert worker_main.EXTRACTION_BATCHES_PER_TICK == 10
+
+
+# ---- reposts: copy of the original's extraction without an LLM (P10, item 5.3) ----
+
+
+def _repost(db, channel, n, root, text=LONG, status="new"):
+    post = _post(db, channel, n, text=text, status=status)
+    post.origin_post_id = root.id
+    db.flush()
+    return post
+
+
+def _extracted_root(db, channel, n):
+    from core.prompts import save_snapshot
+
+    root = _post(db, channel, n, status="done")
+    digest = save_snapshot(db, "PREFIX-step-reuse", None)
+    db.add(
+        Extraction(
+            post_id=root.id,
+            snapshot_hash=digest,
+            model="orig-model",
+            data={"post_id": root.id, "skip": False, "summary": "итог", "claims": []},
+            quote_ok_share=None,
+            cost_usd=0.03,
+            is_current=True,
+        )
+    )
+    db.flush()
+    return root
+
+
+def test_repost_gets_a_copy_and_the_llm_is_not_called(db):
+    from core.db.models import LlmUsage
+
+    _prompt(db)
+    a, b = _channel(db, 9701), _channel(db, 9702)
+    root = _extracted_root(db, a, 1)
+    repost = _repost(db, b, 2, root)
+    llm = FakeLLM()
+
+    processed = extraction_step(db, llm=llm)
+
+    assert processed == 1
+    assert llm.calls == []
+    assert db.get(Post, repost.id).status == "done"
+    copy_ = db.scalar(
+        select(Extraction).where(Extraction.post_id == repost.id, Extraction.is_current)
+    )
+    original = db.scalar(select(Extraction).where(Extraction.post_id == root.id))
+    assert copy_.cost_usd == 0 and copy_.model == "orig-model"
+    assert copy_.data["reused_from"] == {"post_id": root.id, "extraction_id": original.id}
+    assert copy_.data["claims"] == []
+    assert db.scalars(select(LlmUsage)).all() == []
+
+
+def test_copies_do_not_take_places_in_the_batch(db):
+    _prompt(db)
+    a, b = _channel(db, 9711), _channel(db, 9712)
+    root = _extracted_root(db, a, 1)
+    reposts = [_repost(db, b, n, root) for n in range(10, 13)]
+    plain = [_post(db, b, n) for n in range(20, 20 + BATCH_SIZE)]
+    llm = FakeLLM()
+
+    processed = extraction_step(db, llm=llm)
+
+    assert processed == 3 + BATCH_SIZE
+    assert [len(c["ids"]) for c in llm.calls] == [BATCH_SIZE]
+    assert set(llm.calls[0]["ids"]) == {p.id for p in plain}
+    assert set(_statuses(db, reposts)) == {"done"}
+
+
+def test_repost_waits_for_the_original_and_is_then_copied(db):
+    _prompt(db)
+    a, b = _channel(db, 9721), _channel(db, 9722)
+    root = _post(db, a, 1, day=-1)  # older, `new`
+    repost = _repost(db, b, 2, root)
+    assert [p.id for p in db.scalars(_live_posts(False))] == [root.id]  # the repost waits
+    llm = FakeLLM()
+
+    extraction_step(db, llm=llm)
+
+    # the original went through the LLM first; the repost never did
+    assert [c["ids"] for c in llm.calls] == [[root.id]]
+    assert db.get(Post, root.id).status == "done"
+    assert db.get(Post, repost.id).status == "done"
+    copy_ = db.scalar(select(Extraction).where(Extraction.post_id == repost.id))
+    assert copy_.cost_usd == 0 and "reused_from" in copy_.data
+
+
+def test_repost_of_original_without_extraction_goes_the_ordinary_way(db):
+    _prompt(db)
+    a, b = _channel(db, 9741), _channel(db, 9742)
+    root = _post(db, a, 1, status="skipped")  # no extraction
+    repost = _repost(db, b, 2, root)
+    llm = FakeLLM()
+
+    extraction_step(db, llm=llm)
+
+    assert [c["ids"] for c in llm.calls] == [[repost.id]]
+    assert db.get(Post, repost.id).status == "done"
+    assert db.scalar(select(Extraction).where(Extraction.post_id == repost.id)).cost_usd == 0.01
+
+
+def test_repost_of_original_in_rejected_channel_does_not_wait(db):
+    _prompt(db)
+    a, b = _channel(db, 9751, status="rejected"), _channel(db, 9752)
+    root = _post(db, a, 1)  # `new` forever: its channel is rejected
+    repost = _repost(db, b, 2, root)
+    llm = FakeLLM()
+
+    extraction_step(db, llm=llm)
+
+    assert [c["ids"] for c in llm.calls] == [[repost.id]]
+    assert db.get(Post, root.id).status == "new"

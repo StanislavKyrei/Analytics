@@ -2,7 +2,7 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 
 from core.db.base import Base
 from core.db.models import (
@@ -19,6 +19,7 @@ from core.digest.build import (
     DigestFailed,
     DigestResponse,
     DigestSchemaError,
+    add_sources,
     build_digest,
     clean_stories,
     estimate_input_posts,
@@ -245,6 +246,81 @@ def test_clean_stories_does_not_touch_continues():
     story["continues"] = "Старый/ключ"
 
     assert clean_stories(_resp(story), digest_input)[0]["continues"] == "Старый/ключ"
+
+
+def test_add_sources_echo_one_per_channel_and_first_post(db):
+    a, b, c = _channel(db), _channel(db), _channel(db)
+    early = _post(db, a, 10)
+    late = _post(db, a, 6)
+    b_early = _post(db, b, 8, origin_post_id=early.id)
+    _post(db, b, 5, origin_post_id=early.id)  # second repost in the same channel
+    c_repost = _post(db, c, 7, origin_post_id=late.id)
+    _post(db, a, 4, origin_post_id=late.id)  # repost in the channel of the original: not an echo
+    stories = [_story("s", [_pos(a, [late, early])]), _story("plain", [_pos(b, [b_early])])]
+    snapshot = json.dumps(stories)
+
+    result = add_sources(db, stories)
+
+    assert json.dumps(stories) == snapshot  # the input is not mutated
+    assert [s["key"] for s in result] == ["s", "plain"]
+    assert result[0]["first_post_id"] == early.id
+    assert result[0]["echo"] == [
+        {"channel_id": b.id, "post_id": b_early.id},
+        {"channel_id": c.id, "post_id": c_repost.id},
+    ]
+    assert result[0]["title"] == "Заголовок s"
+    assert result[1]["first_post_id"] == b_early.id
+    assert result[1]["echo"] == []
+
+
+def test_add_sources_first_post_ties_by_id_and_no_posts(db):
+    a = _channel(db)
+    p1, p2 = _post(db, a, 3), _post(db, a, 3)
+    result = add_sources(db, [_story("s", [_pos(a, [p2, p1])]), _story("empty", [])])
+    assert result[0]["first_post_id"] == min(p1.id, p2.id)
+    assert result[1] == {**_story("empty", []), "first_post_id": None, "echo": []}
+    assert add_sources(db, []) == []
+
+
+def test_add_sources_uses_two_queries_for_all_stories(db):
+    a, b = _channel(db), _channel(db)
+    posts = [_post(db, a, h) for h in (5, 4, 3)]
+    for post in posts:
+        _post(db, b, 1, origin_post_id=post.id)
+    stories = [_story(f"s{i}", [_pos(a, [p])]) for i, p in enumerate(posts)]
+    db.flush()
+    statements = []
+
+    def count(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    engine = db.get_bind().engine
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        result = add_sources(db, stories)
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+
+    assert len(statements) == 2
+    assert all(len(s["echo"]) == 1 for s in result)
+
+
+def test_build_digest_and_trial_digest_add_sources(db):
+    _prompt(db)
+    a, b = _channel(db), _channel(db)
+    original = _post(db, a, 3)
+    repost = _post(db, b, 2, origin_post_id=original.id)
+    answer = {"stories": [_story("s", [_pos(a, [original])])]}
+
+    digest = build_digest(db, NOW, llm=FakeLLM(answer))
+
+    story = digest.content["stories"][0]
+    assert story["first_post_id"] == original.id
+    assert story["echo"] == [{"channel_id": b.id, "post_id": repost.id}]
+    prompt = db.scalar(select(Prompt).where(Prompt.kind == "digest"))
+    trial = trial_digest(db, prompt, FakeLLM(answer))
+    assert trial["new"][0]["first_post_id"] == original.id
+    assert trial["new"][0]["echo"] == [{"channel_id": b.id, "post_id": repost.id}]
 
 
 def test_sorted_by_channels_then_freshness_then_key(db):

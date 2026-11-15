@@ -21,6 +21,11 @@
 <ul>
   <li>Постов: <b>{{ stats.posts }}</b>{% if stats.get("first_post") %}, с {{ stats.first_post[:10] }} по {{ stats.last_post[:10] }}{% endif %}; в среднем {{ stats.posts_per_day }} в день</li>
   <li>Репостов: {{ stats.reposts }} ({{ pct(stats.repost_share) }}); рекламы: {{ stats.ad_posts }} ({{ pct(stats.ad_share) }}); пропущено: {{ stats.skipped_posts }} ({{ pct(stats.skipped_share) }})</li>
+  {% if "media_only_posts" in stats %}
+  <li>Только с медиа: {{ stats.media_only_posts }} ({{ pct(stats.media_only_share) }}); изменены после разбора: {{ stats.edited_after_extraction_posts }} ({{ pct(stats.edited_after_extraction_share) }}); удалены: {{ stats.deleted_posts }} ({{ pct(stats.deleted_share) }})</li>
+  {% else %}
+  <li>Только с медиа, изменены после разбора, удалены: — <span class="meta">(пересчитайте профиль)</span></li>
+  {% endif %}
   <li>Разобрано постов: {{ stats.extracted_posts }}; прогнозов: {{ stats.forecasts }}{% if stats.get("quote_ok_share") is not none %}; цитаты найдены в {{ pct(stats.quote_ok_share) }}{% endif %}</li>
   {% if stats.get("topics") %}
   <li>Темы: {% for t in stats.topics %}{{ t.name }} ({{ t.posts }}){% if not loop.last %}, {% endif %}{% endfor %}</li>

@@ -507,3 +507,93 @@ def test_left_posts_hidden_when_zero_or_missing(client, db):
     zero.content = {**zero.content, "left_posts": 0}
     db.flush()
     assert "Ждут следующей сводки" not in client.get(f"/digests/{zero.id}").text
+
+
+def test_first_and_echo_lines_shown(client, db):
+    c1 = make_channel(db, 1)
+    c2 = make_channel(db, 2)
+    c3 = make_channel(db, 3, title=None)
+    first = make_post(db, c1, 11)
+    echo_url = make_post(db, c2, 22)
+    echo_no_url = make_post(db, c3, 33, url=None)
+    digest = make_digest(
+        db,
+        [
+            story(
+                "oil",
+                first_post_id=first.id,
+                echo=[
+                    {"channel_id": c2.id, "post_id": echo_url.id},
+                    {"channel_id": c3.id, "post_id": echo_no_url.id},
+                ],
+            )
+        ],
+    )
+
+    text = client.get(f"/digests/{digest.id}").text
+
+    assert "Первым написал:</b> Канал 1 (<a" in text
+    assert 'href="https://t.me/dig1/11" target="_blank" rel="noopener"' in text
+    assert "Переслали:" in text and "Канал 2 (<a" in text
+    assert 'href="https://t.me/dig2/22" target="_blank" rel="noopener"' in text
+    assert "@dig3" in text  # no url: the name without a link
+    assert "dig3/33" not in text
+    assert 'href="/digests/' in text and text.count('href="/digests/') == 1  # only the list row
+
+
+def test_first_and_echo_lines_load_posts_in_one_query(client, db):
+    c1 = make_channel(db, 1)
+    c2 = make_channel(db, 2)
+    posts = [make_post(db, c1, 10 + i) for i in range(3)]
+    echo_post = make_post(db, c2, 50)
+    stories = [
+        story(f"s{i}", first_post_id=p.id, echo=[{"channel_id": c2.id, "post_id": echo_post.id}])
+        for i, p in enumerate(posts)
+    ]
+    selects = []
+    from sqlalchemy import event
+
+    def count(conn, cursor, statement, *args):
+        if statement.lstrip().upper().startswith("SELECT"):
+            selects.append(statement)
+
+    event.listen(db.get_bind(), "before_cursor_execute", count)
+    try:
+        views = story_views(db, {"stories": stories})
+    finally:
+        event.remove(db.get_bind(), "before_cursor_execute", count)
+
+    assert len(selects) == 2
+    assert [v["first"]["channel_name"] for v in views] == ["Канал 1"] * 3
+    assert views[0]["echo"] == [{"channel_name": "Канал 2", "url": "https://t.me/dig2/50"}]
+
+
+def test_first_and_echo_lines_absent_in_old_digest(client, db):
+    c1 = make_channel(db, 1)
+    post = make_post(db, c1, 11)
+    digest = make_digest(
+        db, [story("oil", [{"channel_id": c1.id, "post_ids": [post.id], "text": "Нефть"}])]
+    )
+
+    text = client.get(f"/digests/{digest.id}").text
+
+    assert "Первым написал" not in text and "Переслали" not in text
+
+
+def test_story_views_first_and_echo_tolerate_garbage(db):
+    c1 = make_channel(db, 1)
+    views = story_views(
+        db,
+        {
+            "stories": [
+                story(
+                    first_post_id=99999,
+                    echo=["x", {"channel_id": c1.id, "post_id": "bad"}, {"channel_id": True}],
+                )
+            ]
+        },
+    )
+
+    assert views[0]["first"] is None
+    assert views[0]["echo"][0] == {"channel_name": "Канал 1", "url": None}
+    assert views[0]["echo"][1]["url"] is None

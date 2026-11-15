@@ -1,11 +1,14 @@
+import importlib.util
 import json
 from datetime import UTC, date, datetime
+from pathlib import Path
 
 import pytest
 from alembic import command
 from sqlalchemy import create_engine, func, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 
+from core.collector.store import text_hash
 from core.db.models import (
     DRAFT_STATUSES,
     LLM_PROVIDER_KINDS,
@@ -23,6 +26,7 @@ from core.db.models import (
     MetricRun,
     MetricValue,
     Post,
+    PostVersion,
     Prompt,
     PromptSnapshot,
     Setting,
@@ -1680,3 +1684,351 @@ def test_migration_0018_keeps_existing_topics_and_downgrades_to_0017():
         assert {"condition", "hedge"} <= names
         assert [t["code"] for t in _topics_value(engine)] == list(topic_codes(DEFAULT_TOPICS))
         engine.dispose()
+
+
+def _load_migration_0019():
+    path = (
+        Path(__file__).resolve().parent.parent / "core/db/migrations/versions/0019_post_recheck.py"
+    )
+    spec = importlib.util.spec_from_file_location("migration_0019", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+HASH_SAMPLES = [
+    "Ёлка «Привет» — мир",
+    "  Он сказал: „да“ – и ушёл\n\n\tдалеко  ",
+    'It\'s a "test" ‒ with−dashes and `ticks`',
+    "ОДИН Два  три",
+    "",
+    "   \n\t ",
+    None,
+]
+
+
+def test_migration_0019_text_hash_matches_store():
+    module = _load_migration_0019()
+
+    for sample in HASH_SAMPLES:
+        assert module.migration_text_hash(sample) == text_hash(sample), repr(sample)
+    assert module.migration_text_hash("Ёж") == module.migration_text_hash("  еж ")
+    assert module.migration_text_hash("   ") is None
+
+
+def test_migration_0019_columns_defaults_and_post_versions(db):
+    posts = {c["name"]: c for c in inspect(db.get_bind()).get_columns("posts")}
+    for name in (
+        "reply_to_msg_id",
+        "grouped_id",
+        "media_kind",
+        "reactions",
+        "deleted_at",
+        "text_changed_at",
+        "text_hash",
+    ):
+        assert posts[name]["nullable"] and posts[name]["default"] is None
+    assert "ix_posts_text_hash" in {i["name"] for i in inspect(db.get_bind()).get_indexes("posts")}
+    channels = {c["name"]: c for c in inspect(db.get_bind()).get_columns("channels")}
+    assert channels["last_recheck_at"]["nullable"]
+
+    post = _post(_channel(db), 1, "text")
+    db.add(post)
+    db.flush()
+    db.refresh(post)
+    assert post.reply_to_msg_id is None and post.text_hash is None and post.deleted_at is None
+
+    version = PostVersion(post_id=post.id, text="old")
+    db.add(version)
+    db.flush()
+    db.refresh(version)
+    assert version.edit_date is None and version.saved_at is not None
+    indexes = {i["name"] for i in inspect(db.get_bind()).get_indexes("post_versions")}
+    assert "ix_post_versions_post_id" in indexes
+
+
+def test_post_version_requires_post(db):
+    db.add(PostVersion(post_id=999999, text="old"))
+
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_migration_0019_backfills_text_hash_and_downgrades_to_0018():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0018")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            channel_id = conn.execute(
+                text("INSERT INTO channels (tg_id, username) VALUES (1, 'c') RETURNING id")
+            ).scalar()
+            for msg_id, body in enumerate(["Ёлка «Привет» — мир", "   ", None, "Plain"], start=1):
+                conn.execute(
+                    text(
+                        "INSERT INTO posts (channel_id, tg_msg_id, date, text) "
+                        "VALUES (:c, :m, now(), :t)"
+                    ),
+                    {"c": channel_id, "m": msg_id, "t": body},
+                )
+
+        command.upgrade(config, "head")
+        with engine.connect() as conn:
+            hashes = dict(conn.execute(text("SELECT tg_msg_id, text_hash FROM posts")).all())
+        assert hashes[1] == text_hash("Ёлка «Привет» — мир")
+        assert hashes[2] is None and hashes[3] is None
+        assert hashes[4] == text_hash("Plain")
+
+        command.downgrade(config, "0018")
+        names = {c["name"] for c in inspect(engine).get_columns("posts")}
+        assert (
+            not {
+                "reply_to_msg_id",
+                "grouped_id",
+                "media_kind",
+                "reactions",
+                "deleted_at",
+                "text_changed_at",
+                "text_hash",
+            }
+            & names
+        )
+        assert "post_versions" not in inspect(engine).get_table_names()
+        assert "ix_posts_text_hash" not in {i["name"] for i in inspect(engine).get_indexes("posts")}
+        assert "last_recheck_at" not in {c["name"] for c in inspect(engine).get_columns("channels")}
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM posts")).scalar() == 4
+
+        command.upgrade(config, "head")
+        assert "post_versions" in inspect(engine).get_table_names()
+        engine.dispose()
+
+
+def test_migration_0020_links_origins_and_downgrades_to_0019():
+    long_a = "Длинный текст оригинала. " * 10  # well over 200 chars
+    short = "Короткий повтор"
+    day = 24 * 3600
+
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0019")
+        engine = create_engine(url)
+        ids: dict[str, int] = {}
+
+        def add_channel(conn, tg_id):
+            return conn.execute(
+                text("INSERT INTO channels (tg_id, username) VALUES (:t, :u) RETURNING id"),
+                {"t": tg_id, "u": f"c{tg_id}"},
+            ).scalar()
+
+        def add_post(conn, key, channel_id, msg_id, age_days, body, fwd=None):
+            ids[key] = conn.execute(
+                text(
+                    "INSERT INTO posts (channel_id, tg_msg_id, date, text, text_hash, "
+                    "fwd_from_chat_id, fwd_from_msg_id) VALUES (:c, :m, "
+                    "now() - make_interval(secs => :age), :t, :h, :fc, :fm) RETURNING id"
+                ),
+                {
+                    "c": channel_id,
+                    "m": msg_id,
+                    "age": age_days * day,
+                    "t": body,
+                    "h": text_hash(body),
+                    "fc": fwd[0] if fwd else None,
+                    "fm": fwd[1] if fwd else None,
+                },
+            ).scalar()
+
+        with engine.begin() as conn:
+            ch_a, ch_b, ch_c = (add_channel(conn, n) for n in (1001, 1002, 1003))
+            # (a) forward from a channel in the database, chain C -> B -> A
+            add_post(conn, "orig", ch_a, 10, 20, "Оригинал для пересылки")
+            add_post(conn, "fwd_b", ch_b, 20, 19, "Оригинал для пересылки", fwd=(1001, 10))
+            add_post(conn, "fwd_c", ch_c, 30, 18, "Оригинал для пересылки", fwd=(1002, 20))
+            # (b) long repost three days later
+            add_post(conn, "long_a", ch_a, 11, 10, long_a)
+            add_post(conn, "long_b", ch_b, 21, 7, long_a)
+            # a long repost of the same hash: root is the earliest one, not the nearest
+            add_post(conn, "long_c", ch_c, 31, 6, long_a)
+            # short repeat: no link
+            add_post(conn, "short_a", ch_a, 12, 10, short)
+            add_post(conn, "short_b", ch_b, 22, 9, short)
+            # long repeat older than 7 days: no link
+            add_post(conn, "old_a", ch_a, 13, 30, long_a + " old")
+            add_post(conn, "old_b", ch_b, 23, 20, long_a + " old")
+            # long repeat in the same channel: no link
+            add_post(conn, "same_a", ch_a, 14, 5, long_a + " same")
+            add_post(conn, "same_a2", ch_a, 15, 4, long_a + " same")
+
+        command.upgrade(config, "0020")
+        indexes = {i["name"] for i in inspect(engine).get_indexes("posts")}
+        assert "ix_posts_origin_post_id" in indexes
+        with engine.connect() as conn:
+            origin = dict(conn.execute(text("SELECT id, origin_post_id FROM posts")).all())
+        by_key = {key: origin[post_id] for key, post_id in ids.items()}
+
+        assert by_key["orig"] is None
+        assert by_key["fwd_b"] == ids["orig"]
+        assert by_key["fwd_c"] == ids["orig"]  # chain compressed to the root
+        assert by_key["long_a"] is None
+        assert by_key["long_b"] == ids["long_a"]
+        assert by_key["long_c"] == ids["long_a"]
+        assert by_key["short_a"] is None and by_key["short_b"] is None
+        assert by_key["old_a"] is None and by_key["old_b"] is None
+        assert by_key["same_a"] is None and by_key["same_a2"] is None
+
+        command.downgrade(config, "0019")
+        assert "origin_post_id" not in {c["name"] for c in inspect(engine).get_columns("posts")}
+        assert "ix_posts_origin_post_id" not in {
+            i["name"] for i in inspect(engine).get_indexes("posts")
+        }
+        command.upgrade(config, "head")
+        assert "origin_post_id" in {c["name"] for c in inspect(engine).get_columns("posts")}
+        engine.dispose()
+
+
+def test_migrations_0017_to_head_keep_p9_data_and_roundtrip():
+    """P9 data (revision 0016) survives upgrade to head, downgrade to 0016 and upgrade again."""
+    long_body = "Длинный текст, который переслали в другой канал. " * 6  # over 200 chars
+    short_body = "Короткий повтор"
+    old_data = {
+        "summary": "Итог поста",
+        "claims": [
+            {"id": "c1", "text": "Нефть вырастет", "type": "forecast", "quote": "вырастет"},
+        ],
+        "numbers": [],
+        "events": [],
+    }
+    old_content = {"stories": [{"key": "s1", "title": "Сюжет", "post_ids": [1]}]}
+
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0016")
+        engine = create_engine(url)
+        ids: dict[str, int] = {}
+
+        def add_post(conn, key, channel_id, msg_id, age_days, body, fwd=None):
+            ids[key] = conn.execute(
+                text(
+                    "INSERT INTO posts (channel_id, tg_msg_id, date, text, "
+                    "fwd_from_chat_id, fwd_from_msg_id) VALUES (:c, :m, "
+                    "now() - make_interval(days => :age), :t, :fc, :fm) RETURNING id"
+                ),
+                {
+                    "c": channel_id,
+                    "m": msg_id,
+                    "age": age_days,
+                    "t": body,
+                    "fc": fwd[0] if fwd else None,
+                    "fm": fwd[1] if fwd else None,
+                },
+            ).scalar()
+
+        with engine.begin() as conn:
+            ch_a, ch_b = (
+                conn.execute(
+                    text("INSERT INTO channels (tg_id, username) VALUES (:t, :u) RETURNING id"),
+                    {"t": n, "u": f"c{n}"},
+                ).scalar()
+                for n in (2001, 2002)
+            )
+            add_post(conn, "orig", ch_a, 1, 10, "Оригинал для пересылки")
+            add_post(conn, "fwd", ch_b, 2, 9, "Оригинал для пересылки", fwd=(2001, 1))
+            add_post(conn, "long_a", ch_a, 3, 5, long_body)
+            add_post(conn, "long_b", ch_b, 4, 3, long_body)
+            add_post(conn, "short_a", ch_a, 5, 5, short_body)
+            add_post(conn, "short_b", ch_b, 6, 4, short_body)
+
+            conn.execute(text("INSERT INTO prompt_snapshots (hash, text) VALUES ('h' , 'prefix')"))
+            extraction_id = conn.execute(
+                text(
+                    "INSERT INTO extractions (post_id, snapshot_hash, model, data) "
+                    "VALUES (:p, 'h', 'm', CAST(:d AS jsonb)) RETURNING id"
+                ),
+                {"p": ids["orig"], "d": json.dumps(old_data)},
+            ).scalar()
+            conn.execute(
+                text(
+                    "INSERT INTO forecasts (post_id, extraction_id, claim_local_id, text, "
+                    "deadline, criterion) VALUES (:p, :e, 'c1', 'Нефть вырастет', "
+                    "'2030-01-01', 'цена выше')"
+                ),
+                {"p": ids["orig"], "e": extraction_id},
+            )
+            digest_id = conn.execute(
+                text(
+                    "INSERT INTO digests (period_from, period_to, content) VALUES "
+                    "(now() - interval '1 day', now(), CAST(:c AS jsonb)) RETURNING id"
+                ),
+                {"c": json.dumps(old_content)},
+            ).scalar()
+
+        def check_state():
+            with engine.connect() as conn:
+                posts = {
+                    r.id: r
+                    for r in conn.execute(
+                        text("SELECT id, text, text_hash, origin_post_id FROM posts")
+                    )
+                }
+                assert len(posts) == 6
+                for key, post_id in ids.items():
+                    body = posts[post_id].text
+                    assert posts[post_id].text_hash == text_hash(body), key
+                origin = {key: posts[post_id].origin_post_id for key, post_id in ids.items()}
+                assert origin["orig"] is None and origin["long_a"] is None
+                assert origin["fwd"] == ids["orig"]
+                assert origin["long_b"] == ids["long_a"]
+                assert origin["short_a"] is None and origin["short_b"] is None
+
+                topics = conn.execute(
+                    text("SELECT value FROM settings WHERE key = 'topics'")
+                ).scalar()
+                assert [t["code"] for t in topics] == list(topic_codes(DEFAULT_TOPICS))
+                assert len(topics) == 6
+
+                data = conn.execute(
+                    text("SELECT data FROM extractions WHERE id = :i"), {"i": extraction_id}
+                ).scalar()
+                assert data == old_data
+                forecast = conn.execute(
+                    text("SELECT text, criterion, condition, hedge FROM forecasts")
+                ).one()
+                assert forecast.text == "Нефть вырастет" and forecast.criterion == "цена выше"
+                assert forecast.condition is None and forecast.hedge is None
+                content = conn.execute(
+                    text("SELECT content FROM digests WHERE id = :i"), {"i": digest_id}
+                ).scalar()
+                assert content == old_content
+
+        command.upgrade(config, "head")
+        check_state()
+
+        command.downgrade(config, "0016")
+        names = {c["name"] for c in inspect(engine).get_columns("posts")}
+        assert not {"text_hash", "origin_post_id"} & names
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM posts")).scalar() == 6
+            assert conn.execute(text("SELECT count(*) FROM extractions")).scalar() == 1
+            assert conn.execute(text("SELECT count(*) FROM forecasts")).scalar() == 1
+
+        command.upgrade(config, "head")
+        check_state()
+        engine.dispose()
+
+
+def test_post_origin_set_null_on_delete(db):
+    channel = _channel(db)
+    other = _channel(db, tg_id=200)
+    root = _post(channel, 1, "root")
+    db.add(root)
+    db.flush()
+    repost = _post(other, 1, "root", origin_post_id=root.id)
+    db.add(repost)
+    db.flush()
+
+    db.delete(root)
+    db.flush()
+    db.refresh(repost)
+
+    assert repost.origin_post_id is None

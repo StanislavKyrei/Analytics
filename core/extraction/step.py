@@ -5,7 +5,9 @@ history (`is_backfill = true`, newest first). A batch is up to `BATCH_SIZE` post
 and one priority; the prefix includes the active metrics of the channel, read on every batch (a
 metric enabled in the admin panel applies to the next batch). The pre-filter runs lazily while a
 batch is being collected: posts it rejects become `skipped` without an LLM call, so only posts
-that are about to be sent are scanned.
+that are about to be sent are scanned. A repost of a post with a current extraction gets a copy
+of it before the pre-filter (`core/extraction/reuse.py`), without the LLM; a repost waits while
+its original is still `new`.
 
 A post the model or the API cannot handle becomes `error` with the reason in `posts.error` and is
 not sent again until `retry_errors` (button in the admin panel) puts it back to `new`.
@@ -16,11 +18,12 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 
-from sqlalchemy import select, update
-from sqlalchemy.orm import Session
+from sqlalchemy import exists, select, update
+from sqlalchemy.orm import Session, aliased
 
 from core.db.models import Channel, Post
 from core.extraction.prefilter import skip_reason
+from core.extraction.reuse import reuse_extraction
 from core.extraction.run import ExtractionBatch, ExtractionFailed, extract_posts, save_results
 from core.llm_gateway import (
     BudgetExceeded,
@@ -42,12 +45,30 @@ _NEWEST_FIRST = (Post.date.desc(), Post.id.desc())
 
 
 def _live_posts(is_backfill: bool, *columns):
-    """Posts waiting for extraction in channels that were not rejected."""
+    """Posts waiting for extraction in channels that were not rejected.
+
+    A repost whose original is still `new` waits for it (otherwise it would reach the LLM
+    before the original, whose extraction it can copy). An original in a rejected channel is not
+    waited for: it will never be processed.
+    """
+    root = aliased(Post)
+    root_channel = aliased(Channel)
+    root_waits = exists().where(
+        root.id == Post.origin_post_id,
+        root.status == "new",
+        root_channel.id == root.channel_id,
+        root_channel.status != "rejected",
+    )
     return (
         select(*(columns or (Post,)))
         .select_from(Post)
         .join(Channel, Channel.id == Post.channel_id)
-        .where(Post.status == "new", Post.is_backfill == is_backfill, Channel.status != "rejected")
+        .where(
+            Post.status == "new",
+            Post.is_backfill == is_backfill,
+            Channel.status != "rejected",
+            ~root_waits,
+        )
     )
 
 
@@ -69,8 +90,12 @@ def _prefilter(session: Session, posts: list[Post]) -> tuple[list[Post], int]:
 def _take_batch(session: Session, is_backfill: bool) -> tuple[list[Post], int]:
     """Collect the next batch: the channel of the newest waiting post, up to BATCH_SIZE posts.
 
-    Returns (posts, number of posts skipped by the pre-filter on the way). An empty list means
-    there is nothing to extract.
+    Before the pre-filter every repost is offered to `reuse_extraction`: a copy of the original's
+    extraction makes it `done`/`skipped` without the LLM, and it takes no place in the batch (the
+    batch is filled up with the following posts).
+
+    Returns (posts, number of posts that left `new` on the way without the LLM: skipped by the
+    pre-filter or given a copy). An empty list means there is nothing to extract.
     """
     skipped_total = 0
     while True:
@@ -91,10 +116,16 @@ def _take_batch(session: Session, is_backfill: bool) -> tuple[list[Post], int]:
             )
             if not rows:
                 break
-            kept, skipped = _prefilter(session, rows)
+            candidates: list[Post] = []
+            for post in rows:
+                if post.origin_post_id is not None and reuse_extraction(session, post) is not None:
+                    skipped_total += 1
+                else:
+                    candidates.append(post)
+            kept, skipped = _prefilter(session, candidates)
             skipped_total += skipped
-            session.flush()  # skipped posts leave the `new` set, so the next query moves on
-            batch.extend(kept)  # every row was either kept or skipped, so the loop progresses
+            session.flush()  # copied and skipped posts leave `new`, so the next query moves on
+            batch.extend(kept)  # every row was copied, kept or skipped: the loop progresses
         if batch:
             return batch, skipped_total
         # the whole channel was filtered out: look for the next one

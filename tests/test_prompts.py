@@ -360,10 +360,10 @@ def test_v2_files_load_inactive_next_to_active_v1(db, tmp_path):
 
     inserted = sync_prompt_files(db, DEFAULT_PROMPTS_DIR)
 
-    expected = [(kind, 2) for kind in _V2_KINDS] + [("extraction", 3)]
+    expected = [(kind, 2) for kind in _V2_KINDS] + [("extraction", 3), ("digest", 3)]
     assert sorted(inserted) == sorted(expected)
     for kind in _V2_KINDS:
-        tail = [(2, False), (3, False)] if kind == "extraction" else [(2, False)]
+        tail = [(2, False), (3, False)] if kind in ("extraction", "digest") else [(2, False)]
         assert _versions(db, kind) == [(1, True), *tail]
         assert active_prompt(db, kind).version == 1
 
@@ -417,3 +417,46 @@ def test_extraction_v3_loads_inactive_next_to_active_v2(db, tmp_path):
     assert _versions(db, "extraction") == [(1, False), (2, True), (3, False)]
     assert active_prompt(db, "extraction").version == 2
     assert _prompt_version(db, "extraction", 3).text == _extraction_v3_text()
+
+
+def _digest_v3_text() -> str:
+    return (DEFAULT_PROMPTS_DIR / "digest_v3.md").read_text(encoding="utf-8")
+
+
+def test_digest_v3_file_text():
+    v2 = (DEFAULT_PROMPTS_DIR / "digest_v2.md").read_text(encoding="utf-8")
+    text = _digest_v3_text()
+
+    assert _DATA_RULE in text
+    assert "JSON" in text and '{"stories": [' in text
+    # The forwarded key is described in the request section and has a rule for positions.
+    assert "forwarded: true" in text.split("## Как собрать сюжеты")[0]
+    assert "пересылка чужого материала" in text
+    assert "не выдавай его за собственную позицию канала" in text
+    assert "канал переслал" in text
+    # v3 is v2 plus additions: the response format is unchanged.
+    v3_lines = set(text.splitlines())
+    changed = [ln for ln in v2.splitlines() if ln not in v3_lines]
+    assert all(ln.startswith("- posts — список постов") for ln in changed)
+    for name in ("key", "title", "what_happened", "positions", "post_ids", "continues"):
+        assert name in text
+
+
+def test_digest_v3_loads_inactive_next_to_active_v2(db, tmp_path):
+    for name in ("digest_v1.md", "digest_v2.md"):
+        (tmp_path / name).write_bytes((DEFAULT_PROMPTS_DIR / name).read_bytes())
+    sync_prompt_files(db, tmp_path)
+    assert _versions(db, "digest") == [(1, False), (2, True)]
+
+    inserted = sync_prompt_files(db, DEFAULT_PROMPTS_DIR)
+
+    assert ("digest", 3) in inserted
+    assert _versions(db, "digest") == [(1, False), (2, True), (3, False)]
+    assert active_prompt(db, "digest").version == 2
+    assert _prompt_version(db, "digest", 3).text == _digest_v3_text()
+
+
+def test_clean_database_activates_digest_v3(db):
+    sync_prompt_files(db, DEFAULT_PROMPTS_DIR)
+
+    assert active_prompt(db, "digest").version == 3

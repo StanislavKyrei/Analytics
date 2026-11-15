@@ -109,6 +109,14 @@
     {% endfor %}
     </ul>
     {% endif %}
+    {% if story.first %}
+    <p class="story-first"><b>Первым написал:</b> {{ story.first.channel_name }}{% if story.first.url %} (<a href="{{ story.first.url }}" target="_blank" rel="noopener">пост</a>){% endif %}</p>
+    {% endif %}
+    {% if story.echo %}
+    <p class="story-echo"><b>Переслали:</b>
+      {% for e in story.echo %}{{ e.channel_name }}{% if e.url %} (<a href="{{ e.url }}" target="_blank" rel="noopener">пост</a>){% endif %}{% if not loop.last %}, {% endif %}{% endfor %}
+    </p>
+    {% endif %}
     {% if story.disagreement %}<h4>Расхождения</h4><p>{{ story.disagreement }}</p>{% endif %}
     {% if story.new_vs_previous %}<h4>Что нового</h4><p>{{ story.new_vs_previous }}</p>{% endif %}
     {% if story.continues %}<h4>Продолжение сюжета</h4><p>{{ story.continues }}</p>{% endif %}

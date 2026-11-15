@@ -90,6 +90,8 @@ class Channel(Base):
     backfill_total: Mapped[int | None] = mapped_column(Integer)
     last_msg_id: Mapped[int | None] = mapped_column(Integer)
     last_polled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Last pass that re-read recent posts (edits, deletions, reactions); NULL: never.
+    last_recheck_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error: Mapped[str | None] = mapped_column(Text)
     # True: the channel was added via "quick analysis" and waits in `review` before backfill.
     analyze_only: Mapped[bool] = mapped_column(Boolean, server_default=false())
@@ -121,6 +123,8 @@ class Post(Base):
         Index("ix_posts_channel_date", "channel_id", "date"),
         Index("ix_posts_search", "search", postgresql_using="gin"),
         Index("ix_posts_digest_id", "digest_id"),
+        Index("ix_posts_text_hash", "text_hash"),
+        Index("ix_posts_origin_post_id", "origin_post_id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -134,6 +138,22 @@ class Post(Base):
     fwd_from_chat_id: Mapped[int | None] = mapped_column(BigInteger)
     fwd_from_msg_id: Mapped[int | None] = mapped_column(Integer)
     url: Mapped[str | None] = mapped_column(String)
+    # Message this one replies to (id in the same channel).
+    reply_to_msg_id: Mapped[int | None] = mapped_column(Integer)
+    # Album id: messages of one album share it.
+    grouped_id: Mapped[int | None] = mapped_column(BigInteger)
+    # Kind of attached media (photo, video, ...); NULL: none or unknown.
+    media_kind: Mapped[str | None] = mapped_column(String)
+    # Total number of reactions at the last check.
+    reactions: Mapped[int | None] = mapped_column(Integer)
+    # The message was no longer found in Telegram at this moment (UTC); the row is kept.
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The text changed after it was first saved (the old text is in post_versions).
+    text_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # sha256 of the normalized text (see core.collector.store.text_hash); NULL: empty text.
+    text_hash: Mapped[str | None] = mapped_column(String)
+    # Root original post of a repost/forward (NULL: the post is original, "own").
+    origin_post_id: Mapped[int | None] = mapped_column(ForeignKey("posts.id", ondelete="SET NULL"))
     is_backfill: Mapped[bool] = mapped_column(Boolean, server_default=false())
     status: Mapped[str] = mapped_column(String, server_default="new")
     # Reason of the 'error' status (NULL for other statuses).
@@ -142,6 +162,20 @@ class Post(Base):
     digest_id: Mapped[int | None] = mapped_column(ForeignKey("digests.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     search: Mapped[str] = mapped_column(TSVECTOR, Computed(SEARCH_EXPR, persisted=True))
+
+
+class PostVersion(Base):
+    """A previous text of a post, kept when the text was edited."""
+
+    __tablename__ = "post_versions"
+    __table_args__ = (Index("ix_post_versions_post_id", "post_id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    post_id: Mapped[int] = mapped_column(ForeignKey("posts.id"))
+    text: Mapped[str] = mapped_column(Text)
+    # Telegram edit date of that text; NULL: unknown.
+    edit_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    saved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class LlmProvider(Base):

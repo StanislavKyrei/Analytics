@@ -31,23 +31,43 @@ def _role(channel: Channel) -> str:
     return ", ".join(r for r in (channel.role_main, channel.role_extra) if r)
 
 
+def _channel_name(channel: Channel | None, channel_id: Any) -> str:
+    if channel is not None:
+        name = channel.title or (f"@{channel.username}" if channel.username else None)
+        if name:
+            return name
+    return f"канал {channel_id}"
+
+
+def _int_id(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def story_views(session: Session, content: dict[str, Any]) -> list[dict[str, Any]]:
     """Stories of a digest ready for the template: channel names, roles and post links.
 
-    Posts and channels of all stories are loaded with two queries. A post without a url
-    links to the channel page; a missing post or channel is shown as plain text.
+    Posts and channels of all stories (positions, `first_post_id`, `echo`) are loaded with two
+    queries. A post without a url links to the channel page; a missing post or channel is shown
+    as plain text. `first` and `echo` link only to `posts.url`; old digests have neither.
     """
     stories = [s for s in (content or {}).get("stories") or [] if isinstance(s, dict)]
-    post_ids: set[int] = set()
-    channel_ids: set[int] = set()
+    post_ids: set[int | None] = set()
+    channel_ids: set[int | None] = set()
     for story in stories:
         for position in story.get("positions") or []:
             channel_ids.add(position.get("channel_id"))
             post_ids.update(position.get("post_ids") or [])
-    channel_ids.discard(None)
+        post_ids.add(_int_id(story.get("first_post_id")))
+        for item in story.get("echo") or []:
+            if isinstance(item, dict):
+                channel_ids.add(_int_id(item.get("channel_id")))
+                post_ids.add(_int_id(item.get("post_id")))
+    post_ids.discard(None)
     posts = {}
     if post_ids:
         posts = {p.id: p for p in session.scalars(select(Post).where(Post.id.in_(post_ids)))}
+    channel_ids.update(p.channel_id for p in posts.values())
+    channel_ids.discard(None)
     channels = {}
     if channel_ids:
         channels = {
@@ -76,15 +96,31 @@ def story_views(session: Session, content: dict[str, Any]) -> list[dict[str, Any
             positions.append(
                 {
                     "channel_id": channel_id,
-                    "channel_name": (
-                        (channel.title or (f"@{channel.username}" if channel.username else None))
-                        if channel
-                        else None
-                    )
-                    or f"канал {channel_id}",
+                    "channel_name": _channel_name(channel, channel_id),
                     "role": _role(channel) if channel else "",
                     "text": position.get("text") or "",
                     "links": links,
+                }
+            )
+        first = None
+        first_post = posts.get(_int_id(story.get("first_post_id")))
+        if first_post is not None:
+            first = {
+                "channel_name": _channel_name(
+                    channels.get(first_post.channel_id), first_post.channel_id
+                ),
+                "url": first_post.url or None,
+            }
+        echo = []
+        for item in story.get("echo") or []:
+            if not isinstance(item, dict):
+                continue
+            echo_channel_id = _int_id(item.get("channel_id"))
+            echo_post = posts.get(_int_id(item.get("post_id")))
+            echo.append(
+                {
+                    "channel_name": _channel_name(channels.get(echo_channel_id), echo_channel_id),
+                    "url": (echo_post.url or None) if echo_post else None,
                 }
             )
         views.append(
@@ -96,6 +132,8 @@ def story_views(session: Session, content: dict[str, Any]) -> list[dict[str, Any
                 "disagreement": story.get("disagreement"),
                 "new_vs_previous": story.get("new_vs_previous"),
                 "continues": story.get("continues"),
+                "first": first,
+                "echo": echo,
             }
         )
     return views

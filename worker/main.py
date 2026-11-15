@@ -291,10 +291,11 @@ def tick(force_poll: bool = False) -> None:
         result = asyncio.run(run_tick(SessionLocal, _collector, force_poll=force_poll))
         telegram = result.telegram
         log.info(
-            "tick: resolved=%s backfill=%s polled=%s errors=%s",
+            "tick: resolved=%s backfill=%s polled=%s rechecked=%s errors=%s",
             result.resolved,
             result.backfilled,
             result.polled,
+            result.rechecked,
             result.errors,
         )
     except Exception as exc:

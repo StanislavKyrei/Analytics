@@ -17,9 +17,17 @@ from telethon.errors import (
     UsernameNotOccupiedError,
 )
 from telethon.sessions import SQLiteSession, StringSession
+from telethon.tl.types import (
+    MessageMediaDocument,
+    MessageMediaGeo,
+    MessageMediaPhoto,
+    MessageMediaPoll,
+    MessageMediaWebPage,
+)
 
 from core.collector.telegram import (
     FLOOD_WAIT_INLINE_MAX,
+    RECHECK_CHUNK,
     ChannelNotFound,
     CodeExpired,
     CodeSent,
@@ -89,11 +97,15 @@ class FakeClient:
         return NS(full_chat=NS(about="About text"))
 
     async def get_messages(
-        self, entity, limit=None, offset_id=0, min_id=0, reverse=False, offset_date=None
+        self, entity, limit=None, offset_id=0, min_id=0, reverse=False, offset_date=None, ids=None
     ):
         self.calls.append(("get_messages", limit, offset_id, min_id, reverse))
         if self.flood:
             raise FloodWaitError(request=None, capture=self.flood.pop(0))
+        if ids is not None:
+            self.calls[-1] = ("get_messages_ids", list(ids))
+            by_id = {m.id: m for m in self.messages}
+            return [by_id.get(i) for i in ids]  # like Telethon: None for a missing id
         if limit == 0:
             page = Page()
             # like Telegram: with offset_date only the messages older than the date are counted
@@ -148,7 +160,51 @@ def test_normalize_message_fields_and_utc():
         "forwards": 1,
         "fwd_from_chat_id": 42,
         "fwd_from_msg_id": 9,
+        "reply_to_msg_id": None,
+        "grouped_id": None,
+        "media_kind": None,
+        "reactions": None,
     }
+
+
+def test_normalize_message_new_fields():
+    m = msg(
+        7,
+        "album",
+        reply_to=NS(reply_to_msg_id=3),
+        grouped_id=555,
+        media=MessageMediaPhoto(),
+        reactions=NS(results=[NS(count=4), NS(count=6)]),
+    )
+    d = normalize_message(m)
+    assert d["reply_to_msg_id"] == 3
+    assert d["grouped_id"] == 555
+    assert d["media_kind"] == "photo"
+    assert d["reactions"] == 10
+
+
+@pytest.mark.parametrize(
+    ("media", "extra", "kind"),
+    [
+        (None, {}, None),
+        (MessageMediaPhoto(), {}, "photo"),
+        (MessageMediaPoll(poll=None, results=None), {}, "poll"),
+        (MessageMediaWebPage(webpage=None), {}, "webpage"),
+        (MessageMediaDocument(), {}, "document"),
+        (MessageMediaDocument(), {"video": object()}, "video"),
+        (MessageMediaDocument(), {"audio": object()}, "audio"),
+        (MessageMediaDocument(), {"voice": object()}, "voice"),
+        (MessageMediaGeo(geo=None), {}, "other"),
+    ],
+)
+def test_normalize_message_media_kind(media, extra, kind):
+    assert normalize_message(msg(1, media=media, **extra))["media_kind"] == kind
+
+
+def test_normalize_message_reactions_empty_is_none():
+    assert normalize_message(msg(1, reactions=NS(results=[])))["reactions"] is None
+    assert normalize_message(msg(1, reactions=None))["reactions"] is None
+    assert normalize_message(msg(1, reply_to=NS(reply_to_msg_id=None)))["reply_to_msg_id"] is None
 
 
 def test_normalize_message_no_text_and_forward_from_user():
@@ -236,6 +292,66 @@ def test_iter_new_ascending_and_paged():
     ids = [m["tg_msg_id"] for m in asyncio.run(collect(col.iter_new("chan", min_id=20)))]
     assert ids == list(range(21, 231))
     assert asyncio.run(collect(col.iter_new("chan", min_id=230))) == []
+
+
+def _id_calls(client):
+    return [c[1] for c in client.calls if c[0] == "get_messages_ids"]
+
+
+def test_fetch_by_ids_chunks_with_pauses():
+    client = FakeClient([msg(i) for i in range(1, 251)])
+    col, sleeps = make(client, pause=2.0)
+    result = asyncio.run(col.fetch_by_ids("chan", list(range(1, 251))))
+    assert RECHECK_CHUNK == 100
+    assert [len(c) for c in _id_calls(client)] == [100, 100, 50]
+    assert sorted(result) == list(range(1, 251))
+    assert result[250]["tg_msg_id"] == 250 and result[250]["edit_date"] is None
+    assert sleeps == [2.0] * 3  # get_entity, then 3 chunks -> 3 pauses
+
+
+def test_fetch_by_ids_missing_empty_and_service_are_none():
+    client = FakeClient([msg(1), msg(3, action=object()), NS(id=4)])  # 2 is gone
+    col, _ = make(client, pause=0)
+    result = asyncio.run(col.fetch_by_ids("chan", [1, 2, 3, 4]))
+    assert result[1]["tg_msg_id"] == 1
+    assert result[2] is None and result[3] is None and result[4] is None
+
+
+def test_fetch_by_ids_edit_date_and_new_fields():
+    edited = datetime(2025, 1, 2, 9, 0, tzinfo=UTC)
+    client = FakeClient([msg(1, edit_date=edited, grouped_id=9, media=MessageMediaPhoto())])
+    col, _ = make(client, pause=0)
+    item = asyncio.run(col.fetch_by_ids("chan", [1]))[1]
+    assert item["edit_date"] == edited and item["grouped_id"] == 9
+    assert item["media_kind"] == "photo"
+
+
+def test_fetch_by_ids_empty_and_duplicates():
+    client = FakeClient([msg(1)])
+    col, _ = make(client, pause=0)
+    assert asyncio.run(col.fetch_by_ids("chan", [])) == {}
+    assert client.calls == []  # no requests at all
+    result = asyncio.run(col.fetch_by_ids("chan", [1, 1, 1]))
+    assert list(result) == [1]
+    assert _id_calls(client) == [[1]]
+
+
+def test_fetch_by_ids_flood_wait_inside_chunk_is_waited_out():
+    client = FakeClient([msg(i) for i in range(1, 151)], flood=[10])
+    col, sleeps = make(client, pause=0)
+    # the flood hits the first chunk request (the entity lookup does not touch it)
+    result = asyncio.run(col.fetch_by_ids("chan", list(range(1, 151))))
+    assert len(result) == 150 and all(v is not None for v in result.values())
+    assert sleeps == [15]
+    assert [len(c) for c in _id_calls(client)] == [100, 50]
+
+
+def test_fetch_by_ids_long_flood_wait_raises_without_sleeping():
+    client = FakeClient([msg(1)], flood=[3600])
+    col, sleeps = make(client, pause=0)
+    with pytest.raises(FloodWaitTooLong):
+        asyncio.run(col.fetch_by_ids("chan", [1]))
+    assert sleeps == []
 
 
 def test_pause_between_requests_not_before_first():

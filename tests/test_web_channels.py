@@ -1145,6 +1145,31 @@ def test_page_shows_profile_stats_text_verdict_and_example_links(client, profile
     assert "Принять роль «Инсайдер»" in html
 
 
+def test_profile_renders_new_media_edit_delete_stats_and_old_profile(client, profile_ready):
+    ch = make_channel(profile_ready, 1, role_main="Аналитик")
+    ch.profile = stored_profile()  # saved before the new keys: no media/edited/deleted
+    profile_ready.commit()
+
+    html = client.get(f"/channels/{ch.id}").text
+    assert "Постов: <b>12</b>" in html and "изменены после разбора, удалены: —" in html
+
+    profile = stored_profile()
+    profile["stats"] |= {
+        "media_only_posts": 3,
+        "media_only_share": 0.25,
+        "edited_after_extraction_posts": 2,
+        "edited_after_extraction_share": 0.1667,
+        "deleted_posts": 1,
+        "deleted_share": 0.0833,
+    }
+    ch.profile = profile
+    profile_ready.commit()
+
+    html = client.get(f"/channels/{ch.id}").text
+    assert "Только с медиа: 3 (25%)" in html
+    assert "изменены после разбора: 2 (17%)" in html and "удалены: 1 (8%)" in html
+
+
 def test_accept_button_hidden_when_suggestion_equals_current_role(client, profile_ready):
     ch = make_channel(profile_ready, 1, role_main="Инсайдер")
     ch.profile = stored_profile()
@@ -1369,6 +1394,20 @@ def test_post_in_feed_shows_error_reason(client, db):
         text = client.get(url).text
         assert "ошибка" in text
         assert "Запрос отклонён DeepSeek (HTTP 400): плохо" in text
+
+
+def test_feed_marks_deleted_and_changed_posts(client, db):
+    ch = make_channel(db, 1)
+    now = datetime(2026, 2, 1, tzinfo=UTC)
+    make_post(db, ch, 1, "plain post")
+    make_post(db, ch, 2, "gone post", deleted_at=now)
+    make_post(db, ch, 3, "edited post", text_changed_at=now)
+
+    for url in (f"/channels/{ch.id}", f"/channels/{ch.id}/posts"):
+        html = client.get(url).text
+        assert html.count('class="post"') == 3
+        assert html.count("удалён") == 1
+        assert html.count("изменён") == 1
 
 
 def test_retry_errors_requeues_posts_and_clears_reason(client, db):

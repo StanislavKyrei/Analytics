@@ -492,7 +492,7 @@ def test_tick_sends_alerts_with_recorded_status_and_survives_failure(monkeypatch
 
     async def fake_run_tick(*a, **kw):
         return SimpleNamespace(
-            telegram="not_authorized", resolved=0, backfilled=0, polled=0, errors=0
+            telegram="not_authorized", resolved=0, backfilled=0, polled=0, rechecked=0, errors=0
         )
 
     def boom(session, st, **kw):

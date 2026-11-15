@@ -40,6 +40,9 @@ def _post(
     current=True,
     is_backfill=False,
     digest_id=None,
+    deleted_at=None,
+    origin_post_id=None,
+    fwd_from_chat_id=None,
 ):
     """A post with an extraction (data=None: no extraction at all).
 
@@ -55,6 +58,9 @@ def _post(
         status=status,
         is_backfill=is_backfill,
         digest_id=digest_id,
+        deleted_at=deleted_at,
+        origin_post_id=origin_post_id,
+        fwd_from_chat_id=fwd_from_chat_id,
     )
     db.add(post)
     db.flush()
@@ -221,6 +227,53 @@ def test_backfill_post_is_not_waiting(db):
     assert _ids(db) == [waiting.id]
 
 
+def test_repeat_is_not_waiting(db):
+    channel = _channel(db)
+    other = _channel(db)
+    origin = _post(db, channel, data=_data())
+    repeat = _post(db, other, data=_data(), origin_post_id=origin.id, fwd_from_chat_id=-100123)
+
+    data, ids, left = collect_input(db, NOW)
+
+    assert [p["id"] for p in data["posts"]] == [origin.id]
+    assert ids == [origin.id]
+    assert left == 0
+    assert repeat.digest_id is None
+
+
+def test_forwarded_flag_only_for_forward_from_outside_the_base(db):
+    channel = _channel(db)
+    plain = _post(db, channel, data=_data())
+    forwarded = _post(db, channel, data=_data(), fwd_from_chat_id=-100123)
+
+    result = collect_input(db, NOW)[0]
+    posts = {p["id"]: p for p in result["posts"]}
+
+    assert "forwarded" not in posts[plain.id]
+    assert posts[forwarded.id]["forwarded"] is True
+    json.dumps(result, ensure_ascii=False)
+
+
+def test_trial_run_keeps_posts_with_digest_id(db):
+    channel = _channel(db)
+    digest = _digest(db, NOW - timedelta(hours=6), [])
+    origin = _post(db, channel, data=_data(), digest_id=digest.id)
+
+    assert _ids(db, digest=digest) == [origin.id]
+
+
+def test_deleted_post_is_not_waiting(db):
+    channel = _channel(db)
+    _post(db, channel, data=_data(), deleted_at=NOW - timedelta(minutes=5))
+    waiting = _post(db, channel, data=_data())
+
+    data, ids, left = collect_input(db, NOW)
+
+    assert [p["id"] for p in data["posts"]] == [waiting.id]
+    assert ids == [waiting.id]
+    assert left == 0
+
+
 def test_post_older_than_72_hours_is_not_waiting(db):
     channel = _channel(db)
     _post(db, channel, created_at=NOW - MAX_AGE - timedelta(seconds=1), data=_data())
@@ -367,6 +420,9 @@ def test_expired_without_digest_ignores_posts_that_never_wait_for_a_digest(db):
     _post(db, channel, created_at=created, data=_data(), status="error")
     _post(db, channel, created_at=created)  # no extraction
     _post(db, channel, created_at=created, data=_data(), current=False)  # no current extraction
+    _post(db, channel, created_at=created, data=_data(), deleted_at=NOW - timedelta(hours=1))
+    origin = _post(db, channel, created_at=_expired_ago(10), data=_data(), is_backfill=True)
+    _post(db, channel, created_at=created, data=_data(), origin_post_id=origin.id)  # a repeat
     assert expired_without_digest(db, NOW) == 0
 
     _post(db, channel, created_at=created, data=_data(skip=False))

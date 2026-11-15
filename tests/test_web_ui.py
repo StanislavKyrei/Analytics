@@ -38,6 +38,7 @@ from tests.test_web_digests import make_post as digest_post
 from tests.test_web_digests import story as digest_story
 from tests.test_web_drafts import make_draft as drafts_make
 from tests.test_web_forecasts import seed as forecasts_seed
+from tests.test_web_gold import make_item as gold_make
 from tests.test_web_metrics import make_metric as metrics_make
 from tests.test_web_prompts import make_version as prompts_make
 from web.app import app
@@ -463,6 +464,12 @@ def test_prompt_pages_render(client, db):
     assert_page(client.get(f"/prompts/{prompt.id}"))
     assert_page(client.get("/prompts/extraction/new"))
     assert_page(client.get("/prompts"))
+
+
+def test_gold_pages_render(client, db):
+    item = gold_make(db)
+    assert_page(client.get(f"/gold/{item.id}"))
+    assert_page(client.get("/gold"))
 
 
 @pytest.mark.parametrize("tab", ["due", "all", "unverifiable", "rating"])

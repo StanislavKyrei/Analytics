@@ -106,6 +106,10 @@
   <input type="text" name="comment" maxlength="{{ comment_limit }}" placeholder="Комментарий к ошибке" size="40">
   <button type="submit" name="review" value="wrong" class="danger">Ошибка</button>
 </form>
+<form hx-post="/posts/{{ post.id }}/gold" hx-target="{{ target }}" hx-swap="innerHTML" class="review">
+  <button type="submit">В эталон</button>
+  {% if gold_item_id %}<a href="/gold/{{ gold_item_id }}">открыть эталон</a>{% endif %}
+</form>
 {% endif %}
 
 {% if metric_values %}

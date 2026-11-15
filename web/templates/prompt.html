@@ -44,4 +44,10 @@
   {% endif %}
 </section>
 {% endif %}
+{% if prompt.kind == "extraction" %}
+<section class="card">
+  <div class="card-header"><h2>Прогон по эталону</h2></div>
+  {% include "_prompt_gold.html" %}
+</section>
+{% endif %}
 {% endblock %}

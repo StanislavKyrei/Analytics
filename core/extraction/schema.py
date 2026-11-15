@@ -388,6 +388,22 @@ def parse_batch(data: dict, expected_ids: set[int] | list[int]) -> ParsedBatch:
     return result
 
 
+def validate_extraction(data: Any, post_id: int) -> tuple[dict, list[str]]:
+    """Validate one extraction object (e.g. a hand-edited gold item) the way `parse_batch` does.
+
+    `post_id` is put into the object. Returns (JSON-ready dict, Russian warnings).
+    Raises ExtractionSchemaError (Russian text) if what is left after `clean_post` is invalid.
+    """
+    if not isinstance(data, dict):
+        raise ExtractionSchemaError(f"Пост {post_id}: извлечение должно быть объектом.")
+    cleaned, warnings = clean_post({**data, "post_id": post_id})
+    try:
+        item = PostExtraction.model_validate(cleaned)
+    except ValidationError as exc:
+        raise ExtractionSchemaError(_format_error(post_id, exc)) from exc
+    return item.model_dump(mode="json"), warnings
+
+
 def schema_description() -> str:
     """Deterministic Russian schema description (part of the cached prompt prefix)."""
     topics = ", ".join(TOPICS)

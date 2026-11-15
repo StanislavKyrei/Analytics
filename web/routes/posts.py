@@ -12,7 +12,15 @@ from fastapi.responses import HTMLResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from core.db.models import EXTRACTION_REVIEWS, Extraction, Forecast, Metric, MetricValue, Post
+from core.db.models import (
+    EXTRACTION_REVIEWS,
+    Extraction,
+    Forecast,
+    GoldItem,
+    Metric,
+    MetricValue,
+    Post,
+)
 from core.extraction.run import ExtractionFailed, extract_posts, save_results
 from core.extraction.step import _mark_error
 from core.llm_gateway import BudgetExceeded, LLMError, LLMRejected, PeakHoursDeferred
@@ -88,6 +96,7 @@ def _render_block(
     context = {
         "post": post,
         "ex": extraction,
+        "gold_item_id": session.scalar(select(GoldItem.id).where(GoldItem.post_id == post.id)),
         "metric_values": metric_values,
         "data": (extraction.data if extraction else None) or {},
         "probabilities": probabilities,

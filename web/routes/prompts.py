@@ -3,15 +3,25 @@
 from collections.abc import Sequence
 
 from fastapi import APIRouter, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from core.db.models import PROMPT_KINDS, Channel, Digest, Draft, Extraction, Post, Prompt
+from core.db.models import (
+    PROMPT_KINDS,
+    Channel,
+    Digest,
+    Draft,
+    Extraction,
+    GoldItem,
+    Post,
+    Prompt,
+)
 from core.digest.build import DigestFailed, trial_digest
 from core.digest.input import collect_input
 from core.drafts import DraftFailed, StoryNotFound, generate_draft_text
+from core.extraction.gold import run_gold
 from core.extraction.run import ExtractionBatch, ExtractionFailed, ExtractionItem, extract_posts
 from core.extraction.step import BATCH_SIZE
 from core.llm_gateway import (
@@ -167,6 +177,7 @@ def prompt_page(request: Request, session: SessionDep, prompt_id: int):
     context = {"prompt": prompt, "label": kind_label(prompt.kind), "stats": stats}
     if prompt.kind == "extraction":
         context.update(_trial_context(session, prompt, None, "last", view="form"))
+        context.update(_gold_context(session))
     elif prompt.kind == "digest":
         context.update(_digest_trial_context(session, view="form"))
     elif prompt.kind == "profile":
@@ -458,6 +469,62 @@ def trial_run(
         preview=POST_PREVIEW,
         model=model,
     )
+
+
+# --- Gold run of an extraction version: gold posts are extracted and scored, a GoldRun is saved ---
+
+
+def _gold_context(session: Session) -> dict:
+    """Context of the "Прогон по эталону" block: gold post count, models, price."""
+    n_gold = session.scalar(select(func.count()).select_from(GoldItem)) or 0
+    models, assigned = model_choices(session, "extraction_trial")
+    return {
+        "n_gold": n_gold,
+        "n_gold_text": plural_posts(n_gold),
+        "gold_models": models,
+        "gold_model_selected": assigned,
+        # the price is for the assigned model: the select does not recalculate it (no JS)
+        "gold_estimate": estimate_cost(session, "extraction_trial", n_gold, model_id=assigned),
+    }
+
+
+@router.post("/prompts/{prompt_id:int}/gold-run", response_class=HTMLResponse)
+def gold_run(
+    request: Request,
+    session: SessionDep,
+    llm: LlmDep,
+    prompt_id: int,
+    model_id: str = Form(""),
+):
+    """Extract every gold post with this version, score it and save a `GoldRun`.
+
+    Synchronous and paid (`purpose=extraction_trial`, no metrics). Any gateway error (budget,
+    peak hours, `LLMError`) and an empty gold set: rollback and 400 with the text, no run is
+    saved. Success: the runs table on `/gold` (`HX-Redirect` for HTMX, otherwise 303).
+    """
+    prompt = _trial_prompt(session, prompt_id)
+
+    def fail(text: str) -> Response:
+        session.rollback()
+        return templates.TemplateResponse(
+            request, "_prompt_gold_result.html", {"error": text}, status_code=400
+        )
+
+    try:
+        llm, _ = trial_llm(session, llm, model_id, "extraction_trial")
+        run_gold(session, prompt, llm)
+    except BudgetExceeded:
+        return fail("Месячный лимит расходов на LLM исчерпан.")
+    except PeakHoursDeferred:
+        return fail("Сейчас часы пик: вызов отложен, попробуйте позже.")
+    except LLMError as e:
+        return fail(f"Ошибка обращения к LLM: {e}")
+    except ValueError as e:
+        return fail(str(e))
+    session.commit()
+    if request.headers.get("hx-request") == "true":
+        return Response(status_code=200, headers={"HX-Redirect": "/gold"})
+    return RedirectResponse("/gold", status_code=303)
 
 
 # --- Trial run of a digest version (nothing is saved except llm_usage, written by the gateway) ---

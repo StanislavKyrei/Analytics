@@ -12,6 +12,7 @@ from core.extraction.schema import (
     clean_post,
     parse_batch,
     schema_description,
+    validate_extraction,
 )
 
 VALID_POST = {
@@ -316,6 +317,49 @@ def test_bad_structure(data):
 
 def test_expected_ids_as_list():
     assert len(parse_batch({"posts": [VALID_POST]}, [123]).items) == 1
+
+
+# ---- validate_extraction ----
+
+
+def test_validate_extraction_valid_json_ready():
+    data, warnings = validate_extraction(copy.deepcopy(VALID_POST), 123)
+    assert warnings == []
+    json.dumps(data)
+    assert data["post_id"] == 123
+    assert data["events"][0]["event_date"] == "2026-11-08"
+    assert data["claims"][0]["forecast"]["deadline"] == "2027-05-31"
+
+
+def test_validate_extraction_substitutes_post_id():
+    post = _post()
+    del post["post_id"]
+    assert validate_extraction(post, 7)[0]["post_id"] == 7
+    assert validate_extraction(_post(post_id=1), 7)[0]["post_id"] == 7
+
+
+def test_validate_extraction_foreign_topic_dropped_with_warning():
+    data, warnings = validate_extraction(_post(topics=["energy_commodities", "sport"]), 123)
+    assert data["topics"] == ["energy_commodities"]
+    assert len(warnings) == 1 and "sport" in warnings[0]
+
+
+def test_validate_extraction_does_not_mutate_input():
+    post = _post(topics=["sport"])
+    before = copy.deepcopy(post)
+    validate_extraction(post, 123)
+    assert post == before
+
+
+def test_validate_extraction_bad_structure_raises_russian():
+    with pytest.raises(ExtractionSchemaError) as err:
+        validate_extraction(_post(events="не список"), 123)
+    assert str(err.value).startswith("Пост 123: поле events")
+
+
+def test_validate_extraction_not_an_object():
+    with pytest.raises(ExtractionSchemaError, match="объектом"):
+        validate_extraction([1, 2], 123)
 
 
 def test_schema_description_deterministic_and_complete():

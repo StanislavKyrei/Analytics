@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% macro pct(value) %}{% if value is none %}—{% else %}{{ (value * 100)|round|int }}%{% endif %}{% endmacro %}
+{% block title %}Эталон — geo-analytics{% endblock %}
+{% block content %}
+{{ ui.page_header("Эталон", sub="Посты с проверенным вручную извлечением: по ним оценивают версии промпта") }}
+
+<p class="hint">Пост попадает сюда кнопкой «В эталон» в блоке «Извлечено» на странице канала; затем его извлечение можно поправить вручную.</p>
+
+<h2>Посты в эталоне ({{ total }})</h2>
+{% if rows %}
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>Канал</th><th>Пост</th><th>Итог</th><th>Изменён</th><th></th></tr></thead>
+    <tbody>
+    {% for r in rows %}
+      <tr>
+        <td>{{ r.channel }}</td>
+        <td>{% if r.post.url %}<a href="{{ r.post.url }}" rel="noopener noreferrer">{{ r.post.tg_msg_id }}</a>{% else %}<a href="/channels/{{ r.post.channel_id }}">{{ r.post.tg_msg_id }}</a>{% endif %}<br><span class="meta">{{ r.post.date|local_dt }}</span></td>
+        <td>{% if r.skip %}{{ ui.badge("пропуск", "muted") }} {% endif %}{{ r.summary|clip(200) }}{% if r.has_note %} <span class="meta">(есть примечание)</span>{% endif %}</td>
+        <td>{{ r.updated_at|local_dt }}</td>
+        <td><a href="/gold/{{ r.id }}">править</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+<p class="pager">
+  {% if has_prev %}<a href="/gold?page={{ page - 1 }}">← новее</a>{% endif %}
+  {% if has_next %}<a href="/gold?page={{ page + 1 }}">старее →</a>{% endif %}
+</p>
+{% else %}
+{{ ui.empty("В эталоне пока нет постов. Откройте канал, выберите пост с извлечением и нажмите «В эталон».") }}
+{% endif %}
+
+<h2>Прогоны по эталону</h2>
+{% if runs %}
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr>
+        <th>Дата</th><th>Промпт</th><th>Модель</th><th class="num">Постов</th>
+        <th class="num">Утверждения: точность</th><th class="num">Утверждения: полнота</th>
+        <th class="num">Цифры: точность</th><th class="num">Цифры: полнота</th>
+        <th class="num">Пропуск</th><th class="num">Темы</th><th class="num">Цена</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for r in runs %}
+      <tr>
+        <td>{{ r.created_at|local_dt }}</td>
+        <td><a href="/prompts/{{ r.prompt_id }}">{{ r.prompt }}</a></td>
+        <td>{{ r.model }}</td>
+        <td class="num">{{ r.items }}{% if r.missing %} <span class="meta">(без ответа: {{ r.missing }})</span>{% endif %}</td>
+        <td class="num">{{ pct(r.scores.get("claims_precision")) }}</td>
+        <td class="num">{{ pct(r.scores.get("claims_recall")) }}</td>
+        <td class="num">{{ pct(r.scores.get("numbers_precision")) }}</td>
+        <td class="num">{{ pct(r.scores.get("numbers_recall")) }}</td>
+        <td class="num">{{ pct(r.scores.get("skip_accuracy")) }}</td>
+        <td class="num">{{ pct(r.scores.get("topics_jaccard")) }}</td>
+        <td class="num">{{ r.cost_usd|usd }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% if runs|length >= runs_limit %}<p class="hint">Показаны последние {{ runs_limit }} прогонов.</p>{% endif %}
+{% else %}
+{{ ui.empty("Прогонов пока не было.") }}
+{% endif %}
+{% endblock %}

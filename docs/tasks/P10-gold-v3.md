@@ -163,7 +163,7 @@
 Результат: пост можно добавить в эталон, эталон правится на `/gold`, версию промпта `extraction` можно прогнать по эталону с выбором модели и сравнить прогоны в таблице.
 Проверка пункта: все тесты и линтер; дымовой тест `/gold` в `tests/test_web_ui.py`; тест отказа бюджета для прогона.
 
-- [ ] 2.1 Таблицы `gold_items`, `gold_runs` и миграция `0017_gold.py`
+- [x] 2.1 Таблицы `gold_items`, `gold_runs` и миграция `0017_gold.py`
   Файлы: `core/db/migrations/versions/0017_gold.py`, `core/db/models.py` (`GoldItem`, `GoldRun`), `tests/test_models.py`, `core/db/CLAUDE.md`, `docs/ARCHITECTURE.md` («Миграции»).
   Что сделать: колонки — «Общие решения». `downgrade` удаляет обе таблицы.
   Образец: `0013_metric_run_cursor.py` (шапка), `0016_llm_models.py` (FK `SET NULL`); тест `test_migration_0016_downgrades_to_0015_and_returns`.
@@ -172,7 +172,7 @@
   Готово, когда: `tests/test_models.py` и `tests/test_docs.py` зелёные (после пересборки).
   Документация: `core/db/CLAUDE.md`, `docs/ARCHITECTURE.md` «Миграции».
 
-- [ ] 2.2 Проверка извлечения целиком
+- [x] 2.2 Проверка извлечения целиком
   Файлы: `core/extraction/schema.py` (`validate_extraction(data, post_id) -> tuple[dict, list[str]]`: `clean_post` + `PostExtraction.model_validate`, `post_id` подставляется; ошибка — `ExtractionSchemaError` с текстом `_format_error`; результат — `model_dump(mode="json")`), `tests/test_extraction_schema.py`.
   Образец: тело цикла `parse_batch`.
   Рецепт: нет.
@@ -180,7 +180,7 @@
   Готово, когда: тесты на годный JSON, JSON с чужой темой (тема отброшена, предупреждение), неверную структуру (исключение по-русски).
   Документация: `core/extraction/CLAUDE.md`, «Точки входа» (`schema.py`).
 
-- [ ] 2.3 Оценка по эталону — чистые функции
+- [x] 2.3 Оценка по эталону — чистые функции
   Файлы: `core/extraction/gold.py` (`score_item`, `score_set`), `tests/test_extraction_gold.py`.
   Что сделать: строго по «Оценка по эталону» в «Общих решениях». Без базы.
   Образец: пары один к одному «лучшие первыми» — `carry_outcomes` в `core/forecasts.py`.
@@ -189,7 +189,7 @@
   Готово, когда: тесты на совпадение `skip`, `missing`, точность/полноту (пустые списки → `None`), пару по равной цитате при непохожем тексте, `kind_share`, сроки прогнозов, цифры с единицей, Жаккар и `score_set` зелёные.
   Документация: `core/extraction/CLAUDE.md` (точка входа `gold.py`).
 
-- [ ] 2.4 Хранилище эталона и прогон
+- [x] 2.4 Хранилище эталона и прогон
   Файлы: `core/extraction/gold.py` (`add_from_extraction(session, post_id) -> tuple[GoldItem, bool]` — копия текущего извлечения без `quote_ok`, `warnings`, `reused_from`; нет извлечения → `LookupError`; уже есть → `(item, False)`; `update_item(session, item_id, raw_json, note)` — `json.loads` + `validate_extraction`, ошибка → `ValueError` по-русски; `delete_item`; `run_gold(session, prompt, llm) -> GoldRun` — пачки `BATCH_SIZE` через `extract_posts(..., "daily", "extraction_trial", prompt=prompt, llm=llm, metrics_block="")` и `split_on_reject`, отказ пачки (`ExtractionFailed`, отказ API) — посты `missing`; ошибки шлюза пробрасываются; затем `score_set` и `GoldRun` (flush)), `tests/test_extraction_gold.py`.
   Что сделать: ничего не коммитить. LLM — до записи `GoldRun`. Эталон пуст → `ValueError("Эталон пуст")` без вызова.
   Образец: `trial_run` (`web/routes/prompts.py`, функции `call`/`on_result`/`on_reject`); `FakeLLM` — `tests/test_extraction_step.py::test_batch_has_posts_of_one_channel`.
@@ -198,7 +198,7 @@
   Готово, когда: тесты — добавить, повторно добавить (без изменений), правка с ошибкой схемы, удаление, прогон с `FakeLLM` (оценки и `cost_usd` в `gold_runs`, пропавший пост → `missing`), `BudgetExceeded` → исключение и нет `GoldRun`.
   Документация: `core/extraction/CLAUDE.md`.
 
-- [ ] 2.5 Страница `/gold` и кнопка «В эталон»
+- [x] 2.5 Страница `/gold` и кнопка «В эталон»
   Файлы: `web/routes/gold.py` (GET `/gold` — таблица эталона по страницам по 50, таблица прогонов: дата, версия промпта, модель, постов, ключевые показатели из `scores`, цена; GET `/gold/{item_id}` — форма `textarea.wide` с JSON и примечанием; POST `/gold/{item_id}` — сохранить, 400 с текстом и введённым JSON при ошибке; POST `/gold/{item_id}/delete`; POST `/posts/{post_id}/gold` — HTMX-часть `_extraction.html` с сообщением), `web/app.py`, `web/templating.py` (`MENU`, `MENU_GROUPS` — пункт «Эталон» в группе с промптами), `web/routes/pages.py` (`IMPLEMENTED`), `web/templates/gold.html`, `web/templates/gold_item.html`, `web/templates/_extraction.html` (кнопка «В эталон» при текущем извлечении), `web/routes/posts.py` (если нужен контекст), `tests/test_web_gold.py`, `tests/test_web_ui.py` (страница-деталь).
   Образец: `web/routes/digests.py` (список + страница), `post_review` в `web/routes/posts.py` (HTMX-действие в блоке «Извлечено»); клиент — из `tests/test_web_posts.py`.
   Рецепт: 6 (роутер, меню, `IMPLEMENTED`, шаблон с `ui.page_header`, `.table-wrap`, `local_dt`, `usd`, без `style="`, по страницам, дымовой тест, форма работает без `app.js`).
@@ -206,7 +206,7 @@
   Готово, когда: тесты страниц, кнопки (повторное нажатие — «Пост уже в эталоне»), правки (валидная и 400), удаления; `tests/test_web_ui.py` зелёный.
   Документация: `web/CLAUDE.md` («Точки входа» — роутер `gold`), `docs/ARCHITECTURE.md` «Поток данных» (строка «Эталон и прогон по эталону»).
 
-- [ ] 2.6 «Прогон по эталону» на странице версии промпта
+- [x] 2.6 «Прогон по эталону» на странице версии промпта
   Файлы: `web/routes/prompts.py` (в контексте страницы версии `extraction`: число постов эталона, `estimate_cost(session, "extraction_trial", n)`, `model_choices(session, "extraction_trial")`; POST `/prompts/{prompt_id}/gold-run` с `model_id` → `trial_llm` → `run_gold` → `commit` → `HX-Redirect`/303 на `/gold`; `BudgetExceeded`, `PeakHoursDeferred`, `LLMError`, `ValueError` → `rollback` и 400 с текстом), `web/templates/prompt.html` (блок с `.paid`-кнопкой и `hx-confirm`; пустой эталон — подсказка вместо кнопки), `tests/test_web_prompts.py`.
   Образец: `trial_run` и `trial_estimate` в `web/routes/prompts.py`; тест отказа бюджета — `tests/test_web_llm.py::test_check_over_budget_is_400_and_saves_nothing`.
   Рецепт: 7 (обычный `def`, `LlmDep`, цена заранее, `.paid` + `hx-confirm`, 400 + откат, тест отказа бюджета). Рецепт 4 не нужен: `extraction_trial` уже зарегистрирован.

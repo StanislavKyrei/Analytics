@@ -14,6 +14,8 @@ from core.db.models import (
     Draft,
     Extraction,
     Forecast,
+    GoldItem,
+    GoldRun,
     LlmModel,
     LlmProvider,
     LlmUsage,
@@ -1568,4 +1570,70 @@ def test_migration_0016_downgrades_to_0015_and_returns():
         assert "model_id" in {c["name"] for c in inspect(engine).get_columns("llm_usage")}
         with engine.connect() as conn:
             assert conn.execute(text("SELECT count(*) FROM llm_models")).scalar() == 1
+        engine.dispose()
+
+
+def test_gold_item_defaults_and_post_unique(db):
+    post = _post(_channel(db), 1, "text")
+    db.add(post)
+    db.flush()
+    item = GoldItem(post_id=post.id)
+    db.add(item)
+    db.flush()
+    db.refresh(item)
+
+    assert item.data == {} and item.note is None
+    assert item.created_at is not None and item.updated_at is not None
+
+    db.add(GoldItem(post_id=post.id, data={"summary": "x"}))
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_gold_item_requires_post(db):
+    db.add(GoldItem(post_id=999999))
+
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_gold_run_defaults_and_model_set_null_on_delete(db):
+    prompt = _prompt(db)
+    model = _llm_model(db, _provider(db))
+    run = GoldRun(prompt_id=prompt.id, model_id=model.id, model="m1")
+    db.add(run)
+    db.flush()
+    db.refresh(run)
+
+    assert (run.items, run.scores, run.cost_usd) == (0, {}, 0)
+    assert run.created_at is not None
+
+    db.execute(text("DELETE FROM llm_models WHERE id = :id"), {"id": model.id})
+    db.expire(run)
+
+    assert run.model_id is None and run.model == "m1"
+
+
+def test_gold_run_requires_prompt(db):
+    db.add(GoldRun(prompt_id=999999, model="m1"))
+
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_migration_0017_downgrades_to_0016_and_returns():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "head")
+        engine = create_engine(url)
+        assert {"gold_items", "gold_runs"} <= set(inspect(engine).get_table_names())
+        unique = {u["name"] for u in inspect(engine).get_unique_constraints("gold_items")}
+        assert "uq_gold_items_post" in unique
+
+        command.downgrade(config, "0016")
+        assert not {"gold_items", "gold_runs"} & set(inspect(engine).get_table_names())
+        assert {"llm_models", "prompts"} <= set(inspect(engine).get_table_names())
+
+        command.upgrade(config, "head")
+        assert {"gold_items", "gold_runs"} <= set(inspect(engine).get_table_names())
         engine.dispose()

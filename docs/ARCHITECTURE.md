@@ -15,6 +15,7 @@
 | Разбор канала, история, опрос новых | `core/collector/worker_tasks.py` (`run_tick`), Telethon в `core/collector/telegram.py`, запись `core/collector/store.py` (`save_posts`) | шаг воркера (сбор), первым в `tick()` | `channels`, `posts` |
 | Быстрый анализ канала (роль, темы, цель) | `core/profile/quick.py` (`quick_analysis_step`) | шаг воркера `channel_quick` | `channels.quick` |
 | Извлечение: итог, утверждения, прогнозы, цифры, события | `core/extraction/step.py` (`extraction_step`), `core/extraction/run.py` (`extract_posts`, `save_results`) | шаг воркера `extraction` | `extractions`, `forecasts`, `prompt_snapshots`, `metric_values`, `posts.status` |
+| Эталон и прогон по эталону | `core/extraction/gold.py` (`add_from_extraction`, `update_item`, `delete_item`, `score_item`, `score_set`, `run_gold`) | админка: `/gold` (список, правка JSON, удаление), `POST /posts/{post_id}/gold` — кнопка «В эталон» | `gold_items`, `gold_runs` |
 | Пересчёт метрики по истории | `core/metrics/runs.py` (`metric_runs_step`; запуск — `create_run`) | шаг воркера `metric_runs`; заявка — действие в админке | `metric_runs`, `metric_values` |
 | Сводка по сюжетам | `core/digest/schedule.py` (`digest_step`), `core/digest/build.py` (`build_digest`) | шаг воркера `digest` по слотам; вручную — `POST /digests/build` | `digests`, `posts.digest_id` |
 | Уведомление автору о сводке | `core/telegram_setup.py` (`notify_target`, `send_via_target`) из `digest_step` | шаг воркера `digest` | `digests.sent_at` |
@@ -102,6 +103,8 @@
 Выбор модели: `resolve_model` (`core/llm_gateway/registry.py`) берёт явный `model_id`, иначе модель маршрута `purpose` из `settings.llm_routes` (`base_purpose`, неизвестный и `ping` — `default`; `null` — тоже `default`). Нет модели, она или её провайдер выключены — `LLMError` без записи в `llm_usage`; на другую модель шлюз сам не переключается. Цены, часы пик, `json_mode`, `max_output_tokens`, адрес и ключ — у модели и её провайдера (`llm_models`, `llm_providers`); `thinking` передаётся только провайдеру `kind=deepseek`. Бюджет (лимит и резерв) — общий для всех моделей. Клиенты `openai` кешируются по (провайдер, `updated_at` провайдера): смена ключа или адреса даёт новый клиент.
 
 Пробные прогоны в админке (извлечение, метрика, сводка, профиль, черновик) принимают необязательное поле `model_id`: роут проверяет модель (`resolve_model`, ошибка — 400) и зовёт ядро с `functools.partial(llm, model_id=...)`; без поля берётся модель задачи. Это способ сравнить модели на одних и тех же постах; результат показывает модель и цену прогона (`web/routes/llm.py`: `model_choices`, `trial_llm`). `python -m core.llm_gateway.ping --model <id>` проверяет конкретную модель.
+
+Прогон по эталону (`POST /prompts/{id}/gold-run`, `web/routes/prompts.py`) — тоже пробный: `purpose=extraction_trial`, синхронно, `model_id` как выше. `run_gold` пишет `gold_runs` (модель, цена, оценки), роут коммитит и ведёт на `/gold`; бюджет, часы пик, `LLMError` и пустой эталон — откат и 400, строка не пишется.
 
 `call_llm(session, *, purpose, priority, system, user, json_mode=True, thinking=False, items=None, max_tokens=None, model_id=None, ...)` → `LLMResult` (`text`, `data`, `cost_usd`, `usage`, `model` — имя модели у провайдера, `model_id`). `priority` — `daily` или `backfill`; `items` — число постов в пачке (для средней цены); `thinking` по умолчанию выключен. `llm_usage.model` — имя модели, `llm_usage.model_id` — её номер. `json_mode=True` просит JSON: `response_format` уходит, только если `json_mode` включён и у модели; ответ разбирается после снятия обёртки ```` ```json ````, невалидный — `LLMBadResponse`.
 
@@ -309,7 +312,7 @@
 
 ## Миграции
 
-Файлы — `core/db/migrations/versions/`, цепочка без ветвлений `0001` → `0016`; у каждой есть `downgrade`. `alembic upgrade head` выполняет web при старте (`make migrate` — ручной запуск). Как писать новую миграцию — в `core/db/CLAUDE.md`.
+Файлы — `core/db/migrations/versions/`, цепочка без ветвлений `0001` → `0017`; у каждой есть `downgrade`. `alembic upgrade head` выполняет web при старте (`make migrate` — ручной запуск). Как писать новую миграцию — в `core/db/CLAUDE.md`.
 
 | № | файл | что меняет |
 |---|---|---|
@@ -329,5 +332,6 @@
 | 0014 | `0014_telegram_setup.py` | `tg_accounts` (CHECK `ck_tg_accounts_status`, `uq_tg_accounts_active`, `uq_tg_accounts_phone`), `tg_bots`, `tg_targets` (CHECK `ck_tg_targets_kind`, `ck_tg_targets_default_publish`, `uq_tg_targets_kind_chat`, `uq_tg_targets_default_publish`; FK на бота `RESTRICT`), `drafts.target_id` (FK `tg_targets.id`, `SET NULL`); секреты в таблицах — только шифротекст |
 | 0015 | `0015_draft_publishing.py` | `ck_drafts_status` с новым статусом `publishing` (черновик взят в публикацию); `downgrade` переводит `publishing` в `approved` |
 | 0016 | `0016_llm_models.py` | `llm_providers` (CHECK `ck_llm_providers_kind`, `uq_llm_providers_name`; ключ — шифротекст `api_key_enc`), `llm_models` (`uq_llm_models_provider_model`; FK на провайдера `RESTRICT`; цены и часы пик модели в JSONB), `llm_usage.model_id` (FK `llm_models.id`, `SET NULL`, `ix_llm_usage_model_id`); сид: провайдер `DeepSeek` и модель `deepseek-flash` (цены и пики — из `llm_prices`, `peak_hours_utc`, а при повреждённых значениях запасные), старым строкам `llm_usage` с `model = 'deepseek-flash'` проставлен `model_id`; ключ `llm_routes` (`ON CONFLICT DO NOTHING`); `downgrade` убирает таблицы, колонку и `llm_routes`, `llm_prices` и `peak_hours_utc` остаются |
+| 0017 | `0017_gold.py` | `gold_items` (эталонное извлечение поста: `data` JSONB, `note`; `uq_gold_items_post` — один эталон на пост; FK на `posts`), `gold_runs` (прогон промпта по эталонам: `prompt_id` FK `prompts`, `model_id` FK `llm_models` `SET NULL`, `model` — имя модели, `items`, `scores` JSONB, `cost_usd`); MCP эти таблицы не читает; `downgrade` удаляет обе таблицы |
 
 - Тесты строят схему через `alembic upgrade head` (`tests/conftest.py`, `tests/dbutil.py`), не через `create_all`: частичные индексы и `search` живут только в миграциях.

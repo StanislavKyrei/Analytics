@@ -509,3 +509,37 @@ Index(
     unique=True,
     postgresql_where=text("is_default"),
 )
+
+
+class GoldItem(Base):
+    """A hand-made reference extraction of one post; one per post."""
+
+    __tablename__ = "gold_items"
+    __table_args__ = (UniqueConstraint("post_id", name="uq_gold_items_post"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    post_id: Mapped[int] = mapped_column(ForeignKey("posts.id"))
+    # The reference extraction (same shape as extractions.data).
+    data: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'"))
+    note: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class GoldRun(Base):
+    """One scored run of a prompt over the gold items."""
+
+    __tablename__ = "gold_runs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    prompt_id: Mapped[int] = mapped_column(ForeignKey("prompts.id"))
+    # NULL: the model was deleted; `model` keeps its name from LLMResult.model.
+    model_id: Mapped[int | None] = mapped_column(ForeignKey("llm_models.id", ondelete="SET NULL"))
+    model: Mapped[str] = mapped_column(String)
+    # Number of posts in the run.
+    items: Mapped[int] = mapped_column(Integer, server_default="0")
+    scores: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'"))
+    cost_usd: Mapped[float] = mapped_column(Float, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

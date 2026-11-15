@@ -14,6 +14,7 @@ from web.routes import (
     digests,
     drafts,
     forecasts,
+    gold,
     llm,
     metrics,
     pages,
@@ -44,6 +45,7 @@ app.include_router(forecasts.router)
 app.include_router(metrics.router)
 app.include_router(posts.router)
 app.include_router(prompts.router)
+app.include_router(gold.router)
 app.include_router(settings.router)
 app.include_router(llm.router)
 app.include_router(dev.router)

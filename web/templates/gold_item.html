@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% block title %}Эталон поста {{ post.tg_msg_id if post else item.post_id }} — geo-analytics{% endblock %}
+{% block content %}
+{{ ui.page_header("Эталон: пост " ~ (post.tg_msg_id if post else item.post_id), sub=(channel.title or "") if channel else none, crumbs=[("Эталон", "/gold")]) }}
+
+{% if message %}<p class="status ok">{{ message }}</p>{% endif %}
+{% if error %}<p class="status fail">{{ error }}</p>{% endif %}
+
+{% if post %}
+<section class="card">
+  <div class="card-header"><h2>Текст поста</h2>{% if post.url %} <a href="{{ post.url }}" rel="noopener noreferrer">открыть в Telegram</a>{% endif %}</div>
+  <div class="card-body"><p class="text">{{ (post.text or "")|clip }}</p></div>
+</section>
+{% endif %}
+
+<section class="card">
+  <div class="card-body">
+    <p class="hint">Извлечение в формате JSON (как в блоке «Извлечено»). Поля <code>post_id</code>, <code>quote_ok</code>, <code>warnings</code> служебные и при сохранении перезаписываются. Изменён: {{ item.updated_at|local_dt }}.</p>
+    <form method="post" action="/gold/{{ item.id }}" class="stack">
+      <label>Эталонное извлечение (JSON)
+        <textarea name="data" rows="28" class="wide" required>{{ raw }}</textarea>
+      </label>
+      <label>Примечание (необязательно)
+        <textarea name="note" rows="3" class="wide" maxlength="{{ note_limit }}">{{ note }}</textarea>
+      </label>
+      <button type="submit" class="primary">Сохранить</button>
+    </form>
+  </div>
+  <div class="card-footer">
+    <form method="post" action="/gold/{{ item.id }}/delete">
+      <button type="submit" class="danger">Убрать из эталона</button>
+      <span class="meta">пост и его извлечения останутся</span>
+    </form>
+  </div>
+</section>
+{% endblock %}

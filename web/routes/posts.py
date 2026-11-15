@@ -12,7 +12,15 @@ from fastapi.responses import HTMLResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from core.db.models import EXTRACTION_REVIEWS, Extraction, Forecast, Metric, MetricValue, Post
+from core.db.models import (
+    EXTRACTION_REVIEWS,
+    Extraction,
+    Forecast,
+    GoldItem,
+    Metric,
+    MetricValue,
+    Post,
+)
 from core.extraction.run import ExtractionFailed, extract_posts, save_results
 from core.extraction.step import _mark_error
 from core.llm_gateway import BudgetExceeded, LLMError, LLMRejected, PeakHoursDeferred
@@ -33,6 +41,12 @@ KIND_LABELS = {
     "insider": "инсайд",
     "forecast": "прогноз",
     "need": "потребность",
+}
+ORIGIN_LABELS = {
+    "own": "автор",
+    "named_source": "названный источник",
+    "anonymous_source": "анонимный источник",
+    "rumor": "слух",
 }
 STATUS_HINTS = {
     "new": "Пост ещё не обработан: он ждёт воркера.",
@@ -88,10 +102,12 @@ def _render_block(
     context = {
         "post": post,
         "ex": extraction,
+        "gold_item_id": session.scalar(select(GoldItem.id).where(GoldItem.post_id == post.id)),
         "metric_values": metric_values,
         "data": (extraction.data if extraction else None) or {},
         "probabilities": probabilities,
         "kind_labels": KIND_LABELS,
+        "origin_labels": ORIGIN_LABELS,
         "status_hint": STATUS_HINTS.get(post.status, ""),
         "can_reextract": post.status != "new",
         "estimate": estimate_cost(session, "extraction", 1),

@@ -15,6 +15,8 @@ from core.db.models import (
     Draft,
     Extraction,
     Forecast,
+    GoldItem,
+    GoldRun,
     MetricValue,
     Post,
     Prompt,
@@ -1326,3 +1328,135 @@ def test_other_trial_forms_have_enabled_models_and_select_the_assigned(client, d
     assert f'<option value="{assigned.id}" selected>Другая модель</option>' in page
     assert re.search(r'<option value="\d+">DeepSeek Flash</option>', page)  # not assigned
     assert "Выключенная" not in page
+
+
+# --- Gold run of an extraction version ---
+
+
+def gold_setup(db: Session, n=3):
+    prompt, channel, posts = trial_setup(db, n=n)
+    for post in posts:
+        db.add(GoldItem(post_id=post.id, data=new_answer(post.id)))
+    db.commit()
+    return prompt, posts
+
+
+def gold_run_count(db: Session) -> int:
+    db.expire_all()
+    return db.scalar(select(func.count()).select_from(GoldRun)) or 0
+
+
+def test_gold_block_is_only_on_extraction_page(client, db):
+    prompt, posts = gold_setup(db)
+    other = make_version(db, kind="digest", text="свод")
+
+    page = client.get(f"/prompts/{prompt.id}").text
+    other_page = client.get(f"/prompts/{other.id}").text
+
+    assert "Прогон по эталону" in page
+    assert f'hx-post="/prompts/{prompt.id}/gold-run"' in page
+    assert "paid" in page and "hx-confirm" in page and "3 поста" in page
+    assert "Прогон по эталону" not in other_page and "/gold-run" not in other_page
+
+
+def test_gold_block_empty_gold_shows_hint_instead_of_button(client, db):
+    prompt = make_version(db, text="Новая версия промпта")
+
+    page = client.get(f"/prompts/{prompt.id}").text
+
+    assert "Эталон пуст" in page
+    assert "/gold-run" not in page
+
+
+def test_gold_run_saves_run_with_model_and_cost_and_redirects(client, db):
+    prompt, posts = gold_setup(db)
+    llm = FakeLLM(cost=0.03)
+    use_llm(llm)
+
+    response = client.post(f"/prompts/{prompt.id}/gold-run", data={"model_id": ""})
+
+    assert response.status_code == 303 and response.headers["location"] == "/gold"
+    assert len(llm.calls) == 1
+    assert (llm.calls[0]["purpose"], llm.calls[0]["items"]) == ("extraction_trial", 3)
+    assert "model_id" not in llm.calls[0]
+    db.expire_all()
+    run = db.scalars(select(GoldRun)).one()
+    assert run.prompt_id == prompt.id and run.model == "fake-model"
+    assert run.items == 3 and run.cost_usd == pytest.approx(0.03)
+    # nothing but the run is written: no extractions, forecasts, metric values
+    assert counts(db) == (0, 0, 0, 0)
+
+
+def test_gold_run_htmx_answers_hx_redirect(client, db):
+    prompt, posts = gold_setup(db)
+    use_llm(FakeLLM())
+
+    response = client.post(
+        f"/prompts/{prompt.id}/gold-run", data={"model_id": ""}, headers={"HX-Request": "true"}
+    )
+
+    assert response.status_code == 200 and response.headers["HX-Redirect"] == "/gold"
+    assert gold_run_count(db) == 1
+
+
+def test_gold_run_with_model_id_passes_it_to_the_gateway(client, db):
+    prompt, posts = gold_setup(db)
+    model = second_model(db)
+    llm = FakeLLM()
+    use_llm(llm)
+
+    response = client.post(f"/prompts/{prompt.id}/gold-run", data={"model_id": str(model.id)})
+
+    assert response.status_code == 303
+    assert llm.calls and all(call["model_id"] == model.id for call in llm.calls)
+
+
+@pytest.mark.parametrize(
+    "error, text",
+    [
+        (BudgetExceeded("limit"), "Месячный лимит расходов на LLM исчерпан."),
+        (PeakHoursDeferred("peak"), "Сейчас часы пик"),
+        (LLMError("boom"), "Ошибка обращения к LLM: boom"),
+    ],
+)
+def test_gold_run_gateway_error_is_400_and_saves_nothing(client, db, error, text):
+    prompt, posts = gold_setup(db)
+    use_llm(FakeLLM(error))
+
+    response = client.post(f"/prompts/{prompt.id}/gold-run", data={"model_id": ""})
+
+    assert response.status_code == 400
+    assert text in response.text
+    assert gold_run_count(db) == 0
+
+
+def test_gold_run_empty_gold_is_400_without_a_call(client, db):
+    prompt = make_version(db, text="Новая версия промпта")
+    llm = FakeLLM()
+    use_llm(llm)
+
+    response = client.post(f"/prompts/{prompt.id}/gold-run", data={"model_id": ""})
+
+    assert response.status_code == 400
+    assert "Эталон пуст" in response.text
+    assert llm.calls == [] and gold_run_count(db) == 0
+
+
+def test_gold_run_bad_model_is_400_without_a_call(client, db):
+    prompt, posts = gold_setup(db)
+    llm = FakeLLM()
+    use_llm(llm)
+
+    for raw, text in [("999999", "не найдена"), ("abc", "Неверная модель")]:
+        response = client.post(f"/prompts/{prompt.id}/gold-run", data={"model_id": raw})
+        assert response.status_code == 400, raw
+        assert text in response.text, raw
+    assert llm.calls == [] and gold_run_count(db) == 0
+
+
+def test_gold_run_rejects_other_kinds_and_unknown_prompts(client, db):
+    other = make_version(db, kind="digest", text="свод")
+    use_llm(FakeLLM())
+
+    assert client.post(f"/prompts/{other.id}/gold-run", data={}).status_code == 400
+    assert client.post("/prompts/999999/gold-run", data={}).status_code == 404

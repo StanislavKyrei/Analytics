@@ -18,9 +18,9 @@ from sqlalchemy.orm import Session
 
 from core.db.models import Channel
 from core.db.settings import get_setting
-from core.extraction.schema import TOPICS
 from core.llm_gateway import LLMBadResponse, LLMRejected, LLMResult, call_llm
 from core.prompts import active_prompt
+from core.topics import load_topics, topic_codes
 
 logger = logging.getLogger(__name__)
 
@@ -42,27 +42,35 @@ def _clip(value: object, limit: int) -> str | None:
     return value[:limit].rstrip() or None
 
 
-def clean_suggestion(data: dict[str, Any], roles: list[str]) -> dict[str, Any]:
-    """Keep only what the lists allow: role from `roles`, topics from TOPICS (<= 5, no repeats)."""
+def clean_suggestion(
+    data: dict[str, Any], roles: list[str], topics: list[dict[str, str]]
+) -> dict[str, Any]:
+    """Keep only what the lists allow: role from `roles`, topic codes from `topics` (<= 5)."""
+    allowed = topic_codes(topics)
     by_fold = {r.casefold(): r for r in roles if isinstance(r, str)}
     role = data.get("role")
     role = by_fold.get(role.strip().casefold()) if isinstance(role, str) else None
 
-    topics: list[str] = []
+    chosen: list[str] = []
     raw_topics = data.get("topics")
     for topic in raw_topics if isinstance(raw_topics, list) else []:
-        if isinstance(topic, str) and topic.strip() in TOPICS and topic.strip() not in topics:
-            topics.append(topic.strip())
+        if isinstance(topic, str) and topic.strip() in allowed and topic.strip() not in chosen:
+            chosen.append(topic.strip())
     return {
         "role": role,
-        "topics": topics[:MAX_TOPICS],
+        "topics": chosen[:MAX_TOPICS],
         "side": _clip(data.get("side"), SIDE_MAX),
         "purpose": _clip(data.get("purpose"), PURPOSE_MAX),
         "comment": _clip(data.get("comment"), COMMENT_MAX),
     }
 
 
-def build_user(channel: Channel, sample: list[dict[str, Any]], roles: list[str]) -> str:
+def build_user(
+    channel: Channel,
+    sample: list[dict[str, Any]],
+    roles: list[str],
+    topics: list[dict[str, str]],
+) -> str:
     """User message: channel title and description, roles, topics, up to 50 clipped posts."""
     posts = [
         {"date": item.get("date"), "text": (item.get("text") or "")[:POST_CLIP]}
@@ -71,7 +79,7 @@ def build_user(channel: Channel, sample: list[dict[str, Any]], roles: list[str])
     payload = {
         "channel": {"title": channel.title, "description": channel.description},
         "roles": roles,
-        "topics": list(TOPICS),
+        "topics": list(topic_codes(topics)),
         "posts": posts,
     }
     return json.dumps(payload, ensure_ascii=False)
@@ -97,7 +105,8 @@ def analyze_quick(
         roles = get_setting(session, "roles", [])
         roles = roles if isinstance(roles, list) else []
         prompt = active_prompt(session, "channel_quick")
-        user = build_user(channel, sample, roles)
+        topics = load_topics(session)
+        user = build_user(channel, sample, roles, topics)
         result: LLMResult | None = None
         last_error: Exception | None = None
         for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -121,7 +130,7 @@ def analyze_quick(
             result = None
         if result is None:
             raise last_error or LLMBadResponse("нет ответа модели")
-        suggestion = clean_suggestion(result.data, roles)
+        suggestion = clean_suggestion(result.data, roles, topics)
         suggestion["cost_usd"] = result.cost_usd
         suggestion["model"] = result.model
 

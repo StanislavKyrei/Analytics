@@ -1,4 +1,5 @@
 import hashlib
+import json
 import logging
 from datetime import UTC, datetime
 
@@ -6,7 +7,7 @@ import pytest
 from sqlalchemy import func, select
 
 from core.db.models import Channel, Extraction, Post, Prompt, PromptSnapshot
-from core.extraction.schema import CLAIM_KINDS, TOPICS
+from core.extraction.schema import CLAIM_KINDS, parse_batch
 from core.llm_gateway.stats import version_stats
 from core.prompts import (
     DEFAULT_PROMPTS_DIR,
@@ -19,6 +20,7 @@ from core.prompts import (
     sync_prompt_files,
     sync_prompts_at_startup,
 )
+from core.topics import DEFAULT_TOPICS, topic_codes
 
 
 def _versions(db, kind):
@@ -46,7 +48,7 @@ def test_real_prompts_dir_loads_extraction_v1(db):
     text = prompt.text
     assert text.strip()
     assert "JSON" in text and '{"posts": [' in text
-    for topic in TOPICS:
+    for topic in topic_codes(DEFAULT_TOPICS):
         assert topic in text
     for kind in CLAIM_KINDS:
         assert kind in text
@@ -358,7 +360,103 @@ def test_v2_files_load_inactive_next_to_active_v1(db, tmp_path):
 
     inserted = sync_prompt_files(db, DEFAULT_PROMPTS_DIR)
 
-    assert sorted(inserted) == sorted((kind, 2) for kind in _V2_KINDS)
+    expected = [(kind, 2) for kind in _V2_KINDS] + [("extraction", 3), ("digest", 3)]
+    assert sorted(inserted) == sorted(expected)
     for kind in _V2_KINDS:
-        assert _versions(db, kind) == [(1, True), (2, False)]
+        tail = [(2, False), (3, False)] if kind in ("extraction", "digest") else [(2, False)]
+        assert _versions(db, kind) == [(1, True), *tail]
         assert active_prompt(db, kind).version == 1
+
+
+def _extraction_v3_text() -> str:
+    return (DEFAULT_PROMPTS_DIR / "extraction_v3.md").read_text(encoding="utf-8")
+
+
+def test_extraction_v3_file_text():
+    text = _extraction_v3_text()
+
+    assert _DATA_RULE in text
+    assert "JSON" in text and "JSON-массивом" in text
+    # Topic codes live in the format description, not in the prompt (only "other" is named).
+    for code in [c for c in topic_codes(DEFAULT_TOPICS) if c != "other"]:
+        assert code not in text.split("## Пример")[0]
+    for origin in ("own", "named_source", "anonymous_source", "rumor"):
+        assert f"- {origin} — " in text
+    assert "Один вопрос — один прогноз" in text
+    assert "condition" in text and "indicator" in text
+    assert "Прогнозы и сроки" in text and "Шкала уверенности" in text
+
+
+def test_extraction_v3_example_parses_without_warnings():
+    section = _extraction_v3_text().split("## Пример")[1]
+    line = next(ln for ln in section.splitlines() if ln.startswith('{"posts"'))
+    data = json.loads(line)
+    claims = data["posts"][0]["claims"]
+    forecasts = [c for c in claims if c["kind"] == "forecast"]
+
+    batch = parse_batch(data, [501], topic_codes(DEFAULT_TOPICS), None)
+
+    assert batch.missing == [] and batch.warnings == {}
+    (item,) = batch.items
+    assert len(item.claims) == 2 and len(forecasts) == 1
+    assert all("origin" in c for c in claims)
+    assert forecasts[0]["hedge"] and forecasts[0]["forecast"]["condition"] is None
+    assert data["posts"][0]["numbers"][0]["indicator"] is None
+    assert {c["id"]: c["origin"] for c in claims}["c1"] == "anonymous_source"
+
+
+def test_extraction_v3_loads_inactive_next_to_active_v2(db, tmp_path):
+    for name in ("extraction_v1.md", "extraction_v2.md"):
+        (tmp_path / name).write_bytes((DEFAULT_PROMPTS_DIR / name).read_bytes())
+    sync_prompt_files(db, tmp_path)
+    assert _versions(db, "extraction") == [(1, False), (2, True)]
+
+    inserted = sync_prompt_files(db, DEFAULT_PROMPTS_DIR)
+
+    assert ("extraction", 3) in inserted
+    assert _versions(db, "extraction") == [(1, False), (2, True), (3, False)]
+    assert active_prompt(db, "extraction").version == 2
+    assert _prompt_version(db, "extraction", 3).text == _extraction_v3_text()
+
+
+def _digest_v3_text() -> str:
+    return (DEFAULT_PROMPTS_DIR / "digest_v3.md").read_text(encoding="utf-8")
+
+
+def test_digest_v3_file_text():
+    v2 = (DEFAULT_PROMPTS_DIR / "digest_v2.md").read_text(encoding="utf-8")
+    text = _digest_v3_text()
+
+    assert _DATA_RULE in text
+    assert "JSON" in text and '{"stories": [' in text
+    # The forwarded key is described in the request section and has a rule for positions.
+    assert "forwarded: true" in text.split("## Как собрать сюжеты")[0]
+    assert "пересылка чужого материала" in text
+    assert "не выдавай его за собственную позицию канала" in text
+    assert "канал переслал" in text
+    # v3 is v2 plus additions: the response format is unchanged.
+    v3_lines = set(text.splitlines())
+    changed = [ln for ln in v2.splitlines() if ln not in v3_lines]
+    assert all(ln.startswith("- posts — список постов") for ln in changed)
+    for name in ("key", "title", "what_happened", "positions", "post_ids", "continues"):
+        assert name in text
+
+
+def test_digest_v3_loads_inactive_next_to_active_v2(db, tmp_path):
+    for name in ("digest_v1.md", "digest_v2.md"):
+        (tmp_path / name).write_bytes((DEFAULT_PROMPTS_DIR / name).read_bytes())
+    sync_prompt_files(db, tmp_path)
+    assert _versions(db, "digest") == [(1, False), (2, True)]
+
+    inserted = sync_prompt_files(db, DEFAULT_PROMPTS_DIR)
+
+    assert ("digest", 3) in inserted
+    assert _versions(db, "digest") == [(1, False), (2, True), (3, False)]
+    assert active_prompt(db, "digest").version == 2
+    assert _prompt_version(db, "digest", 3).text == _digest_v3_text()
+
+
+def test_clean_database_activates_digest_v3(db):
+    sync_prompt_files(db, DEFAULT_PROMPTS_DIR)
+
+    assert active_prompt(db, "digest").version == 3

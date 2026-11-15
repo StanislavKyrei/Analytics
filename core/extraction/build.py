@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -21,9 +21,11 @@ USER_INSTRUCTION = (
 )
 
 
-def build_prefix(prompt_text: str, metrics_block: str) -> str:
-    """Prompt text, schema description and (if not empty) the channel metrics block."""
-    parts = [prompt_text.strip(), schema_description()]
+def build_prefix(
+    prompt_text: str, metrics_block: str, topics: Sequence[dict], schema_version: int
+) -> str:
+    """Prompt text, schema description (by version, with topics) and the metrics block, if any."""
+    parts = [prompt_text.strip(), schema_description(topics, schema_version)]
     block = (metrics_block or "").strip()
     if block:
         parts.append(block)

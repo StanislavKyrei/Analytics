@@ -8,8 +8,9 @@ from sqlalchemy.orm import Session
 
 from core import worker_status
 from core.config import get_settings
-from core.db.models import LlmUsage
+from core.db.models import Channel, Extraction, Forecast, LlmUsage, Post, PromptSnapshot
 from core.db.settings import get_setting, set_setting
+from core.topics import DEFAULT_TOPICS, load_topics
 from web.app import app
 from web.deps import get_session
 from web.routes.settings import (
@@ -147,13 +148,14 @@ def snapshot(db: Session) -> dict:
         "confidence_scale",
         "roles",
         "schools",
+        "topics",
     )
     return {k: get_setting(db, k) for k in keys}
 
 
 def test_page_has_all_forms(client: TestClient, db: Session):
     html = client.get("/settings").text
-    for action in ("limits", "digest-times", "confidence", "roles", "schools"):
+    for action in ("limits", "digest-times", "confidence", "roles", "schools", "topics"):
         assert f'hx-post="/settings/{action}"' in html
     assert 'value="08:30, 19:00"' in html
     assert 'name="p6" value="0.95"' in html
@@ -324,6 +326,60 @@ def test_save_confidence_keeps_hedges(client: TestClient, db: Session):
     assert [r["level"] for r in after] == [r["level"] for r in before]
     probabilities = {r["level"]: r["probability"] for r in after}
     assert probabilities[6] == 1 and probabilities[0] == 0 and probabilities[3] == 0.5
+
+
+def make_forecast(db: Session, level: int | None, probability: float | None) -> Forecast:
+    channel = Channel(tg_id=7001 + (level or 0), username=f"cs{level}", status="active")
+    db.add(channel)
+    db.flush()
+    post = Post(
+        channel_id=channel.id,
+        tg_msg_id=1,
+        date=datetime.now(UTC),
+        text="t",
+        url="https://t.me/x/1",
+        status="done",
+    )
+    db.add(post)
+    db.add(PromptSnapshot(hash=f"cs-snap{level}", text="p"))
+    db.flush()
+    extraction = Extraction(
+        post_id=post.id, snapshot_hash=f"cs-snap{level}", model="m", data={}, is_current=True
+    )
+    db.add(extraction)
+    db.flush()
+    forecast = Forecast(
+        post_id=post.id,
+        extraction_id=extraction.id,
+        claim_local_id="c1",
+        text="Прогноз",
+        confidence_level=level,
+        probability=probability,
+    )
+    db.add(forecast)
+    db.commit()
+    return forecast
+
+
+def test_save_confidence_recomputes_forecast_probabilities(client: TestClient, db: Session):
+    f3 = make_forecast(db, 3, 0.5)
+    f6 = make_forecast(db, 6, 0.95)
+    outside = make_forecast(db, 9, 0.4)
+    empty = make_forecast(db, None, 0.4)
+    response = client.post("/settings/confidence", data=confidence_data(p3="0.6", p6="0.99"))
+    assert response.status_code == 200
+    for row in (f3, f6, outside, empty):
+        db.refresh(row)
+    assert (f3.probability, f6.probability) == (0.6, 0.99)
+    assert outside.probability is None and empty.probability is None
+
+
+def test_confidence_rejected_keeps_forecast_probabilities(client: TestClient, db: Session):
+    forecast = make_forecast(db, 3, 0.5)
+    response = client.post("/settings/confidence", data=confidence_data(p3="0.6", p6="1.5"))
+    assert response.status_code == 400
+    db.refresh(forecast)
+    assert forecast.probability == 0.5
 
 
 @pytest.mark.parametrize(
@@ -670,3 +726,121 @@ def test_old_status_without_secrets_key_field_has_no_key_row(client: TestClient,
     put_status(db, status_dict(datetime.now(UTC)))
     assert key_row(db) is None
     assert "Ключ шифрования секретов" not in client.get("/settings").text
+
+
+def expired_row(db: Session) -> dict | None:
+    rows = {r["label"]: r for r in build_context(db)["system"]["rows"]}
+    return rows.get("Посты без сводки за 7 дней")
+
+
+def test_system_block_warns_about_posts_expired_without_digest(client: TestClient, db: Session):
+    put_status(db, status_dict(datetime.now(UTC), digest_expired_7d=4))
+    row = expired_row(db)
+    assert row["value"] == "4" and row["tone"] == "warn" and row["ok"] is False
+    text = client.get("/settings").text
+    assert "Посты без сводки за 7 дней" in text and "внимание" in text
+
+
+def test_system_block_zero_expired_posts_is_ok(client: TestClient, db: Session):
+    put_status(db, status_dict(datetime.now(UTC), digest_expired_7d=0))
+    row = expired_row(db)
+    assert row["value"] == "0" and row["tone"] is None and row["ok"] is True
+
+
+def test_old_status_without_expired_field_has_no_expired_row(client: TestClient, db: Session):
+    put_status(db, status_dict(datetime.now(UTC)))
+    assert expired_row(db) is None
+    assert "Посты без сводки за 7 дней" not in client.get("/settings").text
+
+
+# --- topics ---
+
+
+def topics_data(titles: dict[str, str] | None = None, hints: dict[str, str] | None = None, **new):
+    """Form of the topics section: one `code`/`title`/`hint` triple per saved topic."""
+    topics = DEFAULT_TOPICS
+    titles, hints = titles or {}, hints or {}
+    return {
+        "code": [t["code"] for t in topics],
+        "title": [titles.get(t["code"], t["title"]) for t in topics],
+        "hint": [hints.get(t["code"], t["hint"]) for t in topics],
+        "new_code": new.get("code", ""),
+        "new_title": new.get("title", ""),
+        "new_hint": new.get("hint", ""),
+    }
+
+
+def test_topics_form_shows_current_topics(client: TestClient, db: Session):
+    html = client.get("/settings").text
+    assert 'hx-post="/settings/topics"' in html
+    assert "<code>sanctions_trade</code>" in html
+    assert 'value="Санкции и торговля"' in html
+
+
+def test_topics_edit_title_and_hint_keeps_codes(client: TestClient, db: Session):
+    data = topics_data({"politics": "Власть"}, {"politics": "выборы и правительства"})
+    response = client.post("/settings/topics", data=data)
+    assert response.status_code == 200
+    saved = get_setting(db, "topics")
+    assert [t["code"] for t in saved] == [t["code"] for t in DEFAULT_TOPICS]
+    politics = next(t for t in saved if t["code"] == "politics")
+    assert politics == {"code": "politics", "title": "Власть", "hint": "выборы и правительства"}
+    assert load_topics(db) == saved
+
+
+def test_topics_add_new_topic(client: TestClient, db: Session):
+    data = topics_data(code="climate", title=" Климат ", hint="выбросы и  погода")
+    response = client.post("/settings/topics", data=data)
+    assert response.status_code == 200
+    saved = get_setting(db, "topics")
+    assert len(saved) == len(DEFAULT_TOPICS) + 1
+    assert saved[-1] == {"code": "climate", "title": "Климат", "hint": "выбросы и погода"}
+    assert 'value="Климат"' in client.get("/settings").text
+
+
+@pytest.mark.parametrize(
+    ("new", "text"),
+    [
+        ({"code": "politics", "title": "Дубль"}, "уже есть"),
+        ({"code": "Bad-Code", "title": "Тема"}, "Код новой темы"),
+        ({"code": "", "title": "Тема без кода"}, "Код новой темы"),
+        ({"code": "x", "title": "Тема"}, "Код новой темы"),
+        ({"code": "climate", "title": "  "}, "название обязательно"),
+        ({"code": "climate", "title": "я" * 101}, "длиннее"),
+        ({"code": "climate", "title": "Климат", "hint": "я" * 101}, "длиннее"),
+    ],
+)
+def test_topics_bad_new_topic_is_400(client: TestClient, db: Session, new, text):
+    before = get_setting(db, "topics")
+    response = client.post("/settings/topics", data=topics_data(**new))
+    assert response.status_code == 400
+    assert text in response.text
+    assert get_setting(db, "topics") == before
+
+
+def test_topics_empty_title_of_existing_is_400(client: TestClient, db: Session):
+    before = get_setting(db, "topics")
+    response = client.post("/settings/topics", data=topics_data({"other": " "}))
+    assert response.status_code == 400
+    assert "название обязательно" in response.text
+    assert get_setting(db, "topics") == before
+
+
+def test_topics_cannot_be_removed_or_renamed(client: TestClient, db: Session):
+    # A forged request without some topics and with an unknown code.
+    data = topics_data({"politics": "Власть"})
+    data["code"] = ["politics", "ghost"]
+    data["title"] = ["Власть", "Призрак"]
+    data["hint"] = ["h", "g"]
+    assert client.post("/settings/topics", data=data).status_code == 200
+    saved = get_setting(db, "topics")
+    assert [t["code"] for t in saved] == [t["code"] for t in DEFAULT_TOPICS]
+    by_code = {t["code"]: t for t in saved}
+    assert by_code["politics"]["title"] == "Власть"
+    assert by_code["other"]["title"] == "Другое"
+
+
+def test_topics_error_keeps_input_in_form(client: TestClient, db: Session):
+    response = client.post("/settings/topics", data=topics_data(code="climate", title=" "))
+    assert response.status_code == 400
+    assert 'name="new_code" value="climate"' in response.text

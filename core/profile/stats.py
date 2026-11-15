@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import func, select, text
+from sqlalchemy import exists, func, select, text
 from sqlalchemy.orm import Session
 
 from core.db.models import Channel, Extraction, Forecast, Metric, MetricValue, Post
@@ -92,6 +92,19 @@ def _metric_averages(session: Session, channel_id: int) -> list[dict]:
     return result
 
 
+def _edited_after_extraction(session: Session, channel_id: int) -> int:
+    """Posts whose text changed after at least one of their extractions was made."""
+    return session.scalar(
+        select(func.count()).where(
+            Post.channel_id == channel_id,
+            Post.text_changed_at.is_not(None),
+            exists().where(
+                Extraction.post_id == Post.id, Extraction.created_at < Post.text_changed_at
+            ),
+        )
+    )
+
+
 def channel_stats(session: Session, channel: Channel) -> dict:
     """Statistics of the channel for the profile.
 
@@ -100,19 +113,27 @@ def channel_stats(session: Session, channel: Channel) -> dict:
       first and the last post, at least one day);
     - reposts, repost_share (posts with `fwd_from_chat_id`), ad_posts, ad_share,
       skipped_posts, skipped_share (all shares are of all posts of the channel);
+    - media_only_posts / _share (`media_kind` set and empty text), deleted_posts / _share
+      (`deleted_at` set), edited_after_extraction_posts / _share (`text_changed_at` later than
+      the `created_at` of at least one extraction of the post); profiles stored before these
+      keys existed do not have them;
     - extracted_posts: posts with a current extraction that were not skipped;
     - topics, countries: [{"name", "posts"}] most frequent first;
     - forecasts: forecasts of current extractions;
     - quote_ok_share: mean of the per-post quote shares (None if no post has quotes);
     - metrics: see `_metric_averages`.
     """
-    posts, first, last, reposts, skipped = session.execute(
+    posts, first, last, reposts, skipped, media_only, deleted = session.execute(
         select(
             func.count(),
             func.min(Post.date),
             func.max(Post.date),
             func.count().filter(Post.fwd_from_chat_id.is_not(None)),
             func.count().filter(Post.status == "skipped"),
+            func.count().filter(
+                Post.media_kind.is_not(None), func.trim(func.coalesce(Post.text, "")) == ""
+            ),
+            func.count().filter(Post.deleted_at.is_not(None)),
         ).where(Post.channel_id == channel.id)
     ).one()
     span_days = max((last - first).total_seconds() / SECONDS_PER_DAY, 1.0) if posts else 0.0
@@ -131,6 +152,7 @@ def channel_stats(session: Session, channel: Channel) -> dict:
         .where(Post.channel_id == channel.id, Extraction.is_current)
     )
     ads = _ad_posts(session, channel.id)
+    edited = _edited_after_extraction(session, channel.id)
     return {
         "posts": posts,
         "first_post": first.isoformat() if first else None,
@@ -142,6 +164,12 @@ def channel_stats(session: Session, channel: Channel) -> dict:
         "ad_share": _share(ads, posts),
         "skipped_posts": skipped,
         "skipped_share": _share(skipped, posts),
+        "media_only_posts": media_only,
+        "media_only_share": _share(media_only, posts),
+        "edited_after_extraction_posts": edited,
+        "edited_after_extraction_share": _share(edited, posts),
+        "deleted_posts": deleted,
+        "deleted_share": _share(deleted, posts),
         "extracted_posts": extracted,
         "topics": _distribution(session, channel.id, "topics", TOP_TOPICS),
         "countries": _distribution(session, channel.id, "countries", TOP_COUNTRIES),

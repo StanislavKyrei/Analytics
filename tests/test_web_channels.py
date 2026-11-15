@@ -1145,6 +1145,31 @@ def test_page_shows_profile_stats_text_verdict_and_example_links(client, profile
     assert "Принять роль «Инсайдер»" in html
 
 
+def test_profile_renders_new_media_edit_delete_stats_and_old_profile(client, profile_ready):
+    ch = make_channel(profile_ready, 1, role_main="Аналитик")
+    ch.profile = stored_profile()  # saved before the new keys: no media/edited/deleted
+    profile_ready.commit()
+
+    html = client.get(f"/channels/{ch.id}").text
+    assert "Постов: <b>12</b>" in html and "изменены после разбора, удалены: —" in html
+
+    profile = stored_profile()
+    profile["stats"] |= {
+        "media_only_posts": 3,
+        "media_only_share": 0.25,
+        "edited_after_extraction_posts": 2,
+        "edited_after_extraction_share": 0.1667,
+        "deleted_posts": 1,
+        "deleted_share": 0.0833,
+    }
+    ch.profile = profile
+    profile_ready.commit()
+
+    html = client.get(f"/channels/{ch.id}").text
+    assert "Только с медиа: 3 (25%)" in html
+    assert "изменены после разбора: 2 (17%)" in html and "удалены: 1 (8%)" in html
+
+
 def test_accept_button_hidden_when_suggestion_equals_current_role(client, profile_ready):
     ch = make_channel(profile_ready, 1, role_main="Инсайдер")
     ch.profile = stored_profile()
@@ -1371,6 +1396,20 @@ def test_post_in_feed_shows_error_reason(client, db):
         assert "Запрос отклонён DeepSeek (HTTP 400): плохо" in text
 
 
+def test_feed_marks_deleted_and_changed_posts(client, db):
+    ch = make_channel(db, 1)
+    now = datetime(2026, 2, 1, tzinfo=UTC)
+    make_post(db, ch, 1, "plain post")
+    make_post(db, ch, 2, "gone post", deleted_at=now)
+    make_post(db, ch, 3, "edited post", text_changed_at=now)
+
+    for url in (f"/channels/{ch.id}", f"/channels/{ch.id}/posts"):
+        html = client.get(url).text
+        assert html.count('class="post"') == 3
+        assert html.count("удалён") == 1
+        assert html.count("изменён") == 1
+
+
 def test_retry_errors_requeues_posts_and_clears_reason(client, db):
     ch = make_channel(db, 1)
     other = make_channel(db, 2)
@@ -1526,3 +1565,42 @@ def test_feed_page_out_of_range_is_422(client, db, page):
     ch = make_channel(db)
     assert client.get(f"/channels/{ch.id}", params={"page": page}).status_code == 422
     assert client.get(f"/channels/{ch.id}/posts", params={"page": page}).status_code == 422
+
+
+# --- topics come from settings.topics ---
+
+NEW_TOPIC = {"code": "ai_tech", "title": "ИИ и технологии", "hint": "модели, чипы"}
+
+
+def test_new_topic_from_settings_is_a_filter_option_and_filter(client, db):
+    from core.topics import DEFAULT_TOPICS
+
+    set_setting(db, "topics", [*DEFAULT_TOPICS, NEW_TOPIC])
+    ch = make_channel(db)
+    add_extraction(db, make_post(db, ch, 1, "post A"), ["ai_tech"])
+    add_extraction(db, make_post(db, ch, 2, "post B"), ["politics"])
+
+    html = feed_posts(client, ch, topic="ai_tech")
+
+    assert '<option value="ai_tech"' in html and "ИИ и технологии" in html
+    assert shown(html) == "A"
+
+
+def test_topic_removed_from_settings_is_ignored_in_filter(client, db):
+    set_setting(db, "topics", [NEW_TOPIC])
+    ch = make_channel(db)
+    make_post(db, ch, 1, "post A")
+    db.commit()
+
+    html = feed_posts(client, ch, topic="politics")
+
+    assert shown(html) == "A" and '<option value="politics"' not in html
+
+
+def test_review_shows_titles_from_settings_and_code_for_unknown(client, db):
+    set_setting(db, "topics", [NEW_TOPIC])
+    ch = make_review(db, suggestion={**SUGGESTION, "topics": ["ai_tech", "old_code"]})
+
+    html = client.get(f"/channels/{ch.id}").text
+
+    assert "ИИ и технологии, old_code" in html

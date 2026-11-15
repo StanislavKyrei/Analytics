@@ -1,0 +1,6 @@
+{# Answer of the gold run: only an error (success redirects to /gold). #}
+{% if error %}
+<div class="card-body">
+  <p class="status fail">{{ error }}</p>
+</div>
+{% endif %}

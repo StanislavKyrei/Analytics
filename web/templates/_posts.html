@@ -5,6 +5,8 @@
   <div class="meta">
     <span>{{ p.date|local_dt }}</span>
     <span>· просмотры: {{ p.views if p.views is not none else "—" }}</span>
+    {% if p.deleted_at %}{{ ui.badge("удалён", "fail") }}{% endif %}
+    {% if p.text_changed_at %}{{ ui.badge("изменён", "warn") }}{% endif %}
     {% if p.url %}<span>· <a href="{{ p.url }}" target="_blank" rel="noopener">пост в Telegram</a></span>{% endif %}
   </div>
   <div class="text">{{ (p.text or "(без текста)")|clip }}</div>

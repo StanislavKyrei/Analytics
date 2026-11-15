@@ -1,0 +1,26 @@
+{# Gold run of an extraction version: all gold posts are extracted and scored (paid). #}
+<div id="prompt-gold">
+  <div class="card-body">
+  {% if n_gold == 0 %}
+  <p class="empty">Эталон пуст. Добавьте посты кнопкой «В эталон» в блоке «Извлечено» на странице поста, затем вернитесь сюда.
+    <a href="/gold">Раздел «Эталон»</a></p>
+  {% else %}
+  <p class="meta">Версия извлекает все посты эталона и сравнивает результат с ним; метрики не считаются.
+    Это платный вызов LLM. Результат сохраняется как прогон и виден в разделе <a href="/gold">«Эталон»</a>.</p>
+  <form hx-post="/prompts/{{ prompt.id }}/gold-run" hx-target="#gold-run-result" hx-swap="innerHTML"
+        hx-indicator="#gold-wait" hx-disabled-elt="find button" class="filters"
+        hx-confirm="Прогон по эталону — платный вызов LLM (≈ {{ gold_estimate|usd }}). Продолжить?">
+    <label>Модель
+      <select name="model_id">
+        {% for id, label in gold_models %}
+        <option value="{{ id }}"{% if id == gold_model_selected %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button type="submit" class="paid">Прогнать (≈ {{ gold_estimate|usd }}, {{ n_gold_text }})</button>
+    <span id="gold-wait" class="htmx-indicator">идёт прогон…</span>
+  </form>
+  <div id="gold-run-result"></div>
+  {% endif %}
+  </div>
+</div>

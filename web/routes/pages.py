@@ -10,6 +10,7 @@ IMPLEMENTED = {
     "/channels",
     "/metrics",
     "/prompts",
+    "/gold",
     "/forecasts",
     "/drafts",
     "/settings",

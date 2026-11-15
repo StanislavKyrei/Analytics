@@ -26,6 +26,12 @@ from telethon.errors import (
 )
 from telethon.sessions import SQLiteSession, StringSession
 from telethon.tl.functions.channels import GetFullChannelRequest
+from telethon.tl.types import (
+    MessageMediaDocument,
+    MessageMediaPhoto,
+    MessageMediaPoll,
+    MessageMediaWebPage,
+)
 
 from core.collector.channels import normalize_username
 from core.collector.login_errors import CodeExpired, LoginError, LoginFloodWait
@@ -41,6 +47,7 @@ FLOOD_WAIT_INLINE_MAX = 30
 SAMPLE_SIZE = 50  # posts with text in the quick-analysis sample
 SAMPLE_SCAN = 200  # raw messages looked through to find them
 SAMPLE_TEXT_LIMIT = 2000
+RECHECK_CHUNK = 100  # message ids per request of the re-check pass (`fetch_by_ids`)
 
 Sleep = Callable[[float], Awaitable[None]]
 
@@ -193,6 +200,34 @@ def _to_utc(value: datetime | None) -> datetime | None:
     return value.astimezone(UTC)
 
 
+def _media_kind(msg: Any) -> str | None:
+    """photo, video, document, audio, voice, poll, webpage, other; None without media."""
+    media = getattr(msg, "media", None)
+    if media is None:
+        return None
+    if isinstance(media, MessageMediaPhoto):
+        return "photo"
+    if isinstance(media, MessageMediaPoll):
+        return "poll"
+    if isinstance(media, MessageMediaWebPage):
+        return "webpage"
+    if isinstance(media, MessageMediaDocument):
+        # Message.voice/.audio/.video are Telethon's document-kind properties
+        for kind in ("voice", "audio", "video"):
+            if getattr(msg, kind, None) is not None:
+                return kind
+        return "document"
+    return "other"
+
+
+def _reactions_total(msg: Any) -> int | None:
+    """Sum of reaction counts, None without reactions."""
+    results = getattr(getattr(msg, "reactions", None), "results", None)
+    if not results:
+        return None
+    return sum(getattr(r, "count", 0) or 0 for r in results)
+
+
 def normalize_message(msg: Any) -> dict[str, Any] | None:
     """Telethon message -> dict with posts fields; None for service/empty messages."""
     if getattr(msg, "action", None) is not None:  # MessageService (pin, join, ...)
@@ -219,6 +254,10 @@ def normalize_message(msg: Any) -> dict[str, Any] | None:
         "forwards": getattr(msg, "forwards", None),
         "fwd_from_chat_id": fwd_chat_id,
         "fwd_from_msg_id": fwd_msg_id,
+        "reply_to_msg_id": getattr(getattr(msg, "reply_to", None), "reply_to_msg_id", None),
+        "grouped_id": getattr(msg, "grouped_id", None),
+        "media_kind": _media_kind(msg),
+        "reactions": _reactions_total(msg),
     }
 
 
@@ -391,3 +430,25 @@ class TelegramCollector:
                 if item is not None:
                     yield item
             cursor = page[-1].id
+
+    async def fetch_by_ids(self, username: str, ids: list[int]) -> dict[int, dict[str, Any] | None]:
+        """Messages by id for the re-check pass: `id -> normalized dict`, None if the message is
+        gone, empty or a service one. Read-only; ids go in chunks of RECHECK_CHUNK, each chunk is
+        one `_request` (pause and FloodWait handling are the shared ones). No ids, no requests.
+        """
+        unique = list(dict.fromkeys(ids))
+        result: dict[int, dict[str, Any] | None] = {}
+        if not unique:
+            return result
+        entity = await self._entity(username)
+        for start in range(0, len(unique), RECHECK_CHUNK):
+            part = unique[start : start + RECHECK_CHUNK]
+            page = await self._request(self._client.get_messages, entity, ids=part)
+            found: dict[int, dict[str, Any] | None] = {}
+            for msg in page or []:
+                msg_id = getattr(msg, "id", None) if msg is not None else None
+                if msg_id in part:
+                    found[msg_id] = normalize_message(msg)
+            for msg_id in part:
+                result[msg_id] = found.get(msg_id)
+        return result

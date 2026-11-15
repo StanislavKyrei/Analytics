@@ -9,16 +9,19 @@ from sqlalchemy import func, select, update
 from telethon.errors import FloodWaitError, UsernameInvalidError, UsernameNotOccupiedError
 
 from core.collector import worker_tasks
+from core.collector.store import text_hash
 from core.collector.telegram import TelegramCollector
 from core.collector.worker_tasks import (
     ERROR_NOT_AUTHORIZED,
     ERROR_SECRET_UNREADABLE,
     backfill_step,
     poll_interval,
+    recheck_interval,
+    recheck_window,
     resolve_step,
     run_tick,
 )
-from core.db.models import Channel, Post
+from core.db.models import Channel, Post, PostVersion
 from core.db.settings import get_setting, set_setting
 from core.secrets_box import encrypt
 from core.telegram_setup import active_account, create_account, set_active_account
@@ -291,7 +294,7 @@ def test_status_no_account_does_not_build_the_collector(db):
     env = Env(db, FakeClient(messages([1])), account=False)
     add_channel(db)
     result = tick_result(db, env)
-    assert result == (0, 0, 0, 0, "no_account")
+    assert result == (0, 0, 0, 0, "no_account", 0)
     assert env.connects == 0
 
 
@@ -308,7 +311,7 @@ def test_status_not_authorized_for_an_account_that_is_not_authorized(db, status)
     env = Env(db, FakeClient(messages([1])), account=False)
     account = add_account(db, status=status, last_error="old")
     add_channel(db)
-    assert tick_result(db, env) == (0, 0, 0, 0, "not_authorized")
+    assert tick_result(db, env) == (0, 0, 0, 0, "not_authorized", 0)
     assert env.connects == 0
     db.refresh(account)
     assert (account.status, account.last_error) == (status, "old")  # untouched
@@ -330,7 +333,7 @@ def test_status_secret_unreadable_marks_the_account(db, caplog):
     add_channel(db)
 
     with caplog.at_level(logging.WARNING):
-        assert tick_result(db, env) == (0, 0, 0, 0, "secret_unreadable")
+        assert tick_result(db, env) == (0, 0, 0, 0, "secret_unreadable", 0)
     assert env.connects == 0
     assert "unreadable" in caplog.text
     db.refresh(account)
@@ -352,7 +355,7 @@ def test_status_not_authorized_on_connect_marks_the_account(db):
     client.authorized = False
     env = Env(db, client)
     add_channel(db)
-    assert tick_result(db, env) == (0, 0, 0, 0, "not_authorized")
+    assert tick_result(db, env) == (0, 0, 0, 0, "not_authorized", 0)
     assert env.connects == 1
     db.refresh(env.account)
     assert env.account.status == "error"
@@ -373,7 +376,7 @@ def test_status_ok_with_work(db):
 
 def test_status_ok_without_work_does_not_connect(db):
     env = Env(db, FakeClient([]))
-    assert tick_result(db, env) == (0, 0, 0, 0, "ok")
+    assert tick_result(db, env) == (0, 0, 0, 0, "ok", 0)
     assert env.connects == 0
     db.refresh(env.account)
     assert env.account.last_check_at is None
@@ -509,7 +512,7 @@ def test_long_flood_wait_sets_the_key_and_stops_the_tick(db):
     second = add_channel(db, tg_id=2, username="two")
 
     result = tick_result(db, env)
-    assert result == (0, 0, 0, 0, "flood_wait")
+    assert result == (0, 0, 0, 0, "flood_wait", 0)
     until = get_setting(db, FLOOD_KEY)
     assert datetime.fromisoformat(until) == NOW + timedelta(seconds=3600 + 5)
     requests = [c for c in client.calls if c[0] == "get_messages"]
@@ -528,7 +531,7 @@ def test_flood_until_in_the_future_skips_telegram_without_connecting(db):
     calls = len(client.calls)
 
     later = NOW + timedelta(minutes=30)
-    assert tick_result(db, env, later) == (0, 0, 0, 0, "flood_wait")
+    assert tick_result(db, env, later) == (0, 0, 0, 0, "flood_wait", 0)
     assert env.connects == 1  # no collector was created
     assert len(client.calls) == calls  # and no request was made
 
@@ -542,7 +545,7 @@ def test_work_resumes_after_the_flood_until_time(db):
     client.seconds = None
     after = NOW + timedelta(seconds=3600 + 6)
     result = tick_result(db, env, after)
-    assert result == (0, 1, 0, 0, "ok")
+    assert result == (0, 1, 0, 0, "ok", 0)
     assert env.connects == 2
     db.refresh(channel)
     assert channel.backfill_done == 2
@@ -553,7 +556,7 @@ def test_short_flood_wait_is_waited_out_inside_the_tick(db):
     env = Env(db, client)
     add_channel(db)
     result = tick_result(db, env)
-    assert result == (0, 1, 0, 0, "ok")
+    assert result == (0, 1, 0, 0, "ok", 0)
     assert get_setting(db, FLOOD_KEY) is None
 
 
@@ -563,7 +566,7 @@ def test_garbage_flood_key_is_ignored(db, junk):
     db.commit()
     env = Env(db, FakeClient(messages([1, 2])))
     add_channel(db)
-    assert tick_result(db, env) == (0, 1, 0, 0, "ok")
+    assert tick_result(db, env) == (0, 1, 0, 0, "ok", 0)
 
 
 def test_flood_until_without_timezone_is_read_as_utc(db):
@@ -585,7 +588,7 @@ def test_flood_until_is_checked_after_the_account_checks(db):
 def test_long_flood_wait_while_resolving_a_new_channel(db):
     env = Env(db, FloodClient([]))
     channel = add_channel(db, status="new")
-    assert tick_result(db, env) == (0, 0, 0, 0, "flood_wait")
+    assert tick_result(db, env) == (0, 0, 0, 0, "flood_wait", 0)
     db.refresh(channel)
     assert channel.status == "new"
     assert get_setting(db, FLOOD_KEY) is not None
@@ -594,7 +597,7 @@ def test_long_flood_wait_while_resolving_a_new_channel(db):
 def test_long_flood_wait_while_polling(db):
     env = Env(db, FloodClient([]))
     channel = add_channel(db, status="active", last_msg_id=5)
-    assert tick_result(db, env) == (0, 0, 0, 0, "flood_wait")
+    assert tick_result(db, env) == (0, 0, 0, 0, "flood_wait", 0)
     db.refresh(channel)
     assert channel.last_polled_at is None
     assert get_setting(db, FLOOD_KEY) is not None
@@ -827,3 +830,173 @@ def test_normal_and_analyze_only_channels_in_one_tick(db):
     db.refresh(quick)
     assert plain.status == "backfill" and count_posts(db, plain) == 2
     assert quick.status == "review" and count_posts(db, quick) == 0
+
+
+# --- re-check pass -------------------------------------------------------------------------
+
+
+def add_post(db, channel, msg_id, age_hours, text="old text", **kw):
+    post = Post(
+        channel_id=channel.id,
+        tg_msg_id=msg_id,
+        date=NOW - timedelta(hours=age_hours),
+        text=text,
+        text_hash=text_hash(text),
+        views=1,
+        forwards=0,
+        **kw,
+    )
+    db.add(post)
+    db.commit()
+    return post
+
+
+def recent(ids, text="old text", **kw):
+    """Fake Telegram messages for the ids; id N is N hours old at NOW."""
+    return [msg(i, text=text, date=NOW - timedelta(hours=i), **kw) for i in ids]
+
+
+def asked_ids(client):
+    return [c[1] for c in client.calls if c[0] == "get_messages_ids"]
+
+
+def active_channel(db, **kw):
+    return add_channel(db, status="active", last_polled_at=NOW, last_msg_id=9, **kw)
+
+
+def test_recheck_settings_defaults_and_garbage(db):
+    assert recheck_interval(db) == timedelta(hours=24)
+    assert recheck_window(db) == timedelta(days=3)
+    set_setting(db, "recheck_interval_hours", 12)
+    set_setting(db, "recheck_window_days", 1.5)
+    assert recheck_interval(db) == timedelta(hours=12)
+    assert recheck_window(db) == timedelta(days=1.5)
+    for junk in ("x", 0, -1, True, None):
+        set_setting(db, "recheck_interval_hours", junk)
+        set_setting(db, "recheck_window_days", junk)
+        assert recheck_interval(db) == timedelta(hours=24)
+        assert recheck_window(db) == timedelta(days=3)
+
+
+def test_recheck_runs_once_per_interval(db):
+    client = FakeClient(recent([1, 2]))
+    env = Env(db, client)
+    channel = active_channel(db)
+    add_post(db, channel, 1, 1)
+    add_post(db, channel, 2, 2)
+
+    result = tick_result(db, env)
+    assert (result.polled, result.rechecked, result.errors) == (0, 2, 0)
+    assert asked_ids(client) == [[1, 2]]
+    db.refresh(channel)
+    assert channel.last_recheck_at == NOW
+
+    # Same day: not due, Telegram is not even connected.
+    connects = env.connects
+    assert tick(db, env, now=NOW + timedelta(hours=2)) == (0, 0, 0, 0)
+    assert env.connects == connects
+    assert tick_result(db, env, now=NOW + timedelta(hours=23)).rechecked == 0
+    assert len(asked_ids(client)) == 1  # (the 23 h tick connected only to poll)
+
+    # A day later it runs again.
+    later = NOW + timedelta(hours=24)
+    assert tick_result(db, env, now=later).rechecked == 2
+    db.refresh(channel)
+    assert channel.last_recheck_at == later
+
+
+def test_recheck_updates_counters(db):
+    client = FakeClient(recent([1], views=500, forwards=7))
+    env = Env(db, client)
+    channel = active_channel(db)
+    post = add_post(db, channel, 1, 1)
+    tick_result(db, env)
+    db.refresh(post)
+    assert (post.views, post.forwards, post.reactions) == (500, 7, None)
+    assert post.deleted_at is None and post.text_changed_at is None
+
+
+def test_recheck_marks_missing_post_deleted_and_stops_asking(db):
+    client = FakeClient(recent([2]))  # message 1 is gone
+    env = Env(db, client)
+    channel = active_channel(db)
+    gone = add_post(db, channel, 1, 1)
+    kept = add_post(db, channel, 2, 2)
+    tick_result(db, env)
+    db.refresh(gone)
+    db.refresh(kept)
+    assert gone.deleted_at == NOW and kept.deleted_at is None
+    assert count_posts(db, channel) == 2  # the row stays
+
+    tick_result(db, env, now=NOW + timedelta(hours=25))
+    assert asked_ids(client)[-1] == [2]
+
+
+def test_recheck_edit_creates_a_version_and_resets_extraction(db):
+    edit = NOW - timedelta(minutes=5)
+    client = FakeClient(recent([1], text="completely different words", edit_date=edit))
+    env = Env(db, client)
+    channel = active_channel(db)
+    post = add_post(db, channel, 1, 1, status="done")
+    tick_result(db, env)
+    db.refresh(post)
+    assert post.text == "completely different words"
+    assert post.text_changed_at == NOW and post.edit_date == edit
+    assert post.status == "new"
+    versions = list(db.scalars(select(PostVersion).where(PostVersion.post_id == post.id)))
+    assert [v.text for v in versions] == ["old text"]
+
+    # The same text on the next pass: no second version.
+    tick_result(db, env, now=NOW + timedelta(hours=25))
+    assert db.scalar(select(func.count()).select_from(PostVersion)) == 1
+
+
+def test_recheck_does_not_ask_about_posts_older_than_the_window(db):
+    client = FakeClient(recent([1, 2]))
+    env = Env(db, client)
+    channel = active_channel(db)
+    add_post(db, channel, 1, 1)
+    old = add_post(db, channel, 50, 3 * 24 + 1)
+    already_gone = add_post(db, channel, 2, 2, deleted_at=NOW - timedelta(hours=1))
+    assert tick_result(db, env).rechecked == 1
+    assert asked_ids(client) == [[1]]
+    db.refresh(old)
+    db.refresh(already_gone)
+    assert old.deleted_at is None and already_gone.deleted_at == NOW - timedelta(hours=1)
+
+
+def test_recheck_skips_channels_that_are_not_active(db):
+    client = FakeClient(recent([1]))
+    env = Env(db, client)
+    paused = add_channel(db, status="paused")
+    add_post(db, paused, 1, 1)
+    assert tick_result(db, env).rechecked == 0
+    assert asked_ids(client) == [] and env.connects == 0
+
+
+def test_recheck_error_in_one_channel_does_not_stop_the_others(db):
+    client = RoutingClient({"bad": [], "good": recent([1])}, broken=["bad"])
+    env = Env(db, client)
+    bad = active_channel(db, tg_id=1, username="bad")
+    good = active_channel(db, tg_id=2, username="good")
+    add_post(db, bad, 1, 1)
+    post = add_post(db, good, 1, 1)
+    result = tick_result(db, env)
+    assert (result.errors, result.rechecked) == (1, 1)
+    db.refresh(bad)
+    db.refresh(good)
+    db.refresh(post)
+    assert bad.last_recheck_at is None and good.last_recheck_at == NOW
+    assert post.views == 10
+
+
+def test_long_flood_wait_while_rechecking(db):
+    env = Env(db, FloodClient([]))
+    channel = active_channel(db)
+    post = add_post(db, channel, 1, 1)
+    assert tick_result(db, env) == (0, 0, 0, 0, "flood_wait", 0)
+    db.refresh(channel)
+    db.refresh(post)
+    assert channel.status == "active" and channel.last_recheck_at is None
+    assert post.deleted_at is None
+    assert get_setting(db, FLOOD_KEY) is not None

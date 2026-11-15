@@ -224,3 +224,35 @@ def test_result_is_json_serializable(db):
     _value(db, post, metric, 1.5)
     stats = channel_stats(db, channel)
     assert json.loads(json.dumps(stats)) == stats
+
+
+def test_media_edited_deleted_counts_and_shares(db):
+    channel = _channel(db)
+    _post(db, channel, 1, text="", media_kind="photo")  # media only
+    _post(db, channel, 2, text="  ", media_kind="video")  # blank text counts as empty
+    _post(db, channel, 3, text="Подпись", media_kind="photo")  # media with text: not media only
+    _post(db, channel, 4, text="", media_kind=None)  # empty text, no media: not media only
+    _post(db, channel, 5, deleted_at=T0)
+    edited = _post(db, channel, 6, text_changed_at=T0 + timedelta(hours=2))
+    _extraction(db, edited).created_at = T0 + timedelta(hours=1)
+    before = _post(db, channel, 7, text_changed_at=T0 + timedelta(hours=1))  # changed before
+    _extraction(db, before).created_at = T0 + timedelta(hours=2)
+    _post(db, channel, 8, text_changed_at=T0 + timedelta(hours=2))  # no extraction
+    old_only = _post(db, channel, 9, text_changed_at=T0 + timedelta(hours=3))
+    _extraction(db, old_only, current=False).created_at = T0 + timedelta(hours=1)
+    _extraction(db, old_only).created_at = T0 + timedelta(hours=4)
+    db.flush()
+    stats = channel_stats(db, channel)
+    assert stats["posts"] == 9
+    assert stats["media_only_posts"] == 2 and stats["media_only_share"] == round(2 / 9, 4)
+    assert stats["deleted_posts"] == 1 and stats["deleted_share"] == round(1 / 9, 4)
+    # an old extraction earlier than the change counts too ("at least one")
+    assert stats["edited_after_extraction_posts"] == 2
+    assert stats["edited_after_extraction_share"] == round(2 / 9, 4)
+
+
+def test_new_shares_of_empty_channel_are_zero(db):
+    stats = channel_stats(db, _channel(db))
+    assert stats["media_only_share"] == 0.0
+    assert stats["edited_after_extraction_share"] == 0.0
+    assert stats["deleted_share"] == 0.0

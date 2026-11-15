@@ -26,6 +26,7 @@ from core.forecasts import carry_outcomes, probability_for
 from core.llm_gateway import LLMBadResponse, LLMResult, call_llm
 from core.metrics import store as metric_store
 from core.prompts import active_prompt, save_snapshot
+from core.topics import load_topics, topic_codes
 
 log = logging.getLogger(__name__)
 
@@ -81,6 +82,7 @@ def _call_and_parse(
     priority: str,
     purpose: str,
     llm: Callable[..., LLMResult],
+    codes: Sequence[str],
     attempts: int = MAX_ATTEMPTS,
 ) -> tuple[LLMResult, ParsedBatch, float]:
     """Call the model, at most `attempts` times, while the answer is not JSON of the right shape.
@@ -108,7 +110,7 @@ def _call_and_parse(
         else:
             total_cost += result.cost_usd
             try:
-                return result, parse_batch(result.data, expected), total_cost
+                return result, parse_batch(result.data, expected, codes), total_cost
             except ExtractionSchemaError as exc:
                 last_error = str(exc)
         log.warning("extraction attempt %s/%s failed: %s", attempt, attempts, last_error)
@@ -141,8 +143,10 @@ def extract_posts(
     batch_metrics: list[Metric] = []
     if metrics_block is None:
         batch_metrics, metrics_block = metrics_for_posts(session, posts)
-    prefix = build_prefix(prompt.text, metrics_block)
-    result, parsed, cost = _call_and_parse(session, posts, prefix, priority, purpose, llm)
+    topics = load_topics(session)
+    prefix = build_prefix(prompt.text, metrics_block, topics, getattr(prompt, "version", 1))
+    codes = topic_codes(topics)
+    result, parsed, cost = _call_and_parse(session, posts, prefix, priority, purpose, llm, codes)
     parsed_items = list(parsed.items)
     warnings = dict(parsed.warnings)
     failed: dict[int, str] = {}
@@ -153,7 +157,7 @@ def extract_posts(
         log.warning("extraction: %s posts missing in the answer, asking again", len(retry_posts))
         try:
             result, retried, retry_cost = _call_and_parse(
-                session, retry_posts, prefix, priority, purpose, llm, attempts=1
+                session, retry_posts, prefix, priority, purpose, llm, codes, attempts=1
             )
         except ExtractionFailed as exc:
             # the retry answered unusably: the other posts of the batch are still good
@@ -205,10 +209,20 @@ def _parse_deadline(value: Any) -> date | None:
     return None
 
 
+def _text_or_none(value: Any) -> str | None:
+    """A non-empty string as is, anything else (None, blank, not a string) as None."""
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
 def _forecast_rows(
     extraction: Extraction, data: dict[str, Any], scale: list[dict[str, Any]]
 ) -> list[Forecast]:
-    """Forecasts of an extraction: claims `kind = forecast` with a found quote."""
+    """Forecasts of an extraction: claims `kind = forecast` with a found quote.
+
+    `condition` comes from `claim.forecast.condition`, `hedge` from `claim.hedge`.
+    """
     rows = []
     for claim in data.get("claims") or []:
         if claim.get("kind") != "forecast" or not claim.get("quote_ok"):
@@ -224,6 +238,8 @@ def _forecast_rows(
                 deadline=_parse_deadline(info.get("deadline")),
                 deadline_text=info.get("deadline_text"),
                 criterion=info.get("criterion"),
+                condition=_text_or_none(info.get("condition")),
+                hedge=_text_or_none(claim.get("hedge")),
                 confidence_level=level,
                 probability=probability_for(level, scale),
             )

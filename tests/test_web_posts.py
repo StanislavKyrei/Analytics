@@ -180,6 +180,36 @@ def test_block_shows_extraction_data(client, db):
     assert "Извлечь заново (≈ $0.0005)" in html
 
 
+def test_block_shows_origin_and_condition_of_v3_data(client, db):
+    post = make_post(db)
+    data = claim_data(post.id)
+    data["claims"][0]["origin"] = "anonymous_source"
+    data["claims"][1]["origin"] = "own"
+    data["claims"][1]["forecast"]["condition"] = "если ОПЕК+ сократит добычу"
+    data["claims"][2]["origin"] = "new_unknown_origin"
+    save_extraction(db, post, data)
+
+    r = client.get(f"/posts/{post.id}/extraction")
+
+    assert r.status_code == 200
+    html = r.text
+    assert "анонимный источник" in html
+    assert "условие: если ОПЕК+ сократит добычу" in html
+    assert "источник: автор" in html
+    assert "источник: new_unknown_origin" in html
+
+
+def test_block_without_v3_fields_has_no_origin_and_condition(client, db):
+    post = make_post(db)
+    save_extraction(db, post)
+
+    r = client.get(f"/posts/{post.id}/extraction")
+
+    assert r.status_code == 200
+    assert "(источник:" not in r.text
+    assert "условие:" not in r.text
+
+
 def test_block_forecast_without_found_quote_has_no_probability(client, db):
     post = make_post(db)
     save_extraction(db, post, claim_data(post.id, quote_ok=False))

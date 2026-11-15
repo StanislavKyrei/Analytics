@@ -28,6 +28,7 @@ MENU = [
     ("/channels", "Каналы"),
     ("/metrics", "Метрики"),
     ("/prompts", "Промпты"),
+    ("/gold", "Эталон"),
     ("/forecasts", "Прогнозы"),
     ("/drafts", "Редакция"),
     ("/settings", "Расходы и настройки"),
@@ -48,7 +49,7 @@ STATUS_LABELS = {
 MENU_GROUPS = [
     ("Анализ", ["/", "/channels", "/forecasts", "/metrics"]),
     ("Публикация", ["/drafts"]),
-    ("Система", ["/prompts", "/settings", "/llm", "/dev"]),
+    ("Система", ["/prompts", "/gold", "/settings", "/llm", "/dev"]),
 ]
 
 # Badge tone of every status; same name in different tables means the same tone.

@@ -24,7 +24,7 @@
 
 ## Структура
 ```
-core/                     общий Python-пакет; файлы верхнего уровня (config, secrets_box, telegram_setup, bot, drafts, forecasts, prompts, worker_status, alerts) → свой CLAUDE.md
+core/                     общий Python-пакет; файлы верхнего уровня (config, secrets_box, telegram_setup, bot, drafts, forecasts, prompts, topics, worker_status, alerts) → свой CLAUDE.md
   db/                     модели, сессия, settings.py (единственный доступ к таблице settings), миграции → свой CLAUDE.md
   collector/              Telethon: история и опрос новых постов, вход в аккаунт → свой CLAUDE.md
   llm_gateway/            единственная точка вызова LLM; провайдеры, модели и назначения в базе → свой CLAUDE.md

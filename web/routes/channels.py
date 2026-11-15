@@ -20,7 +20,6 @@ from core.collector.channels import (
 from core.config import get_settings
 from core.db.models import Channel, Extraction, Forecast, Post, Setting
 from core.db.settings import get_setting
-from core.extraction.schema import TOPICS
 from core.extraction.step import retry_errors
 from core.forecasts import MIN_RATED, channel_ratings
 from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMError, PeakHoursDeferred
@@ -28,18 +27,11 @@ from core.llm_gateway.pricing import month_start
 from core.llm_gateway.stats import estimate_cost
 from core.metrics.aggregate import channel_charts
 from core.profile.profile import build_profile
+from core.topics import load_topics
 from web.deps import LlmDep, SessionDep
 from web.templating import status_label, templates
 
 PAGE_SIZE = 50
-TOPIC_LABELS = {
-    "sanctions_trade": "Санкции и торговля",
-    "money_markets": "Деньги и рынки",
-    "war_security": "Война и безопасность",
-    "energy_commodities": "Энергия и сырьё",
-    "politics": "Политика",
-    "other": "Другое",
-}
 VERDICT_LABELS = {
     "confirmed": "роль подтверждается",
     "partial": "роль подтверждается частично",
@@ -297,8 +289,9 @@ def _feed_context(
     # only offers known ones, so it can come only from a hand-made URL).
     forecast_on = forecast == "1"
     reviewed_on = reviewed == "1"
+    topic_list = load_topics(session)
     topic = (topic or "").strip()
-    if topic not in TOPICS:
+    if topic not in {t["code"] for t in topic_list}:
         topic = ""
 
     stmt = select(Post).where(Post.channel_id == channel_id)
@@ -361,7 +354,7 @@ def _feed_context(
         "forecast": forecast_on,
         "topic": topic,
         "reviewed": reviewed_on,
-        "topics": [(t, TOPIC_LABELS.get(t, t)) for t in TOPICS],
+        "topics": [(t["code"], t["title"]) for t in topic_list],
         "filter_errors": errors,
     }
 
@@ -654,7 +647,9 @@ def _review_context(
         }
     else:
         topics = advice.get("topics")
-    topics = [TOPIC_LABELS.get(t, t) for t in topics if isinstance(t, str)] if topics else []
+    # A code removed from the list later stays readable: its label is the code itself.
+    titles = {t["code"]: t["title"] for t in load_topics(session)}
+    topics = [titles.get(t, t) for t in topics if isinstance(t, str)] if topics else []
     return {
         "ch": channel,
         "analyzing": suggestion is None,

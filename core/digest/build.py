@@ -213,6 +213,57 @@ def clean_stories(response: DigestResponse, digest_input: dict[str, Any]) -> lis
     return [story for _, story in cleaned]
 
 
+def add_sources(session: Session, stories: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return new story dicts with `first_post_id` and `echo` added (the input is not mutated).
+
+    `first_post_id`: the earliest post of the story by (`posts.date`, id), None without posts.
+    `echo`: `[{"channel_id", "post_id"}]` — reposts (`origin_post_id` in the posts of the story)
+    in channels other than the channel of their original, one per channel (the earliest), sorted
+    by (date, id). Computed from the database: a repost collected later is not there. Two
+    batched reads for all stories, no writes; the order of the stories is kept.
+    """
+    story_posts = [
+        [pid for position in story.get("positions") or [] for pid in position["post_ids"]]
+        for story in stories
+    ]
+    all_ids = {pid for ids in story_posts for pid in ids}
+    if not all_ids:
+        return [{**story, "first_post_id": None, "echo": []} for story in stories]
+
+    originals = {
+        pid: (date, channel_id)
+        for pid, date, channel_id in session.execute(
+            select(Post.id, Post.date, Post.channel_id).where(Post.id.in_(all_ids))
+        )
+    }
+    reposts_by_origin: dict[int, list[tuple[datetime, int, int]]] = {}
+    for rid, date, channel_id, origin_id in session.execute(
+        select(Post.id, Post.date, Post.channel_id, Post.origin_post_id).where(
+            Post.origin_post_id.in_(all_ids)
+        )
+    ):
+        reposts_by_origin.setdefault(origin_id, []).append((date, rid, channel_id))
+
+    result: list[dict[str, Any]] = []
+    for story, ids in zip(stories, story_posts, strict=True):
+        known = [pid for pid in dict.fromkeys(ids) if pid in originals]
+        first = min(known, key=lambda pid: (originals[pid][0], pid)) if known else None
+        earliest: dict[int, tuple[datetime, int]] = {}
+        for pid in known:
+            origin_channel = originals[pid][1]
+            for date, rid, channel_id in reposts_by_origin.get(pid, []):
+                if channel_id == origin_channel:
+                    continue
+                if channel_id not in earliest or (date, rid) < earliest[channel_id]:
+                    earliest[channel_id] = (date, rid)
+        echo = [
+            {"channel_id": channel_id, "post_id": rid}
+            for channel_id, (_, rid) in sorted(earliest.items(), key=lambda item: item[1])
+        ]
+        result.append({**story, "first_post_id": first, "echo": echo})
+    return result
+
+
 def _ask_model(
     session: Session,
     prompt: Prompt,
@@ -273,11 +324,11 @@ def trial_digest(
     ).first()
     if last is None:
         raise LookupError("Сводок ещё нет")
-    digest_input, _ = collect_input(session, last.created_at, digest=last)
+    digest_input, _, _ = collect_input(session, last.created_at, digest=last)
     response, cost, _model = _ask_model(session, prompt, digest_input, llm, "digest_trial")
     return {
         "old": (last.content or {}).get("stories") or [],
-        "new": clean_stories(response, digest_input),
+        "new": add_sources(session, clean_stories(response, digest_input)),
         "cost_usd": cost,
         "input_posts": len(digest_input["posts"]),
     }
@@ -295,11 +346,12 @@ def build_digest(
     errors (`BudgetExceeded`, `PeakHoursDeferred`, other `LLMError`) propagate without retry.
     A digest whose stories are all dropped by the cleaning is still saved (with empty stories),
     otherwise the same posts would be sent to the model again on every tick.
-    After saving, all selected posts get `digest_id` - including those cut off by `MAX_POSTS`:
-    they do not move to the next digest. `period_from`/`period_to` are for display only.
+    After saving, only the posts sent to the model get `digest_id`; those cut off by `MAX_POSTS`
+    stay unmarked and wait for the next digest (their number is `content["left_posts"]`).
+    `period_from`/`period_to` are for display only.
     """
     period_from, period_to = period_for(session, now)
-    digest_input, post_ids = collect_input(session, now)
+    digest_input, post_ids, left_posts = collect_input(session, now)
     if not digest_input["posts"]:
         return None
 
@@ -311,9 +363,10 @@ def build_digest(
         period_from=period_from,
         period_to=period_to,
         content={
-            "stories": clean_stories(response, digest_input),
+            "stories": add_sources(session, clean_stories(response, digest_input)),
             "model": model,
             "input_posts": len(digest_input["posts"]),
+            "left_posts": left_posts,
         },
         cost_usd=total_cost,
     )

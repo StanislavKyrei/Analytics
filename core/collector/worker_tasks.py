@@ -14,7 +14,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from core.collector.channels import REVIEW_PERIODS, request_pause, subtract_months
-from core.collector.store import save_posts
+from core.collector.store import apply_text_change, save_posts
 from core.collector.telegram import (
     ChannelNotFound,
     FloodWaitTooLong,
@@ -22,7 +22,7 @@ from core.collector.telegram import (
     TelegramCollector,
     TelegramNotAuthorized,
 )
-from core.db.models import Channel, TgAccount
+from core.db.models import Channel, Post, TgAccount
 from core.db.settings import get_setting, set_setting
 from core.secrets_box import SecretUnreadable
 from core.telegram_setup import ClientParams, account_client_params, active_account
@@ -31,6 +31,8 @@ log = logging.getLogger(__name__)
 
 BACKFILL_BATCH = 500
 DEFAULT_POLL_INTERVAL_HOURS = 3.0
+DEFAULT_RECHECK_INTERVAL_HOURS = 24
+DEFAULT_RECHECK_WINDOW_DAYS = 3
 # settings key: ISO UTC time before which no Telegram request is made (after a long FloodWait)
 FLOOD_UNTIL_KEY = "telegram_flood_until"
 FLOOD_UNTIL_MARGIN_SECONDS = 5
@@ -54,6 +56,7 @@ class TickResult(NamedTuple):
     # 'secret_unreadable' | 'flood_wait' (Telegram paused until `telegram_flood_until`).
     # 'ok' also covers a tick with no Telegram work (nothing was connected).
     telegram: str = "ok"
+    rechecked: int = 0  # posts asked about by the re-check pass (not channels)
 
 
 # Telegram status codes that were already logged in this process (one warning per code).
@@ -87,6 +90,22 @@ def poll_interval(session: Session) -> timedelta:
     if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
         value = DEFAULT_POLL_INTERVAL_HOURS
     return timedelta(hours=float(value))
+
+
+def recheck_interval(session: Session) -> timedelta:
+    """How often the recent posts of a channel are re-checked (`recheck_interval_hours`)."""
+    value: Any = get_setting(session, "recheck_interval_hours")
+    if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+        value = DEFAULT_RECHECK_INTERVAL_HOURS
+    return timedelta(hours=float(value))
+
+
+def recheck_window(session: Session) -> timedelta:
+    """How far back the re-check goes: posts not older than this (`recheck_window_days`)."""
+    value: Any = get_setting(session, "recheck_window_days")
+    if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+        value = DEFAULT_RECHECK_WINDOW_DAYS
+    return timedelta(days=float(value))
 
 
 def flood_until(session: Session) -> datetime | None:
@@ -249,7 +268,7 @@ async def backfill_step(
         session.execute(
             update(Channel)
             .where(Channel.id == channel.id, Channel.status == "backfill")
-            .values(status="active", last_polled_at=now)
+            .values(status="active", last_polled_at=now, last_recheck_at=now)
         )
         session.refresh(channel)
     return finished
@@ -274,6 +293,47 @@ async def poll_step(
     channel.last_polled_at = now
     session.flush()
     return created
+
+
+async def recheck_step(
+    session: Session,
+    collector: TelegramCollector,
+    channel: Channel,
+    now: datetime | None = None,
+) -> int:
+    """Re-read the recent posts of a channel; return the number of posts asked about.
+
+    Posts with `date >= now - recheck_window` and `deleted_at IS NULL` go to `fetch_by_ids`.
+    Found: `views`, `forwards`, `reactions` are updated and the text goes through
+    `apply_text_change` (version, maybe back to 'new'). Not found (None): `deleted_at = now`, the
+    row stays. `last_recheck_at = now` even when there was nothing to ask. The caller commits.
+    """
+    now = now or datetime.now(UTC)
+    username = _require_username(channel)
+    posts = list(
+        session.scalars(
+            select(Post)
+            .where(
+                Post.channel_id == channel.id,
+                Post.date >= now - recheck_window(session),
+                Post.deleted_at.is_(None),
+            )
+            .order_by(Post.tg_msg_id)
+        )
+    )
+    found = await collector.fetch_by_ids(username, [p.tg_msg_id for p in posts])
+    for post in posts:
+        message = found.get(post.tg_msg_id)
+        if message is None:
+            post.deleted_at = now
+            continue
+        post.views = message["views"]
+        post.forwards = message["forwards"]
+        post.reactions = message["reactions"]
+        apply_text_change(session, post, message["text"], message["edit_date"], now)
+    channel.last_recheck_at = now
+    session.flush()
+    return len(posts)
 
 
 def _channel_ids(session: Session, *conditions: Any) -> list[int]:
@@ -311,7 +371,8 @@ async def run_tick(
 ) -> TickResult:
     """One worker pass: resolve every 'new' channel, a history batch for every 'backfill'
     channel (including just resolved ones), then a poll of every 'active' channel that is due
-    (`force_poll` ignores the interval).
+    (`force_poll` ignores the interval), then a re-check of recent posts of every 'active'
+    channel whose `last_recheck_at` is empty or older than `recheck_interval_hours`.
 
     The active Telegram account is read from the database on every tick, so a change in the
     admin applies on the next tick. Checked in order (the collector factory is not called until
@@ -359,10 +420,16 @@ async def run_tick(
                 else [or_(Channel.last_polled_at.is_(None), Channel.last_polled_at <= due)]
             ),
         )
-        if not new_ids and not backfill_ids and not poll_ids:
+        recheck_due = now - recheck_interval(session)
+        recheck_ids = _channel_ids(
+            session,
+            Channel.status == "active",
+            or_(Channel.last_recheck_at.is_(None), Channel.last_recheck_at <= recheck_due),
+        )
+        if not new_ids and not backfill_ids and not poll_ids and not recheck_ids:
             return TickResult(0, 0, 0, 0)
 
-        resolved = backfilled = polled = errors = 0
+        resolved = backfilled = polled = errors = rechecked = 0
         telegram = "ok"
         try:
             async with collector_factory(params, lambda: request_pause(session)) as collector:
@@ -425,6 +492,23 @@ async def run_tick(
                         session.rollback()
                         errors += 1
                         log.exception("poll failed for %s", label)
+
+                for channel_id in recheck_ids:
+                    channel = session.get(Channel, channel_id)
+                    if channel is None or channel.status != "active":
+                        continue
+                    label = _label(channel)
+                    try:
+                        asked = await recheck_step(session, collector, channel, now)
+                        session.commit()
+                        rechecked += asked
+                        log.info("recheck %s: %s posts", label, asked)
+                    except FloodWaitTooLong:
+                        raise
+                    except Exception:
+                        session.rollback()
+                        errors += 1
+                        log.exception("recheck failed for %s", label)
         except TelegramNotAuthorized:
             telegram = "not_authorized"
             _mark_account_error(session, account_id, ERROR_NOT_AUTHORIZED)
@@ -438,4 +522,4 @@ async def run_tick(
             log.warning(
                 "Telegram FloodWait of %s s: no requests until %s", exc.seconds, until.isoformat()
             )
-    return TickResult(resolved, backfilled, polled, errors, telegram)
+    return TickResult(resolved, backfilled, polled, errors, telegram, rechecked)

@@ -14,6 +14,7 @@ from core.forecasts import (
     due,
     forecast_status,
     local_today,
+    recompute_probabilities,
     same_forecast,
     set_outcome,
     smoothed,
@@ -77,6 +78,31 @@ def rated_channel(db, tg_id, outcomes, is_current=True):
         post, extraction = make_extraction(db, channel, i + 1, is_current=is_current)
         add_forecast(db, post, extraction, "c1", outcome=outcome, probability=probability)
     return channel
+
+
+def test_recompute_probabilities(db):
+    channel = make_channel(db, 900)
+    post, current = make_extraction(db, channel, 1)
+    _, old = make_extraction(db, channel, 2, is_current=False)
+    a = add_forecast(db, post, current, "c1", confidence_level=3, probability=0.5)
+    b = add_forecast(db, post, current, "c2", confidence_level=6, probability=0.9)
+    c = add_forecast(db, post, current, "c3", confidence_level=9, probability=0.4)
+    d = add_forecast(db, post, current, "c4", confidence_level=None, probability=0.4)
+    e = add_forecast(db, post, old, "c1", confidence_level=3, probability=0.5, outcome="yes")
+    scale = [
+        {"level": 3, "hedges": [], "probability": 0.55},
+        {"level": 6, "hedges": [], "probability": 0.5},
+    ]
+    assert recompute_probabilities(db, scale) == 5
+    for row in (a, b, c, d, e):
+        db.refresh(row)
+    assert (a.probability, b.probability) == (0.55, 0.5)
+    assert c.probability is None and d.probability is None  # level outside the scale / empty
+    assert e.probability == 0.55  # a forecast of a replaced extraction with an outcome
+    assert recompute_probabilities(db, scale) == 0  # repeat changes nothing
+    assert recompute_probabilities(db, []) == 3
+    db.refresh(a)
+    assert a.probability is None
 
 
 # --- pure functions ---
@@ -285,7 +311,7 @@ def test_channel_ratings_brier_and_hit_share(db):
     assert rating.username == channel.username
     assert rating.n == 4
     assert rating.brier == pytest.approx((0.01 + 0.81 + 0.25 + 0.01) / 4)
-    assert rating.hit_share == 0.5
+    assert rating.hit_share == pytest.approx(2 / 3)  # 0.9/yes, 0.1/no hit; 0.9/no miss; 0.5 skipped
     assert rating.shown is False
     assert rating.smoothed is None
 
@@ -303,10 +329,11 @@ def test_channel_ratings_threshold_n(db):
 
 def test_channel_ratings_smoothing_to_mean_of_channels(db):
     # Channel A: 10 forecasts, Brier 0.01; channel B: 20 forecasts, Brier 0.25; C: n = 1.
+    # B_mean is over all 31 pairs, not over the three channel Briers.
     a = rated_channel(db, 1, [("yes", 0.9)] * 10)
     b = rated_channel(db, 2, [("yes", 0.5)] * 20)
     c = rated_channel(db, 3, [("no", 1.0)])  # Brier 1.0, counts in the mean (n >= 1)
-    mean = (0.01 + 0.25 + 1.0) / 3
+    mean = (10 * 0.01 + 20 * 0.25 + 1.0) / 31
     ratings = {r.channel_id: r for r in channel_ratings(db)}
     assert ratings[a.id].smoothed == pytest.approx((10 * 0.01 + 10 * mean) / 20)
     assert ratings[b.id].smoothed == pytest.approx((20 * 0.25 + 10 * mean) / 30)
@@ -337,7 +364,9 @@ def test_channel_ratings_without_probability(db):
     assert rating.channel_id == channel.id
     assert rating.n == 1  # only the forecast with probability enters Brier
     assert rating.brier == pytest.approx(0.04)
-    assert rating.hit_share == pytest.approx(2 / 3)  # yes / (yes + no) over all of them
+    assert rating.hit_share == pytest.approx(
+        2 / 3
+    )  # NULL probability counts as > 0.5: yes hit, no miss
 
 
 def test_channel_ratings_no_probabilities_at_all(db):
@@ -348,6 +377,49 @@ def test_channel_ratings_no_probabilities_at_all(db):
     assert rating.smoothed is None
     assert rating.hit_share == 0.5
     assert rating.shown is False
+
+
+def test_hit_share_unlikely_forecast_that_did_not_happen_is_correct(db):
+    rated_channel(db, 1, [("no", 0.2)])
+    (rating,) = channel_ratings(db)
+    assert rating.hit_share == 1.0
+
+
+def test_hit_share_unlikely_forecast_that_happened_is_a_miss(db):
+    rated_channel(db, 1, [("yes", 0.2), ("yes", 0.8)])
+    (rating,) = channel_ratings(db)
+    assert rating.hit_share == 0.5
+
+
+def test_hit_share_half_probability_not_counted(db):
+    rated_channel(db, 1, [("yes", 0.5), ("no", 0.5), ("yes", 0.9)])
+    (rating,) = channel_ratings(db)
+    assert rating.hit_share == 1.0  # only the 0.9 forecast is counted
+    assert rating.n == 3  # but all three still enter Brier
+
+
+def test_hit_share_none_when_only_half_probabilities(db):
+    rated_channel(db, 1, [("yes", 0.5), ("no", 0.5)])
+    (rating,) = channel_ratings(db)
+    assert rating.hit_share is None
+    assert rating.n == 2
+
+
+def test_hit_share_null_probability_yes_is_correct_no_is_a_miss(db):
+    rated_channel(db, 1, [("yes", None)])
+    rated_channel(db, 2, [("no", None)])
+    ratings = {r.channel_id: r.hit_share for r in channel_ratings(db)}
+    assert sorted(ratings.values()) == [0.0, 1.0]
+
+
+def test_b_mean_weights_channels_by_forecasts(db):
+    # 1 forecast with Brier 1.0 against 100 with Brier 0.0: mean over pairs is 1/101.
+    small = rated_channel(db, 1, [("no", 1.0)])
+    big = rated_channel(db, 2, [("yes", 1.0)] * 100)
+    ratings = {r.channel_id: r for r in channel_ratings(db)}
+    mean = 1 / 101
+    assert ratings[big.id].smoothed == pytest.approx((100 * 0.0 + 10 * mean) / 110)
+    assert ratings[small.id].smoothed is None  # n < MIN_RATED
 
 
 def test_channel_ratings_count_outcomes_of_non_current_extractions(db):

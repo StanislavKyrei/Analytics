@@ -2,8 +2,9 @@
 
 A post waits for a digest until it is marked with `posts.digest_id` (P3-fixes, "Отбор постов
 в сводку"); the date of publication does not matter, so a post collected late still gets into
-the next digest. `collect_input` returns a JSON-compatible dict and the ids of all selected
-posts; the caller serialises the dict into the user message of the LLM call.
+the next digest. `collect_input` returns a JSON-compatible dict, the ids of the posts that go
+to the model and the number of selected posts left for the next digest (cut by `MAX_POSTS`);
+the caller serialises the dict into the user message of the LLM call.
 """
 
 from __future__ import annotations
@@ -23,6 +24,8 @@ logger = logging.getLogger(__name__)
 MAX_POSTS = 400
 # A post collected earlier than this before the digest is not waiting any more.
 MAX_AGE = timedelta(hours=72)
+# How far back `expired_without_digest` looks for posts that left the window without a digest.
+EXPIRED_WINDOW = timedelta(days=7)
 # The displayed period of the very first digest.
 DEFAULT_PERIOD = timedelta(hours=24)
 
@@ -75,20 +78,50 @@ def period_for(session: Session, now: datetime) -> tuple[datetime, datetime]:
     return (last if last is not None else now - DEFAULT_PERIOD), now
 
 
+def expired_without_digest(session: Session, now: datetime) -> int:
+    """Number of posts that left the `MAX_AGE` window without a digest in the last `EXPIRED_WINDOW`.
+
+    The posts that `collect_input` would have taken (status `done`, `is_backfill = false`, a
+    current extraction without `skip`, `digest_id IS NULL`, `deleted_at IS NULL`,
+    `origin_post_id IS NULL` - own posts only, repeats never wait) whose
+    `created_at + MAX_AGE` falls into `[now - EXPIRED_WINDOW, now)`.
+    """
+    skipped = func.coalesce(Extraction.data["skip"].astext, "false") == "true"
+    query = (
+        select(func.count(Post.id))
+        .join(Extraction, (Extraction.post_id == Post.id) & Extraction.is_current)
+        .where(
+            Post.status == "done",
+            ~skipped,
+            Post.is_backfill.is_(False),
+            Post.digest_id.is_(None),
+            Post.deleted_at.is_(None),
+            Post.origin_post_id.is_(None),
+            Post.created_at >= now - EXPIRED_WINDOW - MAX_AGE,
+            Post.created_at < now - MAX_AGE,
+        )
+    )
+    return session.scalar(query) or 0
+
+
 def collect_input(
     session: Session,
     now: datetime,
     *,
     digest: Digest | None = None,
-) -> tuple[dict[str, Any], list[int]]:
-    """Collect the digest input; returns (data for the model, ids of all selected posts).
+) -> tuple[dict[str, Any], list[int], int]:
+    """Collect the digest input; returns (data for the model, ids of the posts sent, left count).
 
     Without `digest`: the waiting posts - status `done`, `is_backfill = false`, a current
-    extraction without `skip`, `digest_id IS NULL`, `created_at >= now - MAX_AGE`. The date of
+    extraction without `skip`, `digest_id IS NULL`, `deleted_at IS NULL` (not deleted in
+    Telegram), `origin_post_id IS NULL` (own posts only: a repeat of a post that is in the
+    base never goes to a digest), `created_at >= now - MAX_AGE`. The date of
     publication does not take part. With `digest` (a trial run): the posts marked with
     `digest.id`, and `previous_stories` come from the digest before it.
-    The data holds at most `MAX_POSTS` newest posts (a warning is logged when some are cut
-    off), ordered by date ascending; the ids cover all selected posts, cut ones included.
+    The data holds at most `MAX_POSTS` newest posts, ordered by date ascending; the ids cover
+    exactly these posts (the caller marks only them with `digest_id`). The older posts that did
+    not fit stay unmarked and wait for the next digest; their number is the third value
+    (a warning is logged when it is above 0).
     """
     skipped = func.coalesce(Extraction.data["skip"].astext, "false") == "true"
     base = (
@@ -100,6 +133,8 @@ def collect_input(
         base = base.where(
             Post.is_backfill.is_(False),
             Post.digest_id.is_(None),
+            Post.deleted_at.is_(None),
+            Post.origin_post_id.is_(None),
             Post.created_at >= now - MAX_AGE,
         )
         period_from, period_to = period_for(session, now)
@@ -109,11 +144,15 @@ def collect_input(
         period_from, period_to = digest.period_from, digest.period_to
         previous_before = digest.created_at
 
-    selected_ids = list(session.scalars(base.with_only_columns(Post.id).order_by(Post.id)))
+    total = session.scalar(base.with_only_columns(func.count(Post.id))) or 0
     rows = session.execute(base.order_by(Post.date.desc(), Post.id.desc()).limit(MAX_POSTS)).all()
-    if len(selected_ids) > MAX_POSTS:
+    sent_ids = sorted(post.id for post, _ in rows)
+    left = total - len(rows)
+    if left > 0:
         logger.warning(
-            "digest input cut to the newest %d posts of %d", MAX_POSTS, len(selected_ids)
+            "digest input cut to the newest %d posts, %d left for the next digest",
+            len(rows),
+            left,
         )
     rows.reverse()
 
@@ -133,6 +172,10 @@ def collect_input(
         events = _events(data)
         if events:
             item["events"] = events
+        # A forward from a channel outside the base (a forward of a known post is a repeat and
+        # never gets here); the key is absent for the other posts.
+        if post.fwd_from_chat_id is not None and post.origin_post_id is None:
+            item["forwarded"] = True
         posts.append(item)
 
     channels = {}
@@ -149,4 +192,4 @@ def collect_input(
         "posts": posts,
         "previous_stories": _previous_stories(session, previous_before),
     }
-    return data, selected_ids
+    return data, sent_ids, left

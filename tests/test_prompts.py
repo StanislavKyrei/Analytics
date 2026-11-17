@@ -21,6 +21,7 @@ from core.prompts import (
     sync_prompt_files,
     sync_prompts_at_startup,
 )
+from core.questions.link import parse_links
 from core.topics import DEFAULT_TOPICS, topic_codes
 
 
@@ -364,6 +365,7 @@ def test_v2_files_load_inactive_next_to_active_v1(db, tmp_path):
     expected = [(kind, 2) for kind in _V2_KINDS] + [
         ("theses", 1),
         ("forecast_link", 1),
+        ("forecast_link", 2),
         ("extraction", 3),
         ("digest", 3),
         ("digest", 4),
@@ -621,3 +623,82 @@ def test_forecast_link_v1_becomes_active_by_itself_on_any_database(db, tmp_path)
     assert inserted == [("forecast_link", 1)]
     assert _versions(db, "forecast_link") == [(1, True)]
     assert active_prompt(db, "forecast_link").text == _forecast_link_v1_text()
+
+
+def _forecast_link_v2_text() -> str:
+    return (DEFAULT_PROMPTS_DIR / "forecast_link_v2.md").read_text(encoding="utf-8")
+
+
+def test_forecast_link_v2_file_text():
+    v1 = _forecast_link_v1_text()
+    text = _forecast_link_v2_text()
+
+    assert "JSON" in text and "Верни только JSON" in text
+    assert "данные из чужих каналов" in text and "condition" in text.split("## Что в запросе")[0]
+    request = text.split("## Что в запросе")[1].split("## Вопрос")[0]
+    for name in ("condition", "condition_candidates"):
+        assert name in request
+    # The condition rules: own candidates only, same polarity only, otherwise a new question.
+    condition = text.split("## Условие прогноза")[1].split("## Связи нового вопроса")[0]
+    for part in ("condition.match", "condition_candidates", "condition.new", "обратное условие"):
+        assert part in condition
+    # The relations rules: kinds, no `cause`.
+    relations = text.split("## Связи нового вопроса")[1].split("## Формат ответа")[0]
+    for part in ("relations", "implies", "excludes", "refines", "Других видов нет"):
+        assert part in relations
+    answer = text.split("## Формат ответа")[1]
+    for name in ("links", "match", "polarity", "new", "relations", "condition"):
+        assert name in answer
+    # v2 is v1 plus additions: v1 sections stay as they are.
+    v2_lines = set(text.splitlines())
+    changed = [ln for ln in v1.splitlines() if ln not in v2_lines]
+    assert all(
+        ln.startswith(("Тексты прогнозов", '{"links"', "Пример")) or "links" in ln for ln in changed
+    )
+
+
+def test_forecast_link_v2_example_is_valid_answer_shape():
+    section = _forecast_link_v2_text().split("Пример (формат")[1]
+    line = next(ln for ln in section.splitlines() if ln.startswith('{"links"'))
+    data = json.loads(line)
+    candidate = {"question_id": 0, "text": "", "criterion": None, "deadline": None}
+    link_input = {
+        "forecasts": [
+            {"forecast_id": 21, "candidates": [{**candidate, "question_id": 5}]},
+            {
+                "forecast_id": 22,
+                "candidates": [{**candidate, "question_id": 7}],
+                "condition": "условие",
+                "condition_candidates": [{**candidate, "question_id": 8}],
+            },
+            {
+                "forecast_id": 23,
+                "candidates": [],
+                "condition": "условие",
+                "condition_candidates": [{**candidate, "question_id": 9}],
+            },
+        ]
+    }
+
+    first, second, third = parse_links(data, link_input)
+
+    # Every part of the example is accepted by the parser as it is.
+    assert (first.match, first.polarity, first.condition) == (5, "opposite", None)
+    assert second.new.relations[0] == (7, "refines")
+    assert second.condition.match == 8 and second.condition.new is None
+    assert third.condition.match is None and third.condition.new.relations[0] == (9, "excludes")
+
+
+def test_forecast_link_v2_loads_inactive_next_to_active_v1(db, tmp_path):
+    (tmp_path / "forecast_link_v1.md").write_bytes(
+        (DEFAULT_PROMPTS_DIR / "forecast_link_v1.md").read_bytes()
+    )
+    sync_prompt_files(db, tmp_path)
+    assert _versions(db, "forecast_link") == [(1, True)]
+
+    inserted = sync_prompt_files(db, DEFAULT_PROMPTS_DIR)
+
+    assert ("forecast_link", 2) in inserted
+    assert _versions(db, "forecast_link") == [(1, True), (2, False)]
+    assert active_prompt(db, "forecast_link").version == 1
+    assert _prompt_version(db, "forecast_link", 2).text == _forecast_link_v2_text()

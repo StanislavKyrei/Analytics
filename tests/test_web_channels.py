@@ -1630,3 +1630,60 @@ def test_review_shows_titles_from_settings_and_code_for_unknown(client, db):
     html = client.get(f"/channels/{ch.id}").text
 
     assert "ИИ и технологии, old_code" in html
+
+
+# --- consistency of forecasts ---
+
+
+def consistent_block(html: str) -> str:
+    start = html.index('id="channel-consistency"')
+    return html[start : html.index("</aside>", start)]
+
+
+def test_channel_page_consistency_empty_without_questions(client, db):
+    ch = make_channel(db, 1)
+    make_post(db, ch, 1)
+    block = consistent_block(client.get(f"/channels/{ch.id}").text)
+    assert "Связность прогнозов" in block and "Противоречий не найдено" in block
+    assert "/questions/" not in block
+
+
+def test_channel_page_consistency_lists_contradictions_with_links(client, db):
+    from core.questions.graph import add_edge, confirm_edge
+    from core.questions.store import create_question, link_forecast
+
+    ch = make_channel(db, 1)
+    questions = [
+        create_question(db, "Нефть выше 100 <b>долларов</b>"),
+        create_question(db, "Нефть ниже 60"),
+    ]
+    confirm_edge(db, add_edge(db, questions[0].id, questions[1].id, "excludes"))
+    for n, (question, probability) in enumerate(zip(questions, (0.7, 0.6), strict=True), start=1):
+        post = make_post(db, ch, n)
+        snapshot = db.get(PromptSnapshot, "web-snap") or PromptSnapshot(hash="web-snap", text="p")
+        db.add(snapshot)
+        db.flush()
+        extraction = Extraction(
+            post_id=post.id, snapshot_hash="web-snap", model="m", data={}, is_current=True
+        )
+        db.add(extraction)
+        db.flush()
+        forecast = Forecast(
+            post_id=post.id,
+            extraction_id=extraction.id,
+            claim_local_id="c1",
+            text="прогноз",
+            probability=probability,
+        )
+        db.add(forecast)
+        db.flush()
+        link_forecast(db, forecast, question, "same")
+    db.commit()
+
+    block = consistent_block(client.get(f"/channels/{ch.id}").text)
+
+    assert "Противоречий не найдено" not in block
+    assert f'href="/questions/{questions[0].id}"' in block
+    assert f'href="/questions/{questions[1].id}"' in block
+    assert "&lt;b&gt;долларов&lt;/b&gt;" in block  # question text is escaped
+    assert "70% + 60% = 130%" in block

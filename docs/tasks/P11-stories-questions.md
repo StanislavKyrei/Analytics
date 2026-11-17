@@ -300,14 +300,14 @@
 Результат: рёбра условий и причин из постов, предложенные логические рёбра с подтверждением, следствия исходов, связность автора, страница графа.
 Проверка пункта: все тесты и линтер.
 
-- [ ] 3.1 Миграция 0023, модели, статусы рёбер
+- [x] 3.1 Миграция 0023, модели, статусы рёбер
   Файлы: `core/db/migrations/versions/0023_question_edges.py`, `core/db/models.py` (`QuestionEdge`, `QUESTION_EDGE_KINDS`, `QUESTION_EDGE_STATUSES`, `Forecast.condition_void`), `web/templating.py` (`STATUS_TONES`: `suggested`, `confirmed`, `rejected` — один тон на имя во всех таблицах), `core/questions/store.py` (`set_question_outcome` пропускает `condition_void`), `core/forecasts.py` (`carry_outcomes` переносит `condition_void`), `tests/test_models.py`, `tests/test_questions_store.py`, `tests/test_forecasts.py`.
   Образец: 1.2; `0015_draft_publishing.py` (статусы).
   Рецепт: 1, 2.
   Читать: «Миграции».
   Готово, когда: тесты CHECK/уникальных индексов (повтор логического ребра и авторского ребра того же поста → конфликт), отката до 0022, `test_every_status_has_a_tone`, пропуска `condition_void` — зелёные.
   Документация: `core/db/CLAUDE.md`, «Миграции», ARCHITECTURE — описание статусов рёбер в абзаце «Вопросы».
-- [ ] 3.2 Граф: рёбра, цикл, окрестность, причины
+- [x] 3.2 Граф: рёбра, цикл, окрестность, причины
   Файлы: `core/questions/graph.py` (`add_edge`, `confirm_edge`, `reject_edge`, `implies_cycle`, `neighborhood(session, question_id, depth=2)`, `cause_edges(session, post_ids)`), `tests/test_questions_graph.py`.
   Что сделать: «Граф» из «Общих решений»; рекурсивные CTE через `text()` или `cte(recursive=True)`.
   Образец: образца нет (рекурсивных запросов в проекте нет); приём сессии и тестов — `tests/test_questions_store.py`.
@@ -315,7 +315,7 @@
   Читать: нет.
   Готово, когда: тесты — цикл `implies` A→B→C→A при подтверждении → `ValueError`, без цикла — `confirmed`; окрестность глубины 2 без `rejected`; `because` между двумя прогнозами с вопросами даёт одно `cause`-ребро, повтор — без дубля; без вопроса — нет ребра — зелёные.
   Документация: `core/questions/CLAUDE.md`.
-- [ ] 3.3 `forecast_link_v2`: условия и связи
+- [x] 3.3 `forecast_link_v2`: условия и связи
   Файлы: `prompts/forecast_link_v2.md`, `core/questions/link.py`, `tests/test_questions_link.py`.
   Что сделать: вход и ответ `v2` из «Вопросы»; условие → `condition`-ребро `confirmed` с каналом и постом; `relations` нового вопроса → `suggested` (кандидаты только этого прогноза, вид не из `implies|excludes|refines` — отброс); после пачки — `cause_edges` для постов пачки. Ответ `v1` по-прежнему принимается.
   Образец: 2.5.
@@ -323,7 +323,7 @@
   Читать: нет.
   Готово, когда: тесты — условие сопоставлено с кандидатом и создано новым; чужой `question_id` в `relations` и вид `cause` отброшены; ответ `v1` без новых полей проходит; `forecast_link_v2` загружается неактивной при активной `v1` — зелёные.
   Документация: `prompts/CLAUDE.md`, `core/questions/CLAUDE.md`.
-- [ ] 3.4 Следствия исходов
+- [x] 3.4 Следствия исходов
   Файлы: `core/questions/graph.py` (`consequences(session, question)`, `apply_condition_void(session, forecast)`), `web/routes/questions.py` (блок «Следствия» на `/questions/{id}`, `POST /questions/{id}/consequence` — исход связанного вопроса; `POST /forecasts/{fid}/condition-void`), шаблон, `tests/test_questions_graph.py`, `tests/test_web_questions.py`.
   Что сделать: правила «Следствия» из «Граф»; применение по одному.
   Образец: 2.9.
@@ -331,7 +331,7 @@
   Читать: нет.
   Готово, когда: тесты — `implies` yes→yes и no→no в обратную сторону, `excludes` yes→no в обе стороны, неподтверждённые рёбра не дают следствий, несбывшееся условие предлагает `void` только прогнозам канала ребра, применённое не предлагается снова — зелёные.
   Документация: ARCHITECTURE абзац «Вопросы».
-- [ ] 3.5 Страница предложенных рёбер
+- [x] 3.5 Страница предложенных рёбер
   Файлы: `web/routes/questions.py` (`/questions/edges`, `POST /questions/edges/{id}/confirm|reject`, `POST /questions/edges` — ручное добавление: `from_id`, `to_id`, `kind`), шаблон, `tests/test_web_questions.py`, `tests/test_web_ui.py`.
   Что сделать: список `suggested` (по 50) с текстами вопросов, кнопки; ручное ребро — сразу `confirmed` для логических видов (проверка цикла для `implies`); цикл → 400, откат.
   Образец: 2.9.
@@ -339,7 +339,7 @@
   Читать: нет.
   Готово, когда: тесты подтверждения, отклонения, ручного добавления, цикла (400, ребро не изменилось) — зелёные.
   Документация: `web/CLAUDE.md`.
-- [ ] 3.6 Страница графа вопроса
+- [x] 3.6 Страница графа вопроса
   Файлы: `web/routes/questions.py` (`/questions/{id}/graph`), `web/templates/question_graph.html`, `tests/test_web_questions.py`, `tests/test_web_ui.py`, `tests/test_metric_aggregate.py` (если страж форматтеров перечисляет шаблоны — добавить новый).
   Что сделать: ECharts `series.type = graph` через `window.gaChart`; узлы — вопросы окрестности, размер — число каналов; цвет ребра по виду, `suggested` — пунктир; данные — `tojson`, тексты в `formatter` — `echarts.format.encodeHTML`; без JS — таблица рёбер. `echarts.min.js` не читать.
   Образец: график в `web/templates/channel.html`.
@@ -347,7 +347,7 @@
   Читать: нет.
   Готово, когда: тесты (страница рендерится, данные графа в `tojson`, нет `style="`) — зелёные.
   Документация: `web/CLAUDE.md` (графики).
-- [ ] 3.7 Связность автора на странице канала
+- [x] 3.7 Связность автора на странице канала
   Файлы: `core/questions/graph.py` (`author_consistency(session, channel_id)`), `web/routes/channels.py` (контекст страницы), шаблон канала, `tests/test_questions_graph.py`, `tests/test_web_channels.py`.
   Что сделать: правила «Связность автора»; блок «Связность прогнозов» со ссылками на вопросы; пусто — «Противоречий не найдено».
   Образец: `rating_context` в `web/routes/channels.py`.
@@ -355,7 +355,7 @@
   Читать: нет.
   Готово, когда: тесты порогов (`excludes` 0.7 + 0.6 → есть, 0.6 + 0.6 → нет; `implies` 0.8 vs 0.5 → есть, 0.6 vs 0.5 → нет; `opposite` учтена; повторы не учитываются) — зелёные.
   Документация: `core/questions/CLAUDE.md`.
-- [ ] 3.8 Проверка пункта и СТОП
+- [x] 3.8 (исполнительная часть выполнена; проверка вживую — за автором, переносится в CHECKLIST) Проверка пункта и СТОП
   Что сделать (исполнитель): все тесты, линтер, `test_docs.py`; сверка рецептов 1, 2, 4, 6.
   **СТОП — автору:** 1) пересобрать; 2) активировать `forecast_link_v2` на `/prompts` (если `v1` устраивает по пункту 2); 3) через несколько тиков — `/questions/edges`: подтвердить или отклонить 5–10 рёбер; 4) открыть граф 2–3 вопросов; 5) поставить исход вопросу с подтверждёнными рёбрами и проверить «Следствия»; 6) страница 2–3 каналов — блок связности.
   Готово, когда: автор подтвердил или записал замечания.

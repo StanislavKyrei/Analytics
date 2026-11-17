@@ -570,3 +570,19 @@ def test_channel_page_chart_data_is_only_inside_tojson(client, db: Session):
     assert page.status_code == 200
     assert "<img src=x" not in page.text and "<b>x</b>" not in page.text
     assert "\\u003cb\\u003ex\\u003c/b\\u003e" in page.text
+
+
+def test_question_graph_formatter_encodes_database_text():
+    """Tooltips of the question graph: texts of questions come from posts, so every use of
+    `p.data.<field>` inside the formatter goes through `encodeHTML(String(...))`."""
+    import re
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent.parent / "web" / "templates" / "question_graph.html"
+    source = path.read_text(encoding="utf-8")
+    assert "formatter" in source
+    tooltip = source[source.index("tooltip:") : source.index("series:")]
+    uses = re.findall(r".{0,40}\bp\.data\.\w+", tooltip)
+    assert uses
+    for use in uses:
+        assert re.search(r"encodeHTML\(String\(p\.data\.\w+$", use), use

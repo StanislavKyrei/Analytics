@@ -85,10 +85,12 @@ def _own_visible(stmt):
     )
 
 
-def question_stats(session: Session, question_ids: list[int]) -> dict[int, QuestionStats]:
-    """Statistics of the given questions (one query); no positions - `EMPTY_STATS`."""
-    if not question_ids:
-        return {}
+def _positions(session: Session, *conditions) -> dict[tuple[int, int], tuple[str | None, float]]:
+    """Channel positions: (question id, channel id) -> (side code, adjusted p), one query.
+
+    `conditions` narrow the forecasts (they may use `Forecast`, `Post`, `Channel`); only linked
+    forecasts with a probability count, the latest one of a pair (by `posts.date`, then id) wins.
+    """
     stmt = _own_visible(
         select(
             Forecast.question_id,
@@ -101,14 +103,35 @@ def question_stats(session: Session, question_ids: list[int]) -> dict[int, Quest
         .join(Extraction, Extraction.id == Forecast.extraction_id)
         .join(Post, Post.id == Forecast.post_id)
         .join(Channel, Channel.id == Post.channel_id)
-        .where(Forecast.question_id.in_(question_ids), Forecast.probability.is_not(None))
+        .where(Forecast.question_id.is_not(None), Forecast.probability.is_not(None), *conditions)
     ).order_by(Post.date.desc(), Forecast.id.desc())
-    # (question, channel) -> (side code, adjusted p); the first row of a pair is the latest one.
     positions: dict[tuple[int, int], tuple[str | None, float]] = {}
     for question_id, channel_id, side_code, probability, polarity in session.execute(stmt):
         value = adjusted(probability, polarity)
         if value is not None:
+            # The first row of a pair is the latest one.
             positions.setdefault((question_id, channel_id), (side_code, value))
+    return positions
+
+
+def channel_positions(session: Session, channel_id: int) -> dict[int, float]:
+    """Positions of one channel: question id -> adjusted probability of its latest forecast.
+
+    Merged questions are left out (their forecasts moved to the target).
+    """
+    positions = _positions(
+        session,
+        Post.channel_id == channel_id,
+        Forecast.question_id.in_(select(Question.id).where(Question.merged_into_id.is_(None))),
+    )
+    return {question_id: value for (question_id, _), (_, value) in positions.items()}
+
+
+def question_stats(session: Session, question_ids: list[int]) -> dict[int, QuestionStats]:
+    """Statistics of the given questions (one query); no positions - `EMPTY_STATS`."""
+    if not question_ids:
+        return {}
+    positions = _positions(session, Forecast.question_id.in_(question_ids))
     values: dict[int, list[float]] = defaultdict(list)
     by_side: dict[int, dict[str | None, list[float]]] = defaultdict(lambda: defaultdict(list))
     for (question_id, _channel_id), (side_code, value) in positions.items():

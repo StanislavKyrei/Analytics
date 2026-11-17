@@ -13,6 +13,8 @@ from core.db.models import (
     DRAFT_STATUSES,
     LLM_PROVIDER_KINDS,
     PROMPT_KINDS,
+    QUESTION_EDGE_KINDS,
+    QUESTION_EDGE_STATUSES,
     Channel,
     Digest,
     Draft,
@@ -31,6 +33,7 @@ from core.db.models import (
     Prompt,
     PromptSnapshot,
     Question,
+    QuestionEdge,
     Setting,
     Story,
     StoryPost,
@@ -2462,4 +2465,153 @@ def test_migration_0022_downgrades_to_0021_with_forecasts_and_prompts():
 
         command.upgrade(config, "head")
         assert "questions" in inspect(engine).get_table_names()
+        engine.dispose()
+
+
+def _edge(db, from_id, to_id, kind="implies", **kwargs) -> QuestionEdge:
+    row = QuestionEdge(from_id=from_id, to_id=to_id, kind=kind, **kwargs)
+    db.add(row)
+    db.flush()
+    return row
+
+
+def test_question_edge_defaults(db):
+    a, b = _question(db, "a"), _question(db, "b")
+    edge = _edge(db, a.id, b.id)
+    db.refresh(edge)
+    assert edge.status == "suggested"
+    assert edge.created_at.tzinfo is not None
+    assert edge.decided_at is None and edge.channel_id is None and edge.post_id is None
+
+
+def test_question_edge_kind_check(db):
+    a, b = _question(db, "a"), _question(db, "b")
+    assert QUESTION_EDGE_KINDS == ("condition", "cause", "implies", "excludes", "refines")
+    assert QUESTION_EDGE_STATUSES == ("suggested", "confirmed", "rejected")
+    for kind in QUESTION_EDGE_KINDS:
+        _edge(db, a.id, b.id, kind=kind)
+    with pytest.raises(IntegrityError, match="ck_question_edges_kind"):
+        _edge(db, a.id, b.id, kind="because")
+
+
+def test_question_edge_status_check(db):
+    a, b = _question(db, "a"), _question(db, "b")
+    for index, status in enumerate(QUESTION_EDGE_STATUSES):
+        _edge(db, a.id, b.id, kind=QUESTION_EDGE_KINDS[index], status=status)
+    with pytest.raises(IntegrityError, match="ck_question_edges_status"):
+        _edge(db, a.id, b.id, kind="refines", status="maybe")
+
+
+def test_question_edge_not_self(db):
+    a = _question(db, "a")
+    with pytest.raises(IntegrityError, match="ck_question_edges_not_self"):
+        _edge(db, a.id, a.id)
+
+
+def test_question_edge_logic_unique_without_post(db):
+    a, b = _question(db, "a"), _question(db, "b")
+    _edge(db, a.id, b.id, kind="implies")
+    _edge(db, b.id, a.id, kind="implies")  # other direction is another edge
+    _edge(db, a.id, b.id, kind="excludes")  # other kind is another edge
+    with pytest.raises(IntegrityError, match="uq_question_edges_logic"):
+        _edge(db, a.id, b.id, kind="implies")
+
+
+def test_question_edge_author_unique_per_post(db):
+    a, b = _question(db, "a"), _question(db, "b")
+    post = _post_in_db(db)
+    other = _post(db.get(Channel, post.channel_id), 2, "other")
+    db.add(other)
+    db.flush()
+    _edge(db, a.id, b.id, kind="condition", channel_id=post.channel_id, post_id=post.id)
+    # the same pair and kind from another post, and a logical edge of the pair, are allowed
+    _edge(db, a.id, b.id, kind="condition", channel_id=post.channel_id, post_id=other.id)
+    _edge(db, a.id, b.id, kind="condition")
+    with pytest.raises(IntegrityError, match="uq_question_edges_author"):
+        _edge(db, a.id, b.id, kind="condition", channel_id=post.channel_id, post_id=post.id)
+
+
+def test_question_edge_question_must_exist(db):
+    a = _question(db, "a")
+    with pytest.raises(IntegrityError):
+        _edge(db, a.id, 999999)
+
+
+def test_question_edge_indexes(db):
+    indexes = {i["name"]: i for i in inspect(db.get_bind()).get_indexes("question_edges")}
+    assert indexes["ix_question_edges_to_id"]["column_names"] == ["to_id"]
+    for name in ("uq_question_edges_author", "uq_question_edges_logic"):
+        assert indexes[name]["unique"]
+    definition = db.execute(
+        text("SELECT indexdef FROM pg_indexes WHERE indexname = 'uq_question_edges_logic'")
+    ).scalar()
+    assert "post_id IS NULL" in definition
+
+
+def test_forecast_condition_void_defaults_to_false(db):
+    extraction = _extraction(db, _post_in_db(db), _snapshot(db))
+    forecast = _forecast(db, extraction)
+    db.refresh(forecast)
+    assert forecast.condition_void is False
+
+
+def test_migration_0023_downgrades_to_0022_and_back():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "head")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            channel_id = conn.execute(
+                text("INSERT INTO channels (tg_id, username) VALUES (1, 'c') RETURNING id")
+            ).scalar()
+            post_id = conn.execute(
+                text(
+                    "INSERT INTO posts (channel_id, tg_msg_id, date, text) "
+                    "VALUES (:c, 1, now(), 't') RETURNING id"
+                ),
+                {"c": channel_id},
+            ).scalar()
+            conn.execute(text("INSERT INTO prompt_snapshots (hash, text) VALUES ('h', 'p')"))
+            extraction_id = conn.execute(
+                text(
+                    "INSERT INTO extractions (post_id, snapshot_hash, model, data) "
+                    "VALUES (:p, 'h', 'm', CAST('{}' AS jsonb)) RETURNING id"
+                ),
+                {"p": post_id},
+            ).scalar()
+            conn.execute(
+                text(
+                    "INSERT INTO forecasts (post_id, extraction_id, claim_local_id, text, "
+                    "condition_void) VALUES (:p, :e, 'c1', 'f', true)"
+                ),
+                {"p": post_id, "e": extraction_id},
+            )
+            ids = [
+                conn.execute(
+                    text("INSERT INTO questions (text) VALUES (:t) RETURNING id"), {"t": t}
+                ).scalar()
+                for t in ("a", "b")
+            ]
+            conn.execute(
+                text(
+                    "INSERT INTO question_edges (from_id, to_id, kind) VALUES (:a, :b, 'implies')"
+                ),
+                {"a": ids[0], "b": ids[1]},
+            )
+
+        command.downgrade(config, "0022")
+        inspector = inspect(engine)
+        assert "question_edges" not in inspector.get_table_names()
+        assert "condition_void" not in {c["name"] for c in inspector.get_columns("forecasts")}
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM forecasts")).scalar() == 1
+            assert conn.execute(text("SELECT count(*) FROM questions")).scalar() == 2
+
+        command.upgrade(config, "head")
+        inspector = inspect(engine)
+        assert "question_edges" in inspector.get_table_names()
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM question_edges")).scalar() == 0
+            void = conn.execute(text("SELECT condition_void FROM forecasts")).scalar()
+            assert void is False
         engine.dispose()

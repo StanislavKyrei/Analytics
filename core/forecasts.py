@@ -140,9 +140,10 @@ def carry_outcomes(session: Session, post_id: int, new_forecasts: Sequence[Forec
 
     Old forecasts of the post with an outcome or a question (from extractions other than the
     new ones) are matched with the new ones one to one, best match above the threshold first.
-    The outcome, `resolved_at`, `question_id` and `polarity` are moved: set on the new forecast
-    and cleared on the old one (no duplicates; a forecast with a question but no outcome moves
-    its question too). Flushes; the caller commits. Returns the number of moved forecasts.
+    The outcome, `resolved_at`, `question_id`, `polarity` and `condition_void` are moved: set on
+    the new forecast and cleared on the old one (no duplicates; a forecast with a question but no
+    outcome moves its question too). Flushes; the caller commits. Returns the number of moved
+    forecasts.
     """
     candidates = [f for f in new_forecasts if f.outcome is None and f.question_id is None]
     if not candidates:
@@ -178,6 +179,8 @@ def carry_outcomes(session: Session, post_id: int, new_forecasts: Sequence[Forec
         new_forecast.resolved_at = old_forecast.resolved_at
         new_forecast.question_id = old_forecast.question_id
         new_forecast.polarity = old_forecast.polarity
+        new_forecast.condition_void = old_forecast.condition_void
+        old_forecast.condition_void = False
         old_forecast.outcome = None
         old_forecast.resolved_at = None
         old_forecast.question_id = None  # CHECK: no question without polarity

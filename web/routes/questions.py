@@ -1,8 +1,11 @@
 """Questions section: the list of canonical questions with channel positions and the page of one
 question. The author sets the outcome of a question, re-links or detaches a forecast, merges two
-questions (`core/questions/store.py`); the route commits, an error rolls back and answers 400.
+questions (`core/questions/store.py`) and decides the graph edges the model suggested or adds a
+logical one by hand (`core/questions/graph.py`); the route commits, an error rolls back and
+answers 400.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from html import escape
@@ -11,11 +14,22 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
-from sqlalchemy import or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session, aliased
 
-from core.db.models import Channel, Extraction, Forecast, Post, Question
+from core.db.models import Channel, Extraction, Forecast, Post, Question, QuestionEdge
 from core.forecasts import forecast_status, local_today
+from core.questions.graph import (
+    LOGIC_KINDS,
+    Consequence,
+    add_edge,
+    apply_condition_void,
+    confirm_edge,
+    consequences,
+    neighborhood,
+    reject_edge,
+    void_offer,
+)
 from core.questions.stats import (
     EMPTY_STATS,
     QUESTION_STATUSES,
@@ -38,6 +52,15 @@ from web.templating import templates
 STATUS_LABELS = {"open": "ждёт срока", "due": "к проверке", "resolved": "проверен"}
 OUTCOME_LABELS = {"yes": "сбылся", "no": "не сбылся", "void": "аннулирован"}
 POLARITY_LABELS = {"same": "совпадает", "opposite": "противоположна"}
+EDGE_KIND_LABELS = {"implies": "влечёт", "excludes": "исключает", "refines": "уточняет"}
+GRAPH_KIND_LABELS = {
+    "condition": "условие для",
+    "cause": "причина для",
+    **EDGE_KIND_LABELS,
+}
+EDGE_STATUS_LABELS = {"suggested": "предложено", "confirmed": "подтверждено"}
+NODE_NAME_MAX = 40
+EDGES_PAGE_SIZE = 50
 CLEAR = "none"
 
 router = APIRouter()
@@ -114,6 +137,25 @@ def _positions(session: Session, question_id: int) -> list[PositionRow]:
     ]
 
 
+@dataclass(frozen=True)
+class ConsequenceRow:
+    """A suggested consequence for the page: the item and the channel label of a forecast."""
+
+    item: Consequence
+    channel_label: str | None
+
+
+def _consequence_rows(session: Session, question: Question) -> list[ConsequenceRow]:
+    rows = []
+    for item in consequences(session, question):
+        label = None
+        if item.forecast is not None:
+            channel = session.get(Channel, item.edge.channel_id)
+            label = _channel_label(channel) if channel else None
+        rows.append(ConsequenceRow(item=item, channel_label=label))
+    return rows
+
+
 def _page_url(status: str | None, sort: str, page: int) -> str:
     params: dict[str, str | int] = {}
     if status:
@@ -161,6 +203,111 @@ def questions_index(
     return templates.TemplateResponse(request, "questions.html", context)
 
 
+@dataclass(frozen=True)
+class EdgeRow:
+    """A suggested edge with the questions at both ends."""
+
+    edge: QuestionEdge
+    source: Question
+    target: Question
+
+
+def _edges_url(page: int) -> str:
+    return "/questions/edges" + (f"?page={page}" if page > 1 else "")
+
+
+@router.get("/questions/edges", response_class=HTMLResponse)
+def edges_page(
+    request: Request,
+    session: SessionDep,
+    page: Annotated[int, Query(ge=1, le=10_000)] = 1,
+):
+    """Suggested edges of the graph (by 50): the author confirms or rejects each one, or adds a
+    logical edge by hand. Read-only; the actions are the POST routes below."""
+    source, target = aliased(Question), aliased(Question)
+    stmt = (
+        select(QuestionEdge, source, target)
+        .join(source, source.id == QuestionEdge.from_id)
+        .join(target, target.id == QuestionEdge.to_id)
+        .where(QuestionEdge.status == "suggested")
+        .order_by(QuestionEdge.id.desc())
+        .limit(EDGES_PAGE_SIZE)
+        .offset((page - 1) * EDGES_PAGE_SIZE)
+    )
+    total = session.scalar(
+        select(func.count()).select_from(QuestionEdge).where(QuestionEdge.status == "suggested")
+    )
+    context = {
+        "rows": [EdgeRow(*row) for row in session.execute(stmt)],
+        "total": total or 0,
+        "page": page,
+        "kind_labels": EDGE_KIND_LABELS,
+        "logic_kinds": LOGIC_KINDS,
+        "prev_url": _edges_url(page - 1) if page > 1 else None,
+        "next_url": _edges_url(page + 1) if page * EDGES_PAGE_SIZE < (total or 0) else None,
+    }
+    return templates.TemplateResponse(request, "question_edges.html", context)
+
+
+def _decide_edge(
+    request: Request, session: Session, edge_id: int, page: int, decide: Callable
+) -> Response:
+    edge = session.get(QuestionEdge, edge_id)
+    if edge is None:
+        raise HTTPException(404, "Ребро не найдено")
+    try:
+        decide(session, edge)
+    except ValueError as e:
+        return _fail(request, session, str(e))
+    session.commit()
+    return _done(request, _edges_url(page))
+
+
+@router.post("/questions/edges/{edge_id:int}/confirm")
+def confirm_edge_route(
+    request: Request,
+    session: SessionDep,
+    edge_id: int,
+    page: Annotated[int, Form(ge=1, le=10_000)] = 1,
+):
+    """Confirm a suggested edge; a cycle of `implies` or an edge already decided -> 400."""
+    return _decide_edge(request, session, edge_id, page, confirm_edge)
+
+
+@router.post("/questions/edges/{edge_id:int}/reject")
+def reject_edge_route(
+    request: Request,
+    session: SessionDep,
+    edge_id: int,
+    page: Annotated[int, Form(ge=1, le=10_000)] = 1,
+):
+    """Reject a suggested edge (it is not suggested again); an edge already decided -> 400."""
+    return _decide_edge(request, session, edge_id, page, reject_edge)
+
+
+@router.post("/questions/edges")
+def add_manual_edge(
+    request: Request,
+    session: SessionDep,
+    from_id: Annotated[int, Form()],
+    to_id: Annotated[int, Form()],
+    kind: Annotated[str, Form()],
+):
+    """The author adds a logical edge: it is confirmed at once (an `implies` cycle -> 400). The
+    author's `condition` and `cause` edges come from posts, never by hand."""
+    if kind not in LOGIC_KINDS:
+        return _fail(request, session, "Вручную добавляются только виды: " + ", ".join(LOGIC_KINDS))
+    try:
+        edge = add_edge(session, from_id, to_id, kind)
+        if edge is None:
+            raise ValueError("Такое ребро уже есть")
+        confirm_edge(session, edge)
+    except ValueError as e:
+        return _fail(request, session, str(e))
+    session.commit()
+    return _done(request, "/questions/edges")
+
+
 @router.get("/questions/{question_id:int}", response_class=HTMLResponse)
 def question_page(request: Request, session: SessionDep, question_id: int):
     question = _get_question(session, question_id)
@@ -176,8 +323,59 @@ def question_page(request: Request, session: SessionDep, question_id: int):
         "status_labels": STATUS_LABELS,
         "outcome_labels": OUTCOME_LABELS,
         "polarity_labels": POLARITY_LABELS,
+        "consequences": _consequence_rows(session, question),
     }
     return templates.TemplateResponse(request, "question.html", context)
+
+
+def _node_name(text: str) -> str:
+    """Short label of a graph node; the full text goes to the tooltip."""
+    if len(text) <= NODE_NAME_MAX:
+        return text
+    return text[:NODE_NAME_MAX].rstrip() + "…"
+
+
+@router.get("/questions/{question_id:int}/graph", response_class=HTMLResponse)
+def question_graph(request: Request, session: SessionDep, question_id: int):
+    """Neighbourhood of the question (two steps, both directions, edges not `rejected`): an ECharts
+    graph for the eye and a table of edges for everything else. Read-only."""
+    question = _get_question(session, question_id)
+    context: dict = {"q": question, "merged_into": None, "nodes": [], "edges": [], "rows": []}
+    if question.merged_into_id:
+        context["merged_into"] = session.get(Question, question.merged_into_id)
+        return templates.TemplateResponse(request, "question_graph.html", context)
+    hood = neighborhood(session, question.id)
+    questions = {
+        q.id: q for q in session.scalars(select(Question).where(Question.id.in_(hood.depths)))
+    }
+    questions.setdefault(question.id, question)
+    stats = question_stats(session, list(questions))
+    edges = [e for e in hood.edges if e.from_id in questions and e.to_id in questions]
+    context["nodes"] = [
+        {
+            "name": str(q.id),
+            "text": q.text,
+            "short": _node_name(q.text),
+            "channels": stats.get(q.id, EMPTY_STATS).channels,
+            "depth": hood.depths.get(q.id, 0),
+            "url": f"/questions/{q.id}",
+        }
+        for q in questions.values()
+    ]
+    context["edges"] = [
+        {
+            "source": str(e.from_id),
+            "target": str(e.to_id),
+            "kind": e.kind,
+            "status": e.status,
+            "title": f"№{e.from_id} {GRAPH_KIND_LABELS.get(e.kind, e.kind)} №{e.to_id}",
+        }
+        for e in edges
+    ]
+    context["rows"] = [(e, questions[e.from_id], questions[e.to_id]) for e in edges]
+    context["kind_labels"] = GRAPH_KIND_LABELS
+    context["edge_status_labels"] = EDGE_STATUS_LABELS
+    return templates.TemplateResponse(request, "question_graph.html", context)
 
 
 @router.post("/questions/{question_id:int}/outcome")
@@ -195,6 +393,50 @@ def change_question_outcome(
         return _fail(request, session, str(e))
     session.commit()
     return _done(request, f"/questions/{question_id}")
+
+
+@router.post("/questions/{question_id:int}/consequence")
+def apply_consequence(
+    request: Request,
+    session: SessionDep,
+    question_id: int,
+    target_id: Annotated[int, Form()],
+    outcome: Annotated[str, Form()],
+):
+    """Apply one suggested consequence of this question's outcome to another question. The
+    suggestion is recomputed from the confirmed edges now; anything else -> 400."""
+    question = _get_question(session, question_id)
+    match = next(
+        (
+            c
+            for c in consequences(session, question)
+            if c.question is not None and c.question.id == target_id and c.outcome == outcome
+        ),
+        None,
+    )
+    if match is None or match.question is None:
+        return _fail(request, session, "Такого следствия нет: граф или исходы изменились")
+    try:
+        set_question_outcome(session, match.question, match.outcome)
+    except ValueError as e:
+        return _fail(request, session, str(e))
+    session.commit()
+    return _done(request, f"/questions/{question_id}")
+
+
+@router.post("/forecasts/{forecast_id}/condition-void")
+def condition_void(request: Request, session: SessionDep, forecast_id: int):
+    """Void a forecast whose condition failed, only while the suggestion still holds."""
+    forecast = _get_forecast(session, forecast_id)
+    offer = void_offer(session, forecast)
+    if offer is None:
+        return _fail(request, session, "Для прогноза нет предложения аннулировать его по условию")
+    try:
+        apply_condition_void(session, forecast)
+    except ValueError as e:
+        return _fail(request, session, str(e))
+    session.commit()
+    return _done(request, f"/questions/{offer.edge.from_id}")
 
 
 @router.post("/questions/{question_id:int}/merge")

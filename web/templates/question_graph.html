@@ -1,0 +1,106 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% block title %}Граф связей вопроса №{{ q.id }} — geo-analytics{% endblock %}
+{% block content %}
+{% call ui.page_header("Граф связей", sub="Вопрос №" ~ q.id, crumbs=[("Вопросы", "/questions"), ("Вопрос №" ~ q.id, "/questions/" ~ q.id)]) %}
+  <a class="button" href="/questions/{{ q.id }}">К вопросу</a>
+{% endcall %}
+
+{% if merged_into %}
+<section class="card">
+  <div class="card-body">
+    <p>Вопрос слит с другим: <a href="/questions/{{ merged_into.id }}/graph">№{{ merged_into.id }}. {{ merged_into.text }}</a>. Связи теперь у него.</p>
+  </div>
+</section>
+{% else %}
+<section class="card">
+  <div class="card-header"><h2>Окрестность вопроса</h2></div>
+  <div class="card-body">
+    <p class="text">{{ q.text }}</p>
+    <div id="graph-chart" class="chart" data-height="480"></div>
+    <p class="hint">Вопросы не дальше двух шагов от выбранного, в обе стороны; отклонённые связи не показаны. Размер узла — число каналов с позицией, жирная рамка — этот вопрос, бледные узлы — второй шаг. Стрелка идёт от первого вопроса ко второму. Цвет связи: условие — голубой, причина — акцентный, «влечёт» — зелёный, «исключает» — красный, «уточняет» — жёлтый; пунктир — связь только предложена, не подтверждена. Без графика то же самое — в таблице ниже.</p>
+  </div>
+</section>
+
+<section class="card">
+  <div class="card-header"><h2>Связи</h2></div>
+  <div class="card-body">
+  {% if rows %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Вопрос</th><th>Связь</th><th>Вопрос</th><th>Статус</th></tr>
+        </thead>
+        <tbody>
+        {% for edge, source, target in rows %}
+          <tr>
+            <td class="text"><a href="/questions/{{ source.id }}">№{{ source.id }}</a>. {{ source.text }}</td>
+            <td>{{ ui.badge(kind_labels.get(edge.kind, edge.kind), "info") }}</td>
+            <td class="text"><a href="/questions/{{ target.id }}">№{{ target.id }}</a>. {{ target.text }}</td>
+            <td>{{ ui.badge(edge_status_labels.get(edge.status, edge.status), status_tone(edge.status)) }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="hint">Предложенные связи решаются на странице «<a href="/questions/edges">Предложенные связи</a>».</p>
+  {% else %}
+    {{ ui.empty("Связей нет.") }}
+  {% endif %}
+  </div>
+</section>
+
+<script src="/static/echarts.min.js"></script>
+<script>
+  document.addEventListener("DOMContentLoaded", function () {
+    var nodes = {{ nodes|tojson }};
+    var edges = {{ edges|tojson }};
+    var centre = {{ q.id|string|tojson }};
+    var colors = {
+      condition: "var(--info)", cause: "var(--accent)", implies: "var(--ok)",
+      excludes: "var(--fail)", refines: "var(--warn)"
+    };
+    gaChart(document.getElementById("graph-chart"), {
+      tooltip: {
+        formatter: function (p) {
+          if (p.dataType === "edge") { return echarts.format.encodeHTML(String(p.data.title)); }
+          return echarts.format.encodeHTML(String(p.data.text)) + "<br>Каналов: " + echarts.format.encodeHTML(String(p.data.channels));
+        }
+      },
+      series: [{
+        type: "graph",
+        layout: "force",
+        roam: true,
+        draggable: true,
+        edgeSymbol: ["none", "arrow"],
+        edgeSymbolSize: 9,
+        force: { repulsion: 280, edgeLength: [90, 170] },
+        label: { show: true, position: "right", color: "var(--text)", formatter: function (p) { return p.data.short; } },
+        data: nodes.map(function (n) {
+          return {
+            name: n.name, text: n.text, short: n.short, channels: n.channels,
+            symbolSize: Math.min(60, 16 + 5 * n.channels),
+            itemStyle: {
+              opacity: n.depth >= 2 ? 0.55 : 1,
+              borderWidth: n.name === centre ? 4 : 0,
+              borderColor: "var(--text)"
+            }
+          };
+        }),
+        links: edges.map(function (e) {
+          return {
+            source: e.source, target: e.target, title: e.title,
+            lineStyle: {
+              color: colors[e.kind] || "var(--text-muted)",
+              type: e.status === "suggested" ? "dashed" : "solid",
+              width: 2,
+              curveness: 0.1
+            }
+          };
+        })
+      }]
+    });
+  });
+</script>
+{% endif %}
+{% endblock %}

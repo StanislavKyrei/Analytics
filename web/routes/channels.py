@@ -27,6 +27,7 @@ from core.llm_gateway.pricing import month_start
 from core.llm_gateway.stats import estimate_cost
 from core.metrics.aggregate import channel_charts
 from core.profile.profile import build_profile
+from core.questions.graph import author_consistency
 from core.topics import load_topics
 from web.deps import LlmDep, SessionDep
 from web.templating import status_label, templates
@@ -390,6 +391,12 @@ def rating_context(session: Session, channel: Channel) -> dict:
     return {"rating": row, "min_rated": MIN_RATED}
 
 
+def consistency_context(session: Session, channel: Channel) -> dict:
+    """Context of the "Связность прогнозов" block: contradictions of the channel's positions with
+    confirmed question edges (empty list without questions or edges)."""
+    return {"consistency": author_consistency(session, channel.id)}
+
+
 def retry_context(session: Session, channel: Channel, message: str | None = None) -> dict:
     """Context of the 'retry posts with error' block: how many posts of the channel failed."""
     count = session.scalar(
@@ -476,6 +483,7 @@ def channel_page(
     context.update(progress_context(session, channel))
     context.update(profile_context(session, channel))
     context.update(rating_context(session, channel))
+    context.update(consistency_context(session, channel))
     context.update(retry_context(session, channel))
     context["card"] = card_context(session, channel)
     context["charts"] = channel_charts(session, channel_id)

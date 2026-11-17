@@ -42,6 +42,8 @@ THESIS_STANCES = ("support", "oppose")
 EXTRACTION_REVIEWS = ("ok", "wrong")
 FORECAST_OUTCOMES = ("yes", "no", "void")
 FORECAST_POLARITIES = ("same", "opposite")
+QUESTION_EDGE_KINDS = ("condition", "cause", "implies", "excludes", "refines")
+QUESTION_EDGE_STATUSES = ("suggested", "confirmed", "rejected")
 METRIC_TYPES = ("number", "scale", "boolean", "choice", "text", "list")
 METRIC_STATUSES = ("draft", "active", "off")
 METRIC_RUN_STATUSES = ("pending", "running", "done", "stopped")
@@ -373,6 +375,8 @@ class Forecast(Base):
     question_id: Mapped[int | None] = mapped_column(ForeignKey("questions.id"))
     polarity: Mapped[str | None] = mapped_column(String)
     link_attempts: Mapped[int] = mapped_column(Integer, server_default="0")
+    # Voided because its condition did not come true: the question outcome skips the forecast.
+    condition_void: Mapped[bool] = mapped_column(Boolean, server_default=false())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -404,6 +408,48 @@ class Question(Base):
         ForeignKey("questions.id", ondelete="SET NULL")
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class QuestionEdge(Base):
+    """A directed edge between two questions: author's (from a post) or logical (suggested)."""
+
+    __tablename__ = "question_edges"
+    __table_args__ = (
+        CheckConstraint(_in_list("kind", QUESTION_EDGE_KINDS), name="ck_question_edges_kind"),
+        CheckConstraint(
+            _in_list("status", QUESTION_EDGE_STATUSES), name="ck_question_edges_status"
+        ),
+        CheckConstraint("from_id <> to_id", name="ck_question_edges_not_self"),
+        Index(
+            "uq_question_edges_author",
+            "from_id",
+            "to_id",
+            "kind",
+            "post_id",
+            unique=True,
+            postgresql_where=text("post_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_question_edges_logic",
+            "from_id",
+            "to_id",
+            "kind",
+            unique=True,
+            postgresql_where=text("post_id IS NULL"),
+        ),
+        Index("ix_question_edges_to_id", "to_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    from_id: Mapped[int] = mapped_column(ForeignKey("questions.id"))
+    to_id: Mapped[int] = mapped_column(ForeignKey("questions.id"))
+    kind: Mapped[str] = mapped_column(String)
+    # Author's edge: the channel and the post it comes from; logical edge: both NULL.
+    channel_id: Mapped[int | None] = mapped_column(ForeignKey("channels.id"))
+    post_id: Mapped[int | None] = mapped_column(ForeignKey("posts.id"))
+    status: Mapped[str] = mapped_column(String, server_default="suggested")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Metric(Base):

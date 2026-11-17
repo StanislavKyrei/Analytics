@@ -732,3 +732,18 @@ def test_channel_ratings_question_void_or_open_not_counted(db):
     post, extraction = make_extraction(db, channel, 2)
     question_forecast(db, post, extraction, "c1", question, probability=0.8)
     assert channel_ratings(db) == []
+
+
+def test_carry_outcomes_moves_condition_void(db):
+    post, old_extraction = make_extraction(db, make_channel(db, 8010), 1)
+    old = add_forecast(
+        db, post, old_extraction, "c1", text="Нефть подорожает до 100",
+        outcome="void", resolved_at=RESOLVED, condition_void=True,
+    )  # fmt: skip
+    new_extraction = second_extraction(db, post, old_extraction)
+    new = add_forecast(db, post, new_extraction, "c1", text="Нефть подорожает до 100")
+
+    assert carry_outcomes(db, post.id, [new]) == 1
+
+    assert (new.outcome, new.condition_void) == ("void", True)
+    assert (old.outcome, old.condition_void) == (None, False)

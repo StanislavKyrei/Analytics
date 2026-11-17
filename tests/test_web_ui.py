@@ -14,6 +14,7 @@ from core.db.models import (
     METRIC_RUN_STATUSES,
     METRIC_STATUSES,
     POST_STATUSES,
+    QUESTION_EDGE_STATUSES,
     TG_ACCOUNT_STATUSES,
     Channel,
     Digest,
@@ -23,6 +24,7 @@ from core.db.models import (
 from core.db.settings import set_setting
 from core.forecasts import FORECAST_STATUSES, local_today
 from core.llm_gateway import registry as reg
+from core.questions.graph import add_edge
 from core.questions.store import create_question
 from tests.test_forecasts import add_forecast, make_channel, make_extraction
 from tests.test_questions_stats import position
@@ -94,6 +96,7 @@ def test_every_status_has_a_tone():
         *TG_ACCOUNT_STATUSES,
         *POST_STATUSES,
         *FORECAST_STATUSES,
+        *QUESTION_EDGE_STATUSES,
     }
     assert statuses <= set(STATUS_TONES)
     for status in statuses:
@@ -460,6 +463,16 @@ def test_question_page_renders(client, db):
     assert_page(client.get(f"/questions/{merged.id}"))
 
 
+def test_question_edges_page_renders(client, db):
+    assert_page(client.get("/questions/edges"))
+    first = create_question(db, "Первый вопрос")
+    second = create_question(db, "Второй вопрос")
+    add_edge(db, first.id, second.id, "implies")
+    response = client.get("/questions/edges")
+    assert_page(response)
+    assert "Первый вопрос" in response.text
+
+
 @pytest.mark.parametrize("status", ["draft", "approved", "publishing", "published"])
 def test_draft_page_renders(client, db, status):
     digest = seeded_digest(db)
@@ -519,3 +532,17 @@ def test_dev_page_with_data_renders(client, db, status):
     bot = dev_bot(db)
     dev_notify(db, bot)
     assert_page(client.get("/dev"))
+
+
+def test_question_graph_page_renders(client, db):
+    first = create_question(db, "Первый вопрос")
+    second = create_question(db, "Второй вопрос")
+    assert_page(client.get(f"/questions/{first.id}/graph"))  # no edges: one node
+    add_edge(db, first.id, second.id, "implies")
+    response = client.get(f"/questions/{first.id}/graph")
+    assert_page(response)
+    assert "Второй вопрос" in response.text
+    merged = create_question(db, "Слитый вопрос")
+    merged.merged_into_id = first.id
+    db.flush()
+    assert_page(client.get(f"/questions/{merged.id}/graph"))

@@ -14,6 +14,7 @@
   Сортировка:
   {% if sort == "deadline" %}<strong>по сроку</strong>{% else %}<a href="{{ sort_urls.deadline }}">по сроку</a>{% endif %} ·
   {% if sort == "disputed" %}<strong>самые спорные</strong>{% else %}<a href="{{ sort_urls.disputed }}">самые спорные</a>{% endif %}
+  · <a href="/questions/edges">Предложенные связи</a>
 </p>
 
 {% if rows %}

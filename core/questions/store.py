@@ -12,6 +12,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from core.db.models import FORECAST_OUTCOMES, FORECAST_POLARITIES, Forecast, Question
+from core.questions.graph import move_edges
 
 _SWAP = {"yes": "no", "no": "yes"}
 
@@ -78,6 +79,9 @@ def _forecasts_of(session: Session, question: Question) -> list[Forecast]:
 
 
 def _push_outcome(question: Question, forecast: Forecast) -> None:
+    if forecast.condition_void:
+        # Voided because its condition failed: the outcome of the question does not touch it.
+        return
     forecast.outcome = outcome_for(question.outcome, forecast.polarity)
     forecast.resolved_at = None if question.outcome is None else question.resolved_at
 
@@ -90,7 +94,8 @@ def set_question_outcome(
 ) -> Question:
     """Set the outcome of the question and of all its forecasts in one transaction.
 
-    A forecast gets the outcome with its polarity (`opposite` swaps yes and no, `void` stays).
+    A forecast gets the outcome with its polarity (`opposite` swaps yes and no, `void` stays);
+    a forecast with `condition_void` is skipped and stays `void`.
     None clears the question and all its forecasts. Merged question or unknown outcome ->
     ValueError. Flushes; the caller commits.
     """
@@ -139,7 +144,8 @@ def unlink_forecast(session: Session, forecast: Forecast) -> Forecast:
 
 
 def merge_questions(session: Session, source: Question, target: Question) -> Question:
-    """Merge `source` into `target`: forecasts move, `source.merged_into_id = target.id`.
+    """Merge `source` into `target`: forecasts and graph edges move (loops and duplicate edges
+    are deleted, see `graph.move_edges`), `source.merged_into_id = target.id`.
 
     Different non-empty outcomes, the same question, or an already merged question -> ValueError
     (nothing changes). An outcome only on `source` is inherited by `target`; an outcome of
@@ -162,6 +168,7 @@ def merge_questions(session: Session, source: Question, target: Question) -> Que
     moved = _forecasts_of(session, source)
     for forecast in moved:
         forecast.question_id = target.id
+    move_edges(session, source.id, target.id)
     if target.outcome is None and source.outcome is not None:
         target.outcome = source.outcome
         target.resolved_at = source.resolved_at or datetime.now(UTC)

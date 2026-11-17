@@ -44,7 +44,24 @@
     return getComputedStyle(root).getPropertyValue(name).trim();
   }
 
+  // A string "var(--token)" anywhere in the option becomes the current value of that CSS variable
+  // (so a series can take theme colors and still follow the light/dark switch on redraw).
+  function resolveVars(value) {
+    if (typeof value === "string") {
+      var m = /^var\((--[\w-]+)\)$/.exec(value);
+      return m ? cssVar(m[1]) : value;
+    }
+    if (Array.isArray(value)) return value.map(resolveVars);
+    if (Object.prototype.toString.call(value) === "[object Object]") {
+      var out = {};
+      Object.keys(value).forEach(function (key) { out[key] = resolveVars(value[key]); });
+      return out;
+    }
+    return value;
+  }
+
   function themed(option) {
+    option = resolveVars(option);
     var muted = cssVar("--text-muted");
     var border = cssVar("--border");
     function axis(a) {

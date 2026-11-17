@@ -5,7 +5,7 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 from sqlalchemy import delete, func, select
 
-from core.db.models import Channel, Forecast, Post, Prompt, Question, Setting
+from core.db.models import Channel, Forecast, Post, Prompt, Question, QuestionEdge, Setting
 from core.db.settings import set_setting
 from core.llm_gateway import (
     BudgetExceeded,
@@ -26,7 +26,7 @@ from core.questions.link import (
     forecast_link_step,
     parse_links,
 )
-from core.questions.store import create_question, set_question_outcome
+from core.questions.store import create_question, link_forecast, set_question_outcome
 from tests.test_forecasts import add_forecast, make_channel, make_extraction
 
 NOW = datetime(2026, 6, 15, 12, tzinfo=UTC)
@@ -558,3 +558,404 @@ def test_forecasts_of_rejected_channel_are_not_sent(db, on):
 
     assert forecast_link_step(db, llm, now=NOW) == 0
     assert llm.calls == []
+
+
+# --- v2: conditions and relations --------------------------------------------------------------
+
+CONDITION = "Иран закроет Ормузский пролив"
+CAUSE_CLAIMS = {
+    "claims": [
+        {"id": "c1", "kind": "forecast", "because": []},
+        {"id": "c2", "kind": "forecast", "because": ["c1"]},
+    ]
+}
+
+
+def _edges(db, kind=None) -> list[QuestionEdge]:
+    stmt = select(QuestionEdge).order_by(QuestionEdge.id)
+    if kind:
+        stmt = stmt.where(QuestionEdge.kind == kind)
+    return list(db.scalars(stmt))
+
+
+def _with_condition(link, condition):
+    return {**link, "condition": condition}
+
+
+def _because_post(db, tg_id):
+    """A post with forecasts c1 and c2, where c2 relies on c1 (`because`)."""
+    channel = make_channel(db, tg_id)
+    post, extraction = make_extraction(db, channel, 1)
+    extraction.data = CAUSE_CLAIMS
+    db.flush()
+    f1 = add_forecast(db, post, extraction, "c1", text="Иран закроет Ормузский пролив")
+    f2 = add_forecast(db, post, extraction, "c2", text="Нефть подорожает")
+    return channel, post, f1, f2
+
+
+def test_input_has_condition_and_its_candidates_only_for_forecasts_with_condition(db):
+    cq = _question(db, CONDITION)
+    plain = _forecast(db, 1)
+    conditional = _forecast(db, 2, text="Нефть подорожает", condition=CONDITION)
+
+    data = build_link_input(db, [plain, conditional], NOW)
+
+    first, second = data["forecasts"]
+    assert "condition" not in first and "condition_candidates" not in first
+    assert second["condition"] == CONDITION
+    assert [c["question_id"] for c in second["condition_candidates"]] == [cq.id]
+    assert set(second["condition_candidates"][0]) == {
+        "question_id",
+        "text",
+        "criterion",
+        "deadline",
+    }
+    # The candidates of the forecast text and of the condition text are separate lists.
+    assert second["candidates"] == []
+
+
+def test_condition_matched_to_a_candidate_makes_a_confirmed_edge(db, on):
+    cq = _question(db, CONDITION)
+    f = _forecast(db, 1, text="Нефть подорожает", condition=CONDITION)
+    answer = _by_ids(
+        lambda fs: [
+            _with_condition(
+                _link(fs[0]["forecast_id"], new=_new("Нефть подорожает")),
+                {"match": fs[0]["condition_candidates"][0]["question_id"], "new": None},
+            )
+        ]
+    )
+
+    assert forecast_link_step(db, FakeLLM(answer), now=NOW) == 1
+
+    db.refresh(f)
+    (edge,) = _edges(db)
+    assert (edge.from_id, edge.to_id, edge.kind) == (cq.id, f.question_id, "condition")
+    assert edge.status == "confirmed" and edge.decided_at is not None
+    assert edge.post_id == f.post_id
+    assert edge.channel_id == db.get(Post, f.post_id).channel_id
+    assert _count(db, Question) == 2
+
+
+def test_condition_without_a_match_creates_a_new_question(db, on):
+    f = _forecast(db, 1, text="Нефть подорожает", condition=CONDITION)
+    answer = _by_ids(
+        lambda fs: [
+            _with_condition(
+                _link(fs[0]["forecast_id"], new=_new("Нефть подорожает")),
+                {"match": None, "new": _new(CONDITION, deadline="2026-09-01")},
+            )
+        ]
+    )
+
+    assert forecast_link_step(db, FakeLLM(answer), now=NOW) == 1
+
+    db.refresh(f)
+    cq = db.scalar(select(Question).where(Question.text == CONDITION))
+    assert cq is not None and cq.deadline == date(2026, 9, 1) and cq.outcome is None
+    (edge,) = _edges(db)
+    assert (edge.from_id, edge.to_id, edge.kind, edge.status) == (
+        cq.id,
+        f.question_id,
+        "condition",
+        "confirmed",
+    )
+    # The forecast itself is linked to its own question, not to the condition question.
+    assert f.question_id != cq.id
+
+
+def test_condition_match_of_a_foreign_question_is_dropped(db, on, caplog):
+    own = _question(db, "Нефть подорожает")  # a candidate of the forecast text only
+    other = _question(db, "Выборы президента состоятся в марте")
+    f = _forecast(db, 1, text="Нефть подорожает", condition=CONDITION)
+    assert build_link_input(db, [f], NOW)["forecasts"][0]["condition_candidates"] == []
+    caplog.set_level(logging.WARNING)
+    for bad in (own.id, other.id, "5", True, 99999):
+        answer = _by_ids(
+            lambda fs, bad=bad: [
+                _with_condition(
+                    _link(fs[0]["forecast_id"], match=own.id),
+                    {"match": bad, "new": None},
+                )
+            ]
+        )
+        f.question_id = None
+        f.polarity = None
+        db.flush()
+
+        assert forecast_link_step(db, FakeLLM(answer), now=NOW) == 1
+
+    assert _edges(db) == []
+    assert "condition match" in caplog.text
+    db.refresh(f)
+    assert f.question_id == own.id
+
+
+def test_bad_condition_match_falls_back_to_a_valid_new(db, on):
+    _question(db, CONDITION)
+    other = _question(db, "Выборы президента состоятся в марте")
+    f = _forecast(db, 1, text="Нефть подорожает", condition=CONDITION)
+    answer = _by_ids(
+        lambda fs: [
+            _with_condition(
+                _link(fs[0]["forecast_id"], new=_new("Нефть подорожает")),
+                {"match": other.id, "new": _new("Иран перекроет пролив")},
+            )
+        ]
+    )
+
+    assert forecast_link_step(db, FakeLLM(answer), now=NOW) == 1
+
+    (edge,) = _edges(db)
+    assert db.get(Question, edge.from_id).text == "Иран перекроет пролив"
+    db.refresh(f)
+    assert edge.to_id == f.question_id
+
+
+def test_condition_answer_for_a_forecast_without_condition_is_ignored(db, on, caplog):
+    cq = _question(db, CONDITION)
+    f = _forecast(db, 1, text="Нефть подорожает")
+    caplog.set_level(logging.WARNING)
+    answer = _by_ids(
+        lambda fs: [
+            _with_condition(
+                _link(fs[0]["forecast_id"], new=_new("Нефть подорожает")),
+                {"match": cq.id, "new": None},
+            )
+        ]
+    )
+
+    assert forecast_link_step(db, FakeLLM(answer), now=NOW) == 1
+
+    assert _edges(db) == []
+    assert "condition not expected" in caplog.text
+    db.refresh(f)
+    assert f.question_id is not None
+
+
+@pytest.mark.parametrize("condition", [{"match": None, "new": None}, {"new": _new("")}, "да", 5])
+def test_unusable_condition_keeps_the_link(db, on, condition):
+    _question(db, CONDITION)
+    f = _forecast(db, 1, text="Нефть подорожает", condition=CONDITION)
+    answer = _by_ids(
+        lambda fs: [
+            _with_condition(_link(fs[0]["forecast_id"], new=_new("Нефть подорожает")), condition)
+        ]
+    )
+
+    assert forecast_link_step(db, FakeLLM(answer), now=NOW) == 1
+
+    assert _edges(db) == []
+    db.refresh(f)
+    assert f.question_id is not None and f.link_attempts == 0
+
+
+def test_condition_equal_to_the_forecast_question_makes_no_edge_and_keeps_the_link(db, on):
+    f = _forecast(db, 1, text="Нефть подорожает", condition="Нефть подорожает")
+    answer = _by_ids(
+        lambda fs: [
+            _with_condition(
+                _link(fs[0]["forecast_id"], new=_new("Нефть подорожает")),
+                {"match": None, "new": _new("нефть  подорожает")},
+            )
+        ]
+    )
+
+    assert forecast_link_step(db, FakeLLM(answer), now=NOW) == 1
+
+    assert _edges(db) == []
+    db.refresh(f)
+    assert f.question_id is not None and _count(db, Question) == 1
+
+
+def test_condition_edge_is_not_doubled_by_a_second_forecast_of_the_post(db, on):
+    cq = _question(db, CONDITION)
+    channel = make_channel(db, 79001)
+    post, extraction = make_extraction(db, channel, 1)
+    a = add_forecast(db, post, extraction, "c1", text="Нефть подорожает", condition=CONDITION)
+    b = add_forecast(db, post, extraction, "c2", text="Нефть подорожает", condition=CONDITION)
+    answer = _by_ids(
+        lambda fs: [
+            _with_condition(
+                _link(f["forecast_id"], new=_new("Нефть подорожает")),
+                {"match": f["condition_candidates"][0]["question_id"], "new": None},
+            )
+            for f in fs
+        ]
+    )
+
+    assert forecast_link_step(db, FakeLLM(answer), now=NOW) == 2
+
+    db.refresh(a)
+    db.refresh(b)
+    assert a.question_id == b.question_id
+    (edge,) = _edges(db)  # same ends, kind and post: one edge
+    assert (edge.from_id, edge.to_id) == (cq.id, a.question_id)
+
+
+def test_relations_of_a_new_question_become_suggested_edges_to_candidates(db, on):
+    similar = _question(db, "Курс доллара превысит 90 рублей")
+    f = _forecast(db, 1)
+    for kind in ("implies", "excludes", "refines"):
+        f.question_id = None
+        f.polarity = None
+        db.flush()
+        answer = _by_ids(
+            lambda fs, kind=kind: [
+                _link(
+                    fs[0]["forecast_id"],
+                    new={
+                        **_new(f"Доллар превысит 100 рублей ({kind})"),
+                        "relations": [{"question_id": similar.id, "kind": kind}],
+                    },
+                )
+            ]
+        )
+        assert forecast_link_step(db, FakeLLM(answer), now=NOW) == 1
+
+    edges = _edges(db)
+    assert [e.kind for e in edges] == ["implies", "excludes", "refines"]
+    for edge in edges:
+        assert edge.status == "suggested" and edge.to_id == similar.id
+        assert edge.post_id is None and edge.decided_at is None
+    assert len({e.from_id for e in edges}) == 3  # from the new questions, not from the candidate
+
+
+def test_foreign_question_and_kind_cause_in_relations_are_dropped(db, on, caplog):
+    similar = _question(db, "Курс доллара превысит 90 рублей")
+    stranger = _question(db, "Выборы президента состоятся в марте")
+    f = _forecast(db, 1)
+    caplog.set_level(logging.WARNING)
+    relations = [
+        {"question_id": stranger.id, "kind": "implies"},  # not a candidate of this forecast
+        {"question_id": similar.id, "kind": "cause"},  # author's kind, not allowed
+        {"question_id": similar.id, "kind": "condition"},
+        {"question_id": similar.id, "kind": "bogus"},
+        {"question_id": "x", "kind": "implies"},
+        {"question_id": True, "kind": "implies"},
+        "text",
+        {"question_id": similar.id, "kind": "excludes"},
+        {"question_id": similar.id, "kind": "excludes"},  # repeated
+    ]
+    new = {**_new("Доллар превысит 100 рублей"), "relations": relations}
+    answer = _by_ids(lambda fs: [_link(fs[0]["forecast_id"], new=new)])
+
+    assert forecast_link_step(db, FakeLLM(answer), now=NOW) == 1
+
+    (edge,) = _edges(db)
+    assert (edge.kind, edge.to_id, edge.status) == ("excludes", similar.id, "suggested")
+    assert "relation" in caplog.text
+    db.refresh(f)
+    assert f.question_id is not None
+
+
+def test_relations_that_is_not_a_list_is_dropped_with_the_link_kept(db, on):
+    _question(db, "Курс доллара превысит 90 рублей")
+    new = {**_new("Доллар превысит 100 рублей"), "relations": "implies"}
+    f = _forecast(db, 1)
+    answer = _by_ids(lambda fs: [_link(fs[0]["forecast_id"], new=new)])
+
+    assert forecast_link_step(db, FakeLLM(answer), now=NOW) == 1
+
+    assert _edges(db) == []
+    db.refresh(f)
+    assert f.question_id is not None
+
+
+def test_relations_of_a_condition_question_use_the_condition_candidates(db, on):
+    own = _question(db, "Нефть подорожает")  # candidate of the forecast, not of the condition
+    ccand = _question(db, "Иран перекроет Ормузский пролив")
+    f = _forecast(db, 1, text="Нефть подорожает", condition=CONDITION)
+    new = {
+        **_new(CONDITION),
+        "relations": [
+            {"question_id": own.id, "kind": "implies"},
+            {"question_id": ccand.id, "kind": "refines"},
+        ],
+    }
+    answer = _by_ids(
+        lambda fs: [
+            _with_condition(_link(fs[0]["forecast_id"], match=own.id), {"match": None, "new": new})
+        ]
+    )
+
+    assert forecast_link_step(db, FakeLLM(answer), now=NOW) == 1
+
+    cq = db.scalar(select(Question).where(Question.text == CONDITION))
+    assert [(e.from_id, e.to_id, e.status) for e in _edges(db, "refines")] == [
+        (cq.id, ccand.id, "suggested")
+    ]
+    assert [e.kind for e in _edges(db)] == ["refines", "condition"]
+    db.refresh(f)
+    assert f.question_id == own.id
+
+
+def test_relation_to_a_merged_question_is_skipped_without_failing(db):
+    f = _forecast(db, 1)
+    target = _question(db, "Курс доллара превысит 90 рублей")
+    target.merged_into_id = _question(db, "Другой").id
+    db.flush()
+    new = {
+        **_new("Доллар превысит 100 рублей"),
+        "relations": [{"question_id": target.id, "kind": "implies"}],
+    }
+    link_input = {"forecasts": [{"forecast_id": f.id, "candidates": [{"question_id": target.id}]}]}
+    parsed = parse_links({"links": [_link(f.id, new=new)]}, link_input)
+    assert parsed[0].new.relations  # the parser keeps it: the candidate list is the check
+
+    assert apply_links(db, parsed, [f]) == {f.id}
+
+    assert _edges(db) == []
+
+
+def test_v1_answer_without_new_fields_is_accepted():
+    link_input = {"forecasts": [{"forecast_id": 1, "candidates": [{"question_id": 7}]}]}
+
+    (link,) = parse_links({"links": [_link(1, match=7, polarity="opposite")]}, link_input)
+    assert (link.match, link.polarity, link.new, link.condition) == (7, "opposite", None, None)
+    (link,) = parse_links({"links": [_link(1, new=_new())]}, link_input)
+    assert link.new.relations == () and link.condition is None
+
+
+def test_cause_edges_are_made_for_the_posts_of_the_batch(db, on):
+    channel, post, f1, f2 = _because_post(db, 79002)
+    answer = _by_ids(
+        lambda fs: [
+            _link(fs[0]["forecast_id"], new=_new("Иран закроет Ормузский пролив")),
+            _link(fs[1]["forecast_id"], new=_new("Нефть подорожает")),
+        ]
+    )
+
+    assert forecast_link_step(db, FakeLLM(answer), now=NOW) == 2
+
+    db.refresh(f1)
+    db.refresh(f2)
+    (edge,) = _edges(db)
+    assert (edge.from_id, edge.to_id, edge.kind, edge.status) == (
+        f1.question_id,
+        f2.question_id,
+        "cause",
+        "confirmed",
+    )
+    assert (edge.channel_id, edge.post_id) == (channel.id, post.id)
+
+
+def test_cause_edge_appears_when_the_second_forecast_is_linked_in_a_later_batch(db, on):
+    _, _, f1, f2 = _because_post(db, 79003)
+    q1 = _question(db, "Иран закроет Ормузский пролив")
+    link_forecast(db, f1, q1, "same")
+    answer = _by_ids(lambda fs: [_link(fs[0]["forecast_id"], new=_new("Нефть подорожает"))])
+
+    assert forecast_link_step(db, FakeLLM(answer), now=NOW) == 1
+
+    db.refresh(f2)
+    (edge,) = _edges(db)
+    assert (edge.from_id, edge.to_id, edge.kind) == (q1.id, f2.question_id, "cause")
+
+
+def test_no_cause_edges_when_nothing_is_linked(db, on):
+    _because_post(db, 79004)
+
+    assert forecast_link_step(db, FakeLLM(None), now=NOW) == 0
+
+    assert _edges(db) == []

@@ -83,6 +83,9 @@ STATUS_TONES = {
     "due": "warn",
     "resolved": "ok",
     "unverifiable": "muted",
+    # question edges (`rejected` is above: same tone)
+    "suggested": "warn",
+    "confirmed": "ok",
     # telegram accounts
     "code_sent": "info",
     "password_needed": "warn",

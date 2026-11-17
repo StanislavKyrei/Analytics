@@ -1,3 +1,5 @@
+import json
+import re
 from collections.abc import Iterator
 from contextlib import nullcontext
 from datetime import date, timedelta
@@ -7,7 +9,9 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from core.config import Settings
+from core.db.models import QuestionEdge
 from core.forecasts import local_today
+from core.questions.graph import add_edge, confirm_edge, reject_edge
 from core.questions.store import create_question
 from tests.test_forecasts import make_channel
 from tests.test_questions_stats import position
@@ -120,8 +124,8 @@ def test_list_is_paged_by_50(client, db, sort):
         make_question(db, f"Вопрос {i:03d}", today + timedelta(days=i + 1), [0.5])
     first = client.get(f"/questions?sort={sort}").text
     second = client.get(f"/questions?sort={sort}&page=2").text
-    assert first.count('href="/questions/') == QUESTIONS_PAGE_SIZE
-    assert second.count('href="/questions/') == 1
+    assert first.count('<td class="text"><a href="/questions/') == QUESTIONS_PAGE_SIZE
+    assert second.count('<td class="text"><a href="/questions/') == 1
     assert "Вопрос 050" in second
     assert "page=2" in first
     assert "дальше →" in first and "← назад" in second
@@ -140,8 +144,10 @@ def test_unknown_question_is_404(client):
 
 
 def test_edges_path_is_not_taken_as_an_id(client):
-    # `/questions/{id}` takes integers only, so `/questions/edges` stays free for its own route.
-    assert client.get("/questions/edges").status_code == 404
+    # `/questions/{id}` takes integers only, so `/questions/edges` is a page of its own.
+    response = client.get("/questions/edges")
+    assert response.status_code == 200
+    assert "Предложенные связи" in response.text
 
 
 def test_page_shows_question_and_positions_by_channel_and_date(client, db):
@@ -359,3 +365,430 @@ def test_merge_errors(client, db):
     assert client.post(f"/questions/{q.id}/merge", data={}).status_code == 422
     db.expire_all()
     assert q.merged_into_id is None
+
+
+def implies_pair(db, confirm=True, tg_id=1):
+    a = create_question(db, "Вопрос А")
+    b = create_question(db, "Вопрос Б")
+    forecast = position(db, make_channel(db, tg_id), 1, b, 0.7)
+    edge = add_edge(db, a.id, b.id, "implies")
+    if confirm:
+        confirm_edge(db, edge)
+    db.commit()
+    return a, b, forecast
+
+
+def test_outcome_does_not_apply_consequences_by_itself(client, db):
+    a, b, forecast = implies_pair(db)
+    client.post(f"/questions/{a.id}/outcome", data={"outcome": "yes"})
+    db.expire_all()
+    assert b.outcome is None and forecast.outcome is None
+    text = client.get(f"/questions/{a.id}").text
+    assert "Следствия" in text
+    assert f'action="/questions/{a.id}/consequence"' in text
+    assert f'name="target_id" value="{b.id}"' in text
+
+
+def test_page_without_consequences_has_no_block(client, db):
+    a, b, _ = implies_pair(db, confirm=False)  # suggested edge: no consequence
+    client.post(f"/questions/{a.id}/outcome", data={"outcome": "yes"})
+    assert "Следствия" not in client.get(f"/questions/{a.id}").text
+    c = create_question(db, "Без связей")
+    db.commit()
+    assert "Следствия" not in client.get(f"/questions/{c.id}").text
+
+
+def test_apply_consequence_sets_outcome_of_target_and_is_not_offered_again(client, db):
+    a, b, forecast = implies_pair(db)
+    client.post(f"/questions/{a.id}/outcome", data={"outcome": "yes"})
+    response = client.post(
+        f"/questions/{a.id}/consequence", data={"target_id": b.id, "outcome": "yes"}
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == f"/questions/{a.id}"
+    db.expire_all()
+    assert b.outcome == "yes" and forecast.outcome == "yes"
+    assert "Следствия" not in client.get(f"/questions/{a.id}").text
+
+
+def test_apply_consequence_htmx_redirects(client, db):
+    a, b, _ = implies_pair(db)
+    client.post(f"/questions/{a.id}/outcome", data={"outcome": "yes"})
+    response = client.post(
+        f"/questions/{a.id}/consequence",
+        data={"target_id": b.id, "outcome": "yes"},
+        headers={"HX-Request": "true"},
+    )
+    assert response.status_code == 200
+    assert response.headers["HX-Redirect"] == f"/questions/{a.id}"
+
+
+def test_apply_consequence_that_does_not_follow_is_400_and_nothing_changes(client, db):
+    a, b, forecast = implies_pair(db)
+    client.post(f"/questions/{a.id}/outcome", data={"outcome": "yes"})
+    wrong = [
+        {"target_id": b.id, "outcome": "no"},  # the opposite of what follows
+        {"target_id": b.id, "outcome": "void"},
+        {"target_id": a.id, "outcome": "yes"},  # not a target
+        {"target_id": 999999, "outcome": "yes"},
+    ]
+    for data in wrong:
+        for headers in ({}, {"HX-Request": "true"}):
+            response = client.post(f"/questions/{a.id}/consequence", data=data, headers=headers)
+            assert response.status_code == 400
+    db.expire_all()
+    assert b.outcome is None and forecast.outcome is None
+
+
+def test_apply_consequence_for_unconfirmed_edge_or_open_source_is_400(client, db):
+    a, b, _ = implies_pair(db, confirm=False)
+    client.post(f"/questions/{a.id}/outcome", data={"outcome": "yes"})
+    data = {"target_id": b.id, "outcome": "yes"}
+    assert client.post(f"/questions/{a.id}/consequence", data=data).status_code == 400
+    a2, b2, _ = implies_pair(db, tg_id=2)  # confirmed, but the source has no outcome
+    data2 = {"target_id": b2.id, "outcome": "yes"}
+    assert client.post(f"/questions/{a2.id}/consequence", data=data2).status_code == 400
+    assert client.post("/questions/999999/consequence", data=data).status_code == 404
+    db.expire_all()
+    assert b.outcome is None and b2.outcome is None
+
+
+def condition_pair(db):
+    cond = create_question(db, "Условие")
+    q = create_question(db, "Прогноз при условии")
+    channel = make_channel(db, 1)
+    forecast = position(db, channel, 1, q, 0.6, condition="если условие")
+    add_edge(db, cond.id, q.id, "condition", channel_id=channel.id, post_id=forecast.post_id)
+    db.commit()
+    return cond, q, forecast
+
+
+def test_condition_void_is_offered_and_applied_one_by_one(client, db):
+    cond, q, forecast = condition_pair(db)
+    client.post(f"/questions/{cond.id}/outcome", data={"outcome": "no"})
+    db.expire_all()
+    assert forecast.outcome is None and not forecast.condition_void  # nothing automatic
+    text = client.get(f"/questions/{cond.id}").text
+    assert f'action="/forecasts/{forecast.id}/condition-void"' in text
+    response = client.post(f"/forecasts/{forecast.id}/condition-void")
+    assert response.status_code == 303
+    assert response.headers["location"] == f"/questions/{cond.id}"
+    db.expire_all()
+    assert forecast.condition_void is True and forecast.outcome == "void"
+    assert forecast.resolved_at is not None
+    assert "/condition-void" not in client.get(f"/questions/{cond.id}").text
+    client.post(f"/questions/{q.id}/outcome", data={"outcome": "yes"})
+    db.expire_all()
+    assert forecast.outcome == "void"
+
+
+def test_condition_void_without_offer_is_400_and_nothing_changes(client, db):
+    cond, q, forecast = condition_pair(db)
+    client.post(f"/questions/{cond.id}/outcome", data={"outcome": "yes"})  # condition came true
+    for headers in ({}, {"HX-Request": "true"}):
+        response = client.post(f"/forecasts/{forecast.id}/condition-void", headers=headers)
+        assert response.status_code == 400
+    db.expire_all()
+    assert forecast.condition_void is False and forecast.outcome is None
+    assert client.post("/forecasts/999999/condition-void").status_code == 404
+
+
+# --- suggested edges page ---
+
+
+def suggested(db, kind="implies", texts=("Вопрос А", "Вопрос Б")):
+    a = create_question(db, texts[0])
+    b = create_question(db, texts[1])
+    edge = add_edge(db, a.id, b.id, kind)
+    db.commit()
+    return a, b, edge
+
+
+def all_edges(db):
+    db.expire_all()
+    return list(db.query(QuestionEdge).order_by(QuestionEdge.id))
+
+
+def test_questions_list_links_to_edges_page(client, db):
+    assert 'href="/questions/edges"' in client.get("/questions").text
+    seeded(db)
+    assert 'href="/questions/edges"' in client.get("/questions").text
+
+
+def test_edges_page_empty(client):
+    response = client.get("/questions/edges")
+    assert response.status_code == 200
+    assert "Предложенных связей нет" in response.text
+    assert 'action="/questions/edges"' in response.text  # the manual form is always there
+
+
+def test_edges_page_lists_only_suggested_with_texts_and_buttons(client, db):
+    a, b, edge = suggested(db, "excludes", ("Нефть вырастет", "Нефть упадёт"))
+    _, _, done = suggested(db, "refines", ("Решённая А", "Решённая Б"))
+    reject_edge(db, done)
+    db.commit()
+    text = client.get("/questions/edges").text
+    assert "Нефть вырастет" in text and "Нефть упадёт" in text
+    assert f'href="/questions/{a.id}"' in text and f'href="/questions/{b.id}"' in text
+    assert "исключает" in text
+    assert f'action="/questions/edges/{edge.id}/confirm"' in text
+    assert f'action="/questions/edges/{edge.id}/reject"' in text
+    assert "Решённая А" not in text and f"/questions/edges/{done.id}/" not in text
+
+
+def test_edges_page_is_paged_by_50(client, db):
+    questions = [create_question(db, f"Вопрос {i}") for i in range(52)]
+    for i in range(51):
+        add_edge(db, questions[i].id, questions[i + 1].id, "refines")
+    db.commit()
+    first = client.get("/questions/edges")
+    assert first.text.count('action="/questions/edges/') == 100  # 50 edges, two forms each
+    assert 'href="/questions/edges?page=2"' in first.text
+    second = client.get("/questions/edges?page=2")
+    assert second.text.count('action="/questions/edges/') == 2
+    assert "дальше" not in second.text and 'href="/questions/edges"' in second.text
+
+
+@pytest.mark.parametrize("page", ["0", str(10**20)])
+def test_edges_page_out_of_range_is_422(client, page):
+    assert client.get(f"/questions/edges?page={page}").status_code == 422
+
+
+def test_confirm_edge_sets_status_and_redirects_to_the_page(client, db):
+    a, b, edge = suggested(db)
+    response = client.post(f"/questions/edges/{edge.id}/confirm", data={"page": "2"})
+    assert response.status_code == 303
+    assert response.headers["location"] == "/questions/edges?page=2"
+    db.expire_all()
+    assert edge.status == "confirmed" and edge.decided_at is not None
+    assert "Вопрос А" not in client.get("/questions/edges").text
+
+
+def test_confirm_edge_htmx_redirects(client, db):
+    a, b, edge = suggested(db)
+    response = client.post(f"/questions/edges/{edge.id}/confirm", headers={"HX-Request": "true"})
+    assert response.status_code == 200
+    assert response.headers["HX-Redirect"] == "/questions/edges"
+
+
+def test_reject_edge_sets_status_and_does_not_come_back(client, db):
+    a, b, edge = suggested(db, "refines")
+    assert client.post(f"/questions/edges/{edge.id}/reject").status_code == 303
+    db.expire_all()
+    assert edge.status == "rejected" and edge.decided_at is not None
+    assert add_edge(db, a.id, b.id, "refines") is None  # a rejected edge is not brought back
+
+
+def test_decided_edge_cannot_be_decided_again(client, db):
+    a, b, edge = suggested(db)
+    client.post(f"/questions/edges/{edge.id}/reject")
+    for action in ("confirm", "reject"):
+        for headers in ({}, {"HX-Request": "true"}):
+            response = client.post(f"/questions/edges/{edge.id}/{action}", headers=headers)
+            assert response.status_code == 400
+            assert "уже обработано" in response.text
+    db.expire_all()
+    assert edge.status == "rejected"
+
+
+def test_unknown_edge_is_404(client):
+    assert client.post("/questions/edges/999999/confirm").status_code == 404
+    assert client.post("/questions/edges/999999/reject").status_code == 404
+
+
+def test_confirm_implies_cycle_is_400_and_edge_is_unchanged(client, db):
+    a, b, first = suggested(db)
+    confirm_edge(db, first)
+    back = add_edge(db, b.id, a.id, "implies")
+    db.commit()
+    for headers in ({}, {"HX-Request": "true"}):
+        response = client.post(f"/questions/edges/{back.id}/confirm", headers=headers)
+        assert response.status_code == 400
+        assert "цикл" in response.text
+    db.expire_all()
+    assert back.status == "suggested" and back.decided_at is None
+    assert first.status == "confirmed"
+
+
+def test_manual_edge_is_confirmed_at_once(client, db):
+    a = create_question(db, "Вопрос А")
+    b = create_question(db, "Вопрос Б")
+    db.commit()
+    response = client.post(
+        "/questions/edges", data={"from_id": a.id, "to_id": b.id, "kind": "implies"}
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == "/questions/edges"
+    (edge,) = all_edges(db)
+    assert (edge.from_id, edge.to_id, edge.kind) == (a.id, b.id, "implies")
+    assert edge.status == "confirmed" and edge.decided_at is not None
+    assert edge.post_id is None and edge.channel_id is None
+
+
+def test_manual_edge_htmx_redirects(client, db):
+    a = create_question(db, "Вопрос А")
+    b = create_question(db, "Вопрос Б")
+    db.commit()
+    response = client.post(
+        "/questions/edges",
+        data={"from_id": a.id, "to_id": b.id, "kind": "excludes"},
+        headers={"HX-Request": "true"},
+    )
+    assert response.status_code == 200
+    assert response.headers["HX-Redirect"] == "/questions/edges"
+
+
+def test_manual_implies_cycle_is_400_and_nothing_is_saved(client, db):
+    a, b, first = suggested(db)
+    confirm_edge(db, first)
+    db.commit()
+    for headers in ({}, {"HX-Request": "true"}):
+        response = client.post(
+            "/questions/edges",
+            data={"from_id": b.id, "to_id": a.id, "kind": "implies"},
+            headers=headers,
+        )
+        assert response.status_code == 400
+        assert "цикл" in response.text
+    edges = all_edges(db)
+    assert [(e.from_id, e.to_id) for e in edges] == [(a.id, b.id)]  # no leftover edge
+
+
+def test_manual_edge_errors_are_400_and_nothing_is_saved(client, db):
+    a, b, existing = suggested(db, "refines")
+    merged = create_question(db, "Слитый")
+    merged.merged_into_id = a.id
+    db.commit()
+    cases = [
+        {"from_id": a.id, "to_id": a.id, "kind": "implies"},  # a loop
+        {"from_id": a.id, "to_id": 999999, "kind": "implies"},  # unknown question
+        {"from_id": merged.id, "to_id": b.id, "kind": "implies"},  # merged question
+        {"from_id": a.id, "to_id": b.id, "kind": "refines"},  # already there (suggested)
+        {"from_id": a.id, "to_id": b.id, "kind": "condition"},  # author kinds come from posts
+        {"from_id": a.id, "to_id": b.id, "kind": "cause"},
+        {"from_id": a.id, "to_id": b.id, "kind": "nonsense"},
+    ]
+    for data in cases:
+        for headers in ({}, {"HX-Request": "true"}):
+            response = client.post("/questions/edges", data=data, headers=headers)
+            assert response.status_code == 400, data
+    edges = all_edges(db)
+    assert [e.id for e in edges] == [existing.id] and edges[0].status == "suggested"
+
+
+def test_manual_edge_that_was_rejected_is_400(client, db):
+    a, b, edge = suggested(db, "excludes")
+    reject_edge(db, edge)
+    db.commit()
+    response = client.post(
+        "/questions/edges", data={"from_id": a.id, "to_id": b.id, "kind": "excludes"}
+    )
+    assert response.status_code == 400
+    assert "уже есть" in response.text
+    assert all_edges(db)[0].status == "rejected"
+
+
+def test_manual_edge_needs_numbers(client):
+    response = client.post(
+        "/questions/edges", data={"from_id": "x", "to_id": "1", "kind": "implies"}
+    )
+    assert response.status_code == 422
+
+
+# --- graph page ---
+
+
+def graph_data(text):
+    """The `nodes` and `edges` the page hands to ECharts (the only place the data is in)."""
+    nodes = re.search(r"var nodes = (.*);\n", text)
+    edges = re.search(r"var edges = (.*);\n", text)
+    assert nodes and edges
+    return json.loads(nodes.group(1)), json.loads(edges.group(1))
+
+
+def test_unknown_question_graph_is_404(client):
+    assert client.get("/questions/999999/graph").status_code == 404
+
+
+def test_graph_of_isolated_question_has_one_node_and_no_edges(client, db):
+    q = make_question(db, "Одинокий вопрос", None, [0.5, 0.6])
+    response = client.get(f"/questions/{q.id}/graph")
+    assert response.status_code == 200
+    assert "Связей нет" in response.text
+    assert 'style="' not in response.text
+    nodes, edges = graph_data(response.text)
+    assert [(n["name"], n["channels"], n["depth"]) for n in nodes] == [(str(q.id), 2, 0)]
+    assert edges == []
+
+
+def test_graph_is_the_neighbourhood_in_both_directions_without_rejected(client, db):
+    a, b, c, d, e, f = (create_question(db, f"Вопрос {n}") for n in "ABCDEF")
+    confirmed = add_edge(db, a.id, b.id, "implies")
+    confirm_edge(db, confirmed)
+    add_edge(db, c.id, b.id, "excludes")  # suggested, points at the centre
+    add_edge(db, c.id, d.id, "refines")  # second step
+    add_edge(db, d.id, e.id, "refines")  # third step: out
+    rejected = add_edge(db, f.id, b.id, "implies")
+    reject_edge(db, rejected)
+    position(db, make_channel(db, 1), 1, b, 0.5)
+    db.commit()
+    text = client.get(f"/questions/{b.id}/graph").text
+    nodes, edges = graph_data(text)
+    assert {n["name"]: n["depth"] for n in nodes} == {
+        str(b.id): 0,
+        str(a.id): 1,
+        str(c.id): 1,
+        str(d.id): 2,
+    }
+    assert {n["name"]: n["channels"] for n in nodes}[str(b.id)] == 1
+    assert {(x["source"], x["target"], x["kind"], x["status"]) for x in edges} == {
+        (str(a.id), str(b.id), "implies", "confirmed"),
+        (str(c.id), str(b.id), "excludes", "suggested"),
+        (str(c.id), str(d.id), "refines", "suggested"),
+    }
+    assert "Вопрос E" not in text and "Вопрос F" not in text
+    # the table without JS: both ends of every edge link to their pages
+    assert f'href="/questions/{a.id}"' in text and f'href="/questions/{d.id}"' in text
+    assert "предложено" in text and "подтверждено" in text
+    assert "dashed" in text and "echarts.format.encodeHTML" in text
+
+
+def test_graph_shows_author_edges(client, db):
+    cond, q, forecast = condition_pair(db)
+    text = client.get(f"/questions/{q.id}/graph").text
+    _, edges = graph_data(text)
+    assert [(x["kind"], x["status"]) for x in edges] == [("condition", "confirmed")]
+    assert "условие для" in text
+
+
+def test_graph_escapes_question_text(client, db):
+    xss = "<img src=x onerror=alert(1)>"
+    a = create_question(db, xss)
+    b = create_question(db, "Второй")
+    add_edge(db, a.id, b.id, "implies")
+    db.commit()
+    text = client.get(f"/questions/{b.id}/graph").text
+    assert xss not in text
+    nodes, _ = graph_data(text)
+    assert xss in {n["text"] for n in nodes}
+    assert 'style="' not in text
+
+
+def test_graph_of_merged_question_links_to_target(client, db):
+    source = create_question(db, "Слитый")
+    target = create_question(db, "Целевой")
+    source.merged_into_id = target.id
+    db.commit()
+    response = client.get(f"/questions/{source.id}/graph")
+    assert response.status_code == 200
+    assert f'href="/questions/{target.id}/graph"' in response.text
+    assert "echarts" not in response.text
+
+
+def test_question_page_links_to_graph(client, db):
+    q = make_question(db, "Вопрос", None, [0.5])
+    assert f'href="/questions/{q.id}/graph"' in client.get(f"/questions/{q.id}").text
+    merged = create_question(db, "Слитый")
+    merged.merged_into_id = q.id
+    db.commit()
+    assert "/graph" not in client.get(f"/questions/{merged.id}").text

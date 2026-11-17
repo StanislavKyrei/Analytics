@@ -1,8 +1,10 @@
 from datetime import UTC, date, datetime
 
 import pytest
+from sqlalchemy import select
 
-from core.db.models import Question
+from core.db.models import Question, QuestionEdge
+from core.questions.graph import add_edge
 from core.questions.store import (
     adjusted,
     create_question,
@@ -69,6 +71,24 @@ def test_set_question_outcome_void_stays_void(db):
     link_forecast(db, opposite, q, "opposite")
     set_question_outcome(db, q, "void")
     assert (same.outcome, opposite.outcome) == ("void", "void")
+
+
+def test_set_question_outcome_skips_condition_void_forecasts(db):
+    same, voided = make_forecasts(db, 1010, 2)
+    q = create_question(db, "Вопрос")
+    link_forecast(db, same, q, "same")
+    link_forecast(db, voided, q, "opposite")
+    voided.condition_void = True
+    voided.outcome = "void"
+    voided.resolved_at = NOW
+
+    set_question_outcome(db, q, "yes", now=NOW)
+    assert (same.outcome, voided.outcome) == ("yes", "void")
+    assert voided.condition_void is True and voided.resolved_at == NOW
+
+    set_question_outcome(db, q, None)
+    assert (same.outcome, same.resolved_at) == (None, None)
+    assert (voided.outcome, voided.condition_void) == ("void", True)
 
 
 def test_set_question_outcome_none_clears_everything(db):
@@ -215,6 +235,55 @@ def test_merge_errors(db):
         merge_questions(db, q, third)
     with pytest.raises(ValueError, match="слит"):
         merge_questions(db, third, q)
+
+
+def edge_keys(db):
+    return sorted((e.from_id, e.to_id, e.kind, e.status) for e in db.scalars(select(QuestionEdge)))
+
+
+def test_merge_moves_edges_to_target(db):
+    source, target, x, y = (create_question(db, t) for t in ("Источник", "Цель", "Икс", "Игрек"))
+    add_edge(db, source.id, x.id, "implies")
+    add_edge(db, y.id, source.id, "excludes")
+    merge_questions(db, source, target)
+    assert edge_keys(db) == sorted(
+        [
+            (target.id, x.id, "implies", "suggested"),
+            (y.id, target.id, "excludes", "suggested"),
+        ]
+    )
+
+
+def test_merge_deletes_loops_and_duplicate_edges(db):
+    source, target, x = (create_question(db, t) for t in ("Источник", "Цель", "Икс"))
+    add_edge(db, source.id, target.id, "implies")  # becomes a loop
+    add_edge(db, target.id, source.id, "refines")  # becomes a loop
+    add_edge(db, source.id, x.id, "implies")
+    kept = add_edge(db, target.id, x.id, "implies")  # the same edge after the move
+    kept.status = "rejected"
+    channel = make_channel(db, 1100)
+    post, _ = make_extraction(db, channel, 1)
+    other_post, _ = make_extraction(db, channel, 2)
+    add_edge(db, source.id, x.id, "cause", channel.id, post.id)
+    add_edge(db, target.id, x.id, "cause", channel.id, other_post.id)  # another post: stays
+    merge_questions(db, source, target)
+    assert edge_keys(db) == sorted(
+        [
+            (target.id, x.id, "implies", "rejected"),
+            (target.id, x.id, "cause", "confirmed"),
+            (target.id, x.id, "cause", "confirmed"),
+        ]
+    )
+
+
+def test_merge_refused_leaves_edges(db):
+    source, target, x = (create_question(db, t) for t in ("Источник", "Цель", "Икс"))
+    add_edge(db, source.id, x.id, "implies")
+    set_question_outcome(db, source, "yes")
+    set_question_outcome(db, target, "no")
+    with pytest.raises(ValueError, match="расходятся"):
+        merge_questions(db, source, target)
+    assert edge_keys(db) == [(source.id, x.id, "implies", "suggested")]
 
 
 def test_merge_repoints_questions_merged_into_source(db):

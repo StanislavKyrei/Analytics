@@ -2,7 +2,7 @@
 {% import "_ui.html" as ui %}
 {% block title %}Вопрос №{{ q.id }} — geo-analytics{% endblock %}
 {% block content %}
-{{ ui.page_header(q.text, sub="Вопрос №" ~ q.id, crumbs=[("Вопросы", "/questions")]) }}
+{% call ui.page_header(q.text, sub="Вопрос №" ~ q.id, crumbs=[("Вопросы", "/questions")]) %}{% if not merged_into %}<a class="button" href="/questions/{{ q.id }}/graph">Граф связей</a>{% endif %}{% endcall %}
 
 {% if merged_into %}
 <section class="card">
@@ -44,6 +44,52 @@
     <p class="hint">Исход вопроса записывается всем его прогнозам с учётом полярности: у прогноза с полярностью «противоположна» «сбылся» и «не сбылся» меняются местами.</p>
   </div>
 </section>
+
+{% if consequences %}
+<section class="card" id="consequences">
+  <div class="card-header"><h2>Следствия</h2></div>
+  <div class="card-body">
+    <p class="hint">Предложения по подтверждённым связям. Ничего не применяется само: каждое следствие — отдельное решение автора.</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Что предлагается</th><th>Почему</th><th></th></tr>
+        </thead>
+        <tbody>
+        {% for row in consequences %}
+          {% set c = row.item %}
+          <tr>
+            {% if c.forecast %}
+            <td class="text">Аннулировать прогноз канала {{ row.channel_label or "—" }}: {{ c.forecast.text }}<br><span class="hint">Условие: {{ c.forecast.condition }}</span></td>
+            <td>{{ c.reason }}</td>
+            <td>
+              <form method="post" action="/forecasts/{{ c.forecast.id }}/condition-void" class="inline"
+                    hx-post="/forecasts/{{ c.forecast.id }}/condition-void" hx-target="#action-result" hx-swap="innerHTML"
+                    hx-confirm="Аннулировать прогноз? Исход вопроса его больше не затронет.">
+                <button type="submit" class="ghost">Аннулировать</button>
+              </form>
+            </td>
+            {% else %}
+            <td class="text">Вопрос <a href="/questions/{{ c.question.id }}">№{{ c.question.id }}</a>: {{ c.question.text }} — {{ outcome_labels.get(c.outcome, c.outcome) }}</td>
+            <td>{{ c.reason }}</td>
+            <td>
+              <form method="post" action="/questions/{{ q.id }}/consequence" class="inline"
+                    hx-post="/questions/{{ q.id }}/consequence" hx-target="#action-result" hx-swap="innerHTML"
+                    hx-confirm="Поставить вопросу №{{ c.question.id }} исход «{{ outcome_labels.get(c.outcome, c.outcome) }}»? Он запишется всем его прогнозам.">
+                <input type="hidden" name="target_id" value="{{ c.question.id }}">
+                <input type="hidden" name="outcome" value="{{ c.outcome }}">
+                <button type="submit" class="{{ 'ok' if c.outcome == 'yes' else 'danger' }}">Применить</button>
+              </form>
+            </td>
+            {% endif %}
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+{% endif %}
 
 <section class="card">
   <div class="card-header"><h2>Прогнозы по каналам</h2></div>

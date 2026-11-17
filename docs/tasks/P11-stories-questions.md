@@ -219,7 +219,7 @@
 Результат: шаг `forecast_link` (выключен) привязывает прогнозы к вопросам; исход ставится вопросу; рейтинг по паре (канал, вопрос); страницы `/questions` и `/questions/{id}`.
 Проверка пункта: все тесты и линтер; с выключенным шагом `/forecasts` работает как раньше.
 
-- [ ] 2.1 Миграция 0022 и модели
+- [x] 2.1 Миграция 0022 и модели
   Файлы: `core/db/migrations/versions/0022_questions.py`, `core/db/models.py` (`Question`, поля `Forecast`, `FORECAST_POLARITIES`, `PROMPT_KINDS` + `forecast_link`), `tests/test_models.py`, `core/db/CLAUDE.md`, ARCHITECTURE «Миграции».
   Что сделать: схема 0022.
   Образец: 1.2; `0002_channels_posts.py` (GIN-индекс).
@@ -227,7 +227,7 @@
   Читать: «Миграции».
   Готово, когда: тесты — умолчания, `ck_questions_outcome`, `ck_forecasts_polarity`, `ck_forecasts_question_polarity`, `similarity()` работает, откат до 0021 с прогнозами в базе — зелёные.
   Документация: как в 1.2.
-- [ ] 2.2 Пакет `core/questions`: хранилище
+- [x] 2.2 Пакет `core/questions`: хранилище
   Файлы: `core/questions/__init__.py`, `core/questions/CLAUDE.md`, `core/questions/store.py` (`adjusted`, `outcome_for`, `create_question`, `set_question_outcome`, `link_forecast`, `unlink_forecast`, `merge_questions`), `tests/test_questions_store.py`, корневой `CLAUDE.md` («Структура»), `tests/CLAUDE.md` (таблица «модуль → тесты»), `core/CLAUDE.md` при необходимости.
   Что сделать: «Вопросы» (полярность, исходы, привязка, слияние) из «Общих решений»; только `flush`; ошибки — `ValueError`/`LookupError` по-русски.
   Образец: `set_outcome`, `carry_outcomes` в `core/forecasts.py` и их тесты в `tests/test_forecasts.py`.
@@ -235,7 +235,7 @@
   Читать: «Сводки, профиль, прогнозы, черновики» (прогнозы).
   Готово, когда: тесты — исход вопроса пишет всем прогнозам с инверсией `opposite`, `void` остаётся; привязка наследует исход в обе стороны; слияние переносит прогнозы, отказ при конфликте исходов — зелёные; `test_docs.py` зелёный.
   Документация: `core/questions/CLAUDE.md` (точки входа, инварианты), ARCHITECTURE — новый абзац «Вопросы» в «Сводки, профиль, прогнозы, черновики».
-- [ ] 2.3 Кандидаты и выборка прогнозов
+- [x] 2.3 Кандидаты и выборка прогнозов
   Файлы: `core/questions/candidates.py` (`question_candidates`, `pending_forecasts(session, limit, backfill)`), `tests/test_questions_candidates.py`.
   Что сделать: правила «Кандидаты» и «Выборка шага» из «Общих решений», запросы через SQLAlchemy (`func.similarity`).
   Образец: `_live_posts`/`_take_batch` в `core/extraction/step.py`.
@@ -243,7 +243,7 @@
   Читать: нет.
   Готово, когда: тесты — похожий вопрос найден, непохожий нет; закрытый 40 дней назад и слитый не берутся; срок ±45 дн и NULL; не больше 5; выборка: без вопроса, `link_attempts < 2`, текущее извлечение, поток раньше истории, новые первыми — зелёные.
   Документация: `core/questions/CLAUDE.md`.
-- [ ] 2.4 Задача и промпт `forecast_link`
+- [x] 2.4 Задача и промпт `forecast_link`
   Файлы: `registry.py`, `client.py`, `web/routes/prompts.py`, `prompts/forecast_link_v1.md`, тесты как в 1.6.
   Что сделать: регистрация по таблице; промпт: вход/ответ `v1`, правила «вопрос — утвердительный, без оговорок, по-русски», «разные сроки — разные вопросы», «match только из candidates этого прогноза», полярность.
   Образец: 1.6.
@@ -251,7 +251,7 @@
   Читать: «Шлюз LLM».
   Готово, когда: как в 1.6.
   Документация: как в 1.6.
-- [ ] 2.5 Шаг `forecast_link`
+- [x] 2.5 Шаг `forecast_link`
   Файлы: `core/questions/link.py` (`forecast_link_step(session, llm=call_llm, now=None)`, `build_link_input`, `parse_links`, `apply_links`), `tests/test_questions_link.py`.
   Что сделать: до 2 вызовов за тик по 15 прогнозов; разбор и проверки из «Вопросы»; `link_forecast` для `match`, `create_question` + `link_forecast` для `new`; `link_attempts` по «Не повторять…»; первая строка — `forecast_link_enabled`.
   Образец: `extraction_step` (поток/история, `BudgetExceeded`, `PeakHoursDeferred`) и `tests/test_extraction_step.py::test_budget_exceeded_stops_the_step_and_keeps_posts_new`.
@@ -259,7 +259,7 @@
   Читать: «Шлюз LLM».
   Готово, когда: тесты — выключено → без вызова; `match` не из кандидатов отброшен; чужой `forecast_id` отброшен; два одинаковых `new` → один вопрос; исход вопроса переходит на прогноз; негодный ответ дважды → `link_attempts` +1 у всех, после двух неудачных тиков прогноз больше не берётся; бюджет → проброс, ничего не записано, счётчики не изменились; история идёт с `backfill` — зелёные.
   Документация: `core/questions/CLAUDE.md`, ARCHITECTURE «Шлюз LLM» (реакции), «Поток данных» (строка шага).
-- [ ] 2.6 Шаг в воркере, переключатель, перенос вопроса
+- [x] 2.6 Шаг в воркере, переключатель, перенос вопроса
   Файлы: `worker/main.py`, `web/routes/settings.py` (`STEP_TOGGLES`), `core/forecasts.py` (`carry_outcomes`), тесты порядка шагов, `tests/test_forecasts.py`, `tests/test_extraction_run.py` (повторное извлечение переносит вопрос), `tests/test_web_settings.py`.
   Что сделать: шаг `forecast_link` после `extraction`; строка в «Платные шаги»; `carry_outcomes` по «Вопросы».
   Образец: 1.8; существующие тесты `carry_outcomes`.
@@ -267,7 +267,7 @@
   Читать: «Тик воркера».
   Готово, когда: тест порядка, тест переключателя, тест переноса `question_id`/`polarity` (с исходом и без) — зелёные.
   Документация: ARCHITECTURE «Тик воркера», «Настройки» (`forecast_link_enabled`), абзац о `carry_outcomes`.
-- [ ] 2.7 Рейтинг по вопросам и `/forecasts`
+- [x] 2.7 Рейтинг по вопросам и `/forecasts`
   Файлы: `core/forecasts.py` (`channel_ratings`, строки списка: `question_id`), `web/routes/forecasts.py` (`change_outcome`: прогноз с вопросом → 400 «Исход ставится вопросу»), шаблоны `/forecasts` (`_forecast_row.html`: ссылка «Вопрос №…», кнопок исхода нет у прогноза с вопросом), `tests/test_forecasts.py`, `tests/test_web_forecasts.py`.
   Что сделать: рейтинг из «Вопросы».
   Образец: `channel_ratings` и его тесты.
@@ -275,7 +275,7 @@
   Читать: «Сводки…» (рейтинг).
   Готово, когда: тесты — три прогноза канала по одному вопросу дают одну запись со средним Brier; без вопроса — как раньше; кнопки нет и POST даёт 400 — зелёные.
   Документация: ARCHITECTURE абзац «Рейтинг канала».
-- [ ] 2.8 Страница `/questions`
+- [x] 2.8 Страница `/questions`
   Файлы: `core/questions/stats.py` (`question_rows(session, status, sort, page, now)`, `question_stats`), `web/routes/questions.py`, `web/app.py`, `web/templating.py`, `web/routes/pages.py`, `web/templates/questions.html`, `tests/test_questions_stats.py`, `tests/test_web_questions.py`.
   Что сделать: фильтры `open` / `due` / `resolved` (по `deadline` и `outcome`, как `forecast_status`), колонки: вопрос, срок, исход, каналы, консенсус, разброс, по сторонам; сортировка «самые спорные»; только собственные посты; слитые скрыты; по 50.
   Образец: `web/routes/forecasts.py` (`forecasts_index`, фильтры, пагинация).
@@ -283,7 +283,7 @@
   Читать: нет.
   Готово, когда: тесты статистики (повтор поста не считается; последний прогноз канала побеждает; `opposite` → `1 − p`; разброс; стороны) и страницы (фильтры, сортировка, `page=0` → 422) — зелёные.
   Документация: `web/CLAUDE.md`, `core/questions/CLAUDE.md`.
-- [ ] 2.9 Страница вопроса
+- [x] 2.9 Страница вопроса
   Файлы: `web/routes/questions.py`, `web/templates/question.html` (+ части `_*.html` при HTMX), `tests/test_web_questions.py`, `tests/test_web_ui.py`.
   Что сделать: `/questions/{id}`: текст, критерий, срок, исход и форма исхода (`POST /questions/{id}/outcome` → `set_question_outcome`); прогнозы по каналам по дате (пересмотры) со скорректированной вероятностью и полярностью; у прогноза — перепривязка (`POST /forecasts/{fid}/question`: `question_id`, `polarity`; `link_forecast`) и отвязка (`POST /forecasts/{fid}/unlink`); объединение (`POST /questions/{id}/merge`, `target_id`, `hx-confirm`). Слитый вопрос → ссылка на целевой. Ошибки — 400, откат.
   Образец: `change_outcome` в `web/routes/forecasts.py`; `HX-Redirect`/303 — `web/routes/drafts.py`.
@@ -291,7 +291,7 @@
   Читать: нет.
   Готово, когда: тесты действий (исход всем прогнозам; перепривязка с наследованием; отвязка; слияние; конфликт исходов → 400 и ничего не изменилось) и деталь в `test_web_ui.py` — зелёные.
   Документация: `web/CLAUDE.md`, ARCHITECTURE «Поток данных» (исход вопроса ставит автор).
-- [ ] 2.10 Проверка пункта и СТОП
+- [x] 2.10 (исполнительная часть выполнена; проверка вживую — за автором, переносится в CHECKLIST) Проверка пункта и СТОП
   Что сделать (исполнитель): все тесты, линтер, `test_docs.py`; сверка рецептов 1, 3–6.
   **СТОП — автору:** 1) пересобрать; 2) включить «Привязка прогнозов» на `/settings`; 3) через несколько тиков открыть `/questions`: вопросы утвердительные, по-русски, без оговорок; одинаковые прогнозы разных каналов в одном вопросе; 4) проверить полярность на 3–5 прогнозах; при ошибках — новая версия промпта на `/prompts`; 5) посмотреть расход `forecast_link` (история даст разовый всплеск); решить, оставить ли шаг включённым.
   Готово, когда: автор подтвердил или записал замечания.

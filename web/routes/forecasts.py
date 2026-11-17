@@ -163,6 +163,14 @@ def change_outcome(
     (empty response); the counter updates on the next page load.
     """
     htmx = request.headers.get("hx-request") == "true"
+    linked = session.get(Forecast, forecast_id)
+    if linked is not None and linked.question_id is not None:
+        # The outcome of a forecast with a question is set on the question (`set_question_outcome`).
+        message = "Исход ставится вопросу"
+        if htmx:
+            html = f'<tr><td colspan="7"><p class="status fail">{escape(message)}</p></td></tr>'
+            return HTMLResponse(html, status_code=400)
+        raise HTTPException(400, message)
     try:
         forecast = set_outcome(session, forecast_id, None if outcome == CLEAR else outcome)
     except LookupError as e:

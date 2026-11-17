@@ -30,6 +30,7 @@ from core.metrics.runs import metric_runs_step
 from core.profile.profile import profile_step
 from core.profile.quick import quick_analysis_step
 from core.prompts import sync_prompts_at_startup
+from core.questions.link import forecast_link_step
 from core.secrets_box import fallback_key_in_use
 from core.telegram_setup import ClientParams
 from core.worker_status import build_status, write_status
@@ -100,6 +101,10 @@ def _extraction(session: Session) -> int:
     return extraction_step(session, EXTRACTION_BATCHES_PER_TICK)
 
 
+def _forecast_link(session: Session) -> int:
+    return forecast_link_step(session)
+
+
 def _metric_runs(session: Session) -> int:
     return metric_runs_step(session, METRIC_RUN_BATCHES_PER_TICK)
 
@@ -120,6 +125,7 @@ def _profile(session: Session) -> int:
 LLM_STEPS: list[tuple[str, Callable[[Session], int]]] = [
     ("channel_quick", _channel_quick),
     ("extraction", _extraction),
+    ("forecast_link", _forecast_link),
     ("metric_runs", _metric_runs),
     ("digest", _digest),
     ("theses", _theses),
@@ -130,6 +136,7 @@ LLM_STEPS: list[tuple[str, Callable[[Session], int]]] = [
 STEP_ROUTES = {
     "channel_quick": "channel_quick",
     "extraction": "extraction",
+    "forecast_link": "forecast_link",
     "metric_runs": "metric_run",
     "digest": "digest",
     "theses": "theses",

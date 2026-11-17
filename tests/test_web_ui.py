@@ -23,7 +23,9 @@ from core.db.models import (
 from core.db.settings import set_setting
 from core.forecasts import FORECAST_STATUSES, local_today
 from core.llm_gateway import registry as reg
+from core.questions.store import create_question
 from tests.test_forecasts import add_forecast, make_channel, make_extraction
+from tests.test_questions_stats import position
 from tests.test_web_channels import add_extraction as channels_extraction
 from tests.test_web_channels import make_channel as channels_make
 from tests.test_web_channels import make_post as channels_post
@@ -446,6 +448,16 @@ def test_story_page_renders(client, db):
     post = digest_post(db, digest_channel(db, 32), 12)
     stories_link(db, story, digest, post)
     assert_page(client.get(f"/stories/{story.id}"))
+
+
+def test_question_page_renders(client, db):
+    question = create_question(db, "Будет ли рост?", "Рост выше 2%", local_today())
+    position(db, make_channel(db, 33), 1, question, 0.6)
+    assert_page(client.get(f"/questions/{question.id}"))
+    merged = create_question(db, "Слитый вопрос")
+    merged.merged_into_id = question.id
+    db.flush()
+    assert_page(client.get(f"/questions/{merged.id}"))
 
 
 @pytest.mark.parametrize("status", ["draft", "approved", "publishing", "published"])

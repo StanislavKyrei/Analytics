@@ -30,6 +30,7 @@ from core.db.models import (
     PostVersion,
     Prompt,
     PromptSnapshot,
+    Question,
     Setting,
     Story,
     StoryPost,
@@ -2284,4 +2285,181 @@ def test_migration_0021_downgrade_drops_theses_prompts():
             conn.execute(
                 text("INSERT INTO prompts (kind, version, text) VALUES ('theses', 2, 'p')")
             )
+        engine.dispose()
+
+
+def _question(db, text="Будет ли X?", **kwargs) -> Question:
+    row = Question(text=text, **kwargs)
+    db.add(row)
+    db.flush()
+    return row
+
+
+def test_question_defaults(db):
+    question = _question(db)
+    db.refresh(question)
+    assert question.created_at.tzinfo is not None
+    assert question.criterion is None and question.deadline is None
+    assert question.outcome is None and question.resolved_at is None
+    assert question.hint is None and question.hint_at is None
+    assert question.merged_into_id is None
+
+
+def test_question_outcome_check(db):
+    for index, outcome in enumerate(("yes", "no", "void", None)):
+        _question(db, text=f"q{index}", outcome=outcome)
+
+    with pytest.raises(IntegrityError, match="ck_questions_outcome"):
+        _question(db, text="q9", outcome="maybe")
+
+
+def test_question_hint_is_jsonb_and_merge_target_set_null_on_delete(db):
+    target = _question(db, text="target")
+    source = _question(db, text="source", merged_into_id=target.id, hint={"outcome": "yes"})
+    db.refresh(source)
+    assert source.hint == {"outcome": "yes"}
+
+    db.delete(target)
+    db.flush()
+    db.refresh(source)
+    assert source.merged_into_id is None
+
+
+def test_question_indexes_exist(db):
+    indexes = {i["name"]: i for i in inspect(db.get_bind()).get_indexes("questions")}
+    assert indexes["ix_questions_deadline"]["column_names"] == ["deadline"]
+    assert "ix_questions_text_trgm" in indexes
+    definition = db.execute(
+        text("SELECT indexdef FROM pg_indexes WHERE indexname = 'ix_questions_text_trgm'")
+    ).scalar()
+    assert "gin" in definition and "gin_trgm_ops" in definition
+    forecast_indexes = {i["name"] for i in inspect(db.get_bind()).get_indexes("forecasts")}
+    assert "ix_forecasts_question_id" in forecast_indexes
+
+
+def test_similarity_function_works(db):
+    _question(db, text="Подпишут ли соглашение о нефти до конца года")
+    _question(db, text="Совсем другая тема про футбол")
+
+    rows = (
+        db.execute(
+            text(
+                "SELECT text FROM questions WHERE similarity(text, :q) >= 0.15 "
+                "ORDER BY similarity(text, :q) DESC"
+            ),
+            {"q": "Соглашение о нефти будет подписано до конца года?"},
+        )
+        .scalars()
+        .all()
+    )
+
+    assert rows == ["Подпишут ли соглашение о нефти до конца года"]
+
+
+def test_forecast_link_defaults(db):
+    forecast = _forecast(db, _extraction(db, _post_in_db(db), _snapshot(db)))
+    db.refresh(forecast)
+    assert forecast.question_id is None
+    assert forecast.polarity is None
+    assert forecast.link_attempts == 0
+
+
+def test_forecast_polarity_check(db):
+    extraction = _extraction(db, _post_in_db(db), _snapshot(db))
+    question = _question(db)
+    _forecast(db, extraction, claim="c1", question_id=question.id, polarity="same")
+    _forecast(db, extraction, claim="c2", question_id=question.id, polarity="opposite")
+    _forecast(db, extraction, claim="c3", polarity="same")  # polarity without a question is fine
+
+    with pytest.raises(IntegrityError, match="ck_forecasts_polarity"):
+        _forecast(db, extraction, claim="c4", question_id=question.id, polarity="maybe")
+
+
+def test_forecast_question_requires_polarity(db):
+    extraction = _extraction(db, _post_in_db(db), _snapshot(db))
+    question = _question(db)
+
+    with pytest.raises(IntegrityError, match="ck_forecasts_question_polarity"):
+        _forecast(db, extraction, question_id=question.id)
+
+
+def test_forecast_question_must_exist(db):
+    extraction = _extraction(db, _post_in_db(db), _snapshot(db))
+    with pytest.raises(IntegrityError):
+        _forecast(db, extraction, question_id=999999, polarity="same")
+
+
+def test_prompt_kind_accepts_forecast_link(db):
+    prompt = _prompt(db, kind="forecast_link")
+    assert prompt.kind == "forecast_link"
+    assert "forecast_link" in PROMPT_KINDS
+
+
+def test_migration_0022_downgrades_to_0021_with_forecasts_and_prompts():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "head")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            channel_id = conn.execute(
+                text("INSERT INTO channels (tg_id, username) VALUES (1, 'c') RETURNING id")
+            ).scalar()
+            post_id = conn.execute(
+                text(
+                    "INSERT INTO posts (channel_id, tg_msg_id, date, text) "
+                    "VALUES (:c, 1, now(), 't') RETURNING id"
+                ),
+                {"c": channel_id},
+            ).scalar()
+            conn.execute(text("INSERT INTO prompt_snapshots (hash, text) VALUES ('h', 'p')"))
+            extraction_id = conn.execute(
+                text(
+                    "INSERT INTO extractions (post_id, snapshot_hash, model, data) "
+                    "VALUES (:p, 'h', 'm', CAST('{}' AS jsonb)) RETURNING id"
+                ),
+                {"p": post_id},
+            ).scalar()
+            question_id = conn.execute(
+                text("INSERT INTO questions (text) VALUES ('q') RETURNING id")
+            ).scalar()
+            conn.execute(
+                text(
+                    "INSERT INTO forecasts (post_id, extraction_id, claim_local_id, text, "
+                    "question_id, polarity) VALUES (:p, :e, 'c1', 'f', :q, 'opposite')"
+                ),
+                {"p": post_id, "e": extraction_id, "q": question_id},
+            )
+            prompt_id = conn.execute(
+                text(
+                    "INSERT INTO prompts (kind, version, text) VALUES ('forecast_link', 1, 'p') "
+                    "RETURNING id"
+                )
+            ).scalar()
+            conn.execute(text("UPDATE prompt_snapshots SET prompt_id = :p"), {"p": prompt_id})
+            conn.execute(
+                text("INSERT INTO prompts (kind, version, text) VALUES ('digest', 99, 'd')")
+            )
+
+        command.downgrade(config, "0021")
+        inspector = inspect(engine)
+        assert "questions" not in inspector.get_table_names()
+        columns = {c["name"] for c in inspector.get_columns("forecasts")}
+        assert not {"question_id", "polarity", "link_attempts"} & columns
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM forecasts")).scalar() == 1
+            link = conn.execute(text("SELECT count(*) FROM prompts WHERE kind = 'forecast_link'"))
+            assert link.scalar() == 0
+            digest = conn.execute(text("SELECT count(*) FROM prompts WHERE kind = 'digest'"))
+            assert digest.scalar() == 1
+            assert conn.execute(text("SELECT prompt_id FROM prompt_snapshots")).scalar() is None
+            # the extension stays after downgrade
+            ext = conn.execute(text("SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm'"))
+            assert ext.scalar() == 1
+        with pytest.raises(IntegrityError, match="ck_prompts_kind"), engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO prompts (kind, version, text) VALUES ('forecast_link', 2, 'p')")
+            )
+
+        command.upgrade(config, "head")
+        assert "questions" in inspect(engine).get_table_names()
         engine.dispose()

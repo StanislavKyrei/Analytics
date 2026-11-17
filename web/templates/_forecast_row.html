@@ -2,7 +2,7 @@
 {% import "_ui.html" as ui %}
 {% set f = r.forecast %}
 <tr id="forecast-{{ f.id }}">
-  <td class="text">{{ f.text }}{% if r.from_previous %}<br><span class="hint">из прошлого извлечения</span>{% endif %}{% if f.condition %}<br><span class="hint">Условие: {{ f.condition }}</span>{% endif %}{% if f.criterion %}<br><span class="hint">Критерий: {{ f.criterion }}</span>{% endif %}</td>
+  <td class="text">{{ f.text }}{% if r.from_previous %}<br><span class="hint">из прошлого извлечения</span>{% endif %}{% if f.condition %}<br><span class="hint">Условие: {{ f.condition }}</span>{% endif %}{% if f.criterion %}<br><span class="hint">Критерий: {{ f.criterion }}</span>{% endif %}{% if f.question_id %}<br><span class="hint"><a href="/questions/{{ f.question_id }}">Вопрос №{{ f.question_id }}</a></span>{% endif %}</td>
   <td class="num">{% if f.probability is none %}—{% else %}<span class="prob">{{ (f.probability * 100)|round|int }}% <progress value="{{ (f.probability * 100)|round|int }}" max="100"></progress></span>{% endif %}</td>
   <td>{% if f.deadline %}{{ f.deadline.strftime("%d.%m.%Y") }}{% elif f.deadline_text %}{{ f.deadline_text }}{% else %}—{% endif %}</td>
   <td><a href="/channels/{{ r.channel_id }}">{% if r.channel_username %}@{{ r.channel_username }}{% else %}канал {{ r.channel_id }}{% endif %}</a></td>
@@ -10,7 +10,9 @@
   <td>{{ ui.status_badge(r.status, status_labels.get(r.status, r.status) ~ ((": " ~ outcome_labels.get(f.outcome, f.outcome)) if f.outcome else "")) }}{% if f.outcome %}<br><span class="hint">{{ f.resolved_at|local_dt }}</span>{% endif %}</td>
   <td>
     <div class="btn-group">
-    {% if f.outcome is none %}
+    {% if f.question_id %}
+    <span class="hint">Исход ставится вопросу</span>
+    {% elif f.outcome is none %}
     {% for value, label, tone in (("yes", "Да", "ok"), ("no", "Нет", "danger"), ("void", "Аннулировать", "ghost")) %}
     <form method="post" action="/forecasts/{{ f.id }}/outcome" class="inline"
           hx-post="/forecasts/{{ f.id }}/outcome" hx-target="#forecast-{{ f.id }}" hx-swap="outerHTML">

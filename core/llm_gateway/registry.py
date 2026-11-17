@@ -32,6 +32,7 @@ ROUTE_KEYS = (
     "channel_quick",
     "profile",
     "theses",
+    "forecast_link",
 )
 ROUTE_LABELS = {
     "default": "По умолчанию",
@@ -42,6 +43,7 @@ ROUTE_LABELS = {
     "channel_quick": "Быстрый анализ канала",
     "profile": "Профиль канала",
     "theses": "Тезисы",
+    "forecast_link": "Привязка прогнозов к вопросам",
 }
 
 MAX_NAME = 200

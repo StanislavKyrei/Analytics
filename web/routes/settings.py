@@ -42,6 +42,7 @@ PURPOSE_LABELS = {
     "profile": "профиль канала",
     "draft": "черновик поста",
     "theses": "тезисы",
+    "forecast_link": "привязка прогнозов",
 }
 
 router = APIRouter()
@@ -437,6 +438,7 @@ SECTIONS = ("limits", "digest_times", "confidence", "roles", "schools", "sides",
 # bool, `False` by default in code; the step itself reads it first (`get_setting(..., False)`).
 STEP_TOGGLES = [
     ("theses_enabled", "Тезисы", "theses"),
+    ("forecast_link_enabled", "Привязка прогнозов", "forecast_link"),
 ]
 # Prices and peak hours are edited on the model card (/llm); parse_prices, parse_peak_hours and
 # PRICE_FIELDS are shared with it.

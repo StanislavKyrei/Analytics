@@ -36,10 +36,12 @@ PROMPT_KINDS = (
     "profile",
     "draft",
     "theses",
+    "forecast_link",
 )
 THESIS_STANCES = ("support", "oppose")
 EXTRACTION_REVIEWS = ("ok", "wrong")
 FORECAST_OUTCOMES = ("yes", "no", "void")
+FORECAST_POLARITIES = ("same", "opposite")
 METRIC_TYPES = ("number", "scale", "boolean", "choice", "text", "list")
 METRIC_STATUSES = ("draft", "active", "off")
 METRIC_RUN_STATUSES = ("pending", "running", "done", "stopped")
@@ -341,8 +343,13 @@ class Forecast(Base):
     __table_args__ = (
         UniqueConstraint("extraction_id", "claim_local_id", name="uq_forecasts_extraction_claim"),
         CheckConstraint(_in_list("outcome", FORECAST_OUTCOMES), name="ck_forecasts_outcome"),
+        CheckConstraint(_in_list("polarity", FORECAST_POLARITIES), name="ck_forecasts_polarity"),
+        CheckConstraint(
+            "question_id IS NULL OR polarity IS NOT NULL", name="ck_forecasts_question_polarity"
+        ),
         Index("ix_forecasts_deadline", "deadline"),
         Index("ix_forecasts_post", "post_id"),
+        Index("ix_forecasts_question_id", "question_id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -361,6 +368,41 @@ class Forecast(Base):
     probability: Mapped[float | None] = mapped_column(Float)
     outcome: Mapped[str | None] = mapped_column(String)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Canonical question the forecast is linked to; `polarity` says whether the forecast
+    # agrees with the question ("same") or states its opposite ("opposite").
+    question_id: Mapped[int | None] = mapped_column(ForeignKey("questions.id"))
+    polarity: Mapped[str | None] = mapped_column(String)
+    link_attempts: Mapped[int] = mapped_column(Integer, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Question(Base):
+    """A canonical question that forecasts of different channels are linked to."""
+
+    __tablename__ = "questions"
+    __table_args__ = (
+        CheckConstraint(_in_list("outcome", FORECAST_OUTCOMES), name="ck_questions_outcome"),
+        Index("ix_questions_deadline", "deadline"),
+        Index(
+            "ix_questions_text_trgm",
+            "text",
+            postgresql_using="gin",
+            postgresql_ops={"text": "gin_trgm_ops"},
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    text: Mapped[str] = mapped_column(Text)
+    criterion: Mapped[str | None] = mapped_column(Text)
+    deadline: Mapped[date | None] = mapped_column(Date)
+    outcome: Mapped[str | None] = mapped_column(String)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # {"outcome": "yes" | "no" | "unclear", "post_ids": [...], "reason": ...} or {"error": ...}.
+    hint: Mapped[dict | None] = mapped_column(JSONB)
+    hint_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    merged_into_id: Mapped[int | None] = mapped_column(
+        ForeignKey("questions.id", ondelete="SET NULL")
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

@@ -27,6 +27,7 @@ MENU = [
     ("/", "Сводка"),
     ("/stories", "Сюжеты"),
     ("/channels", "Каналы"),
+    ("/questions", "Вопросы"),
     ("/metrics", "Метрики"),
     ("/prompts", "Промпты"),
     ("/gold", "Эталон"),
@@ -48,7 +49,7 @@ STATUS_LABELS = {
 
 # Sidebar groups: paths only, titles come from MENU.
 MENU_GROUPS = [
-    ("Анализ", ["/", "/stories", "/channels", "/forecasts", "/metrics"]),
+    ("Анализ", ["/", "/stories", "/channels", "/questions", "/forecasts", "/metrics"]),
     ("Публикация", ["/drafts"]),
     ("Система", ["/prompts", "/gold", "/settings", "/llm", "/dev"]),
 ]

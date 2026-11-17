@@ -9,6 +9,7 @@ IMPLEMENTED = {
     "/",
     "/stories",
     "/channels",
+    "/questions",
     "/metrics",
     "/prompts",
     "/gold",

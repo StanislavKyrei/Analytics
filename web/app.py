@@ -20,6 +20,7 @@ from web.routes import (
     pages,
     posts,
     prompts,
+    questions,
     settings,
     stories,
 )
@@ -43,6 +44,7 @@ app.include_router(digests.router)
 app.include_router(stories.router)
 app.include_router(drafts.router)
 app.include_router(channels.router)
+app.include_router(questions.router)
 app.include_router(forecasts.router)
 app.include_router(metrics.router)
 app.include_router(posts.router)

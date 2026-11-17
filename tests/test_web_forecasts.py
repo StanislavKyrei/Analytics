@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from core.db.models import Channel, Forecast
 from core.forecasts import local_today
+from core.questions.store import create_question
 from tests.test_forecasts import add_forecast, make_channel, make_extraction
 from web.app import app
 from web.deps import get_session
@@ -445,3 +446,64 @@ def test_channel_page_rating_block_other_channel_not_mixed(client, db):
 @pytest.mark.parametrize("page", ["0", "-1", "10001", str(10**20)])
 def test_page_out_of_range_is_422(client, page):
     assert client.get("/forecasts", params={"page": page}).status_code == 422
+
+
+# --- forecasts with a question ---
+
+
+def seed_question_forecast(db: Session, outcome: str | None = None) -> tuple[int, int]:
+    channel = make_channel(db, 1, "alpha")
+    post, extraction = make_extraction(db, channel, 1)
+    question = create_question(db, "Нефть выше 100?")
+    forecast = add_forecast(
+        db,
+        post,
+        extraction,
+        "q",
+        text="Нефть вырастет",
+        question_id=question.id,
+        polarity="same",
+        outcome=outcome,
+        deadline=local_today() - timedelta(days=1),
+    )
+    db.commit()
+    return forecast.id, question.id
+
+
+@pytest.mark.parametrize("outcome", [None, "yes"])
+def test_question_forecast_row_has_link_and_no_outcome_buttons(client, db, outcome):
+    forecast_id, question_id = seed_question_forecast(db, outcome)
+    html = client.get("/forecasts?tab=all").text
+    assert f'<a href="/questions/{question_id}">Вопрос №{question_id}</a>' in html
+    assert f'action="/forecasts/{forecast_id}/outcome"' not in html
+    for label in (">Да<", ">Нет<", ">Аннулировать<", ">Сбросить<"):
+        assert label not in html
+
+
+def test_forecast_without_question_has_no_question_link(client, db):
+    seed(db)
+    html = client.get("/forecasts").text
+    assert "Вопрос №" not in html
+    assert ">Да<" in html
+
+
+@pytest.mark.parametrize("htmx", [True, False])
+def test_outcome_of_forecast_with_question_is_400_and_changes_nothing(client, db, htmx):
+    forecast_id, _ = seed_question_forecast(db)
+    response = client.post(
+        f"/forecasts/{forecast_id}/outcome",
+        data={"outcome": "yes", "tab": "due"},
+        headers=HX if htmx else {},
+    )
+    assert response.status_code == 400
+    assert "Исход ставится вопросу" in response.text
+    assert outcome_of(db, forecast_id) is None
+
+
+def test_reset_outcome_of_forecast_with_question_is_400(client, db):
+    forecast_id, _ = seed_question_forecast(db, "yes")
+    response = client.post(
+        f"/forecasts/{forecast_id}/outcome", data={"outcome": "none", "tab": "all"}, headers=HX
+    )
+    assert response.status_code == 400
+    assert outcome_of(db, forecast_id) == "yes"

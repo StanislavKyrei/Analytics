@@ -20,6 +20,7 @@ from core.forecasts import (
     smoothed,
     unverifiable,
 )
+from core.questions.store import create_question, set_question_outcome
 
 NOW = datetime(2026, 6, 15, 12, tzinfo=UTC)  # 15 June in Tbilisi
 TODAY = date(2026, 6, 15)
@@ -590,3 +591,144 @@ def test_carry_outcomes_repeated_call_does_not_move_again(db):
     assert carry_outcomes(db, post.id, [new]) == 0  # the new one already has an outcome
 
     assert (new.outcome, new.resolved_at) == ("yes", RESOLVED) and old.outcome is None
+
+
+def test_carry_outcomes_moves_question_and_polarity_with_outcome(db):
+    post, old_extraction = make_extraction(db, make_channel(db, 8007), 1)
+    question = create_question(db, "Подорожает ли нефть до 100")
+    old = add_forecast(
+        db, post, old_extraction, "c1", text="Нефть подорожает до 100",
+        outcome="no", resolved_at=RESOLVED, question_id=question.id, polarity="opposite",
+    )  # fmt: skip
+    new_extraction = second_extraction(db, post, old_extraction)
+    new = add_forecast(db, post, new_extraction, "c1", text="Нефть подорожает до 100")
+
+    assert carry_outcomes(db, post.id, [new]) == 1
+
+    assert (new.outcome, new.resolved_at) == ("no", RESOLVED)
+    assert (new.question_id, new.polarity) == (question.id, "opposite")
+    assert (old.outcome, old.resolved_at, old.question_id, old.polarity) == (None,) * 4
+
+
+def test_carry_outcomes_moves_question_without_outcome(db):
+    post, old_extraction = make_extraction(db, make_channel(db, 8008), 1)
+    question = create_question(db, "Подорожает ли нефть до 100")
+    old = add_forecast(
+        db, post, old_extraction, "c1", text="Нефть подорожает до 100",
+        question_id=question.id, polarity="same",
+    )  # fmt: skip
+    new_extraction = second_extraction(db, post, old_extraction)
+    new = add_forecast(db, post, new_extraction, "c1", text="Нефть подорожает до 100")
+
+    assert carry_outcomes(db, post.id, [new]) == 1
+
+    assert (new.question_id, new.polarity, new.outcome) == (question.id, "same", None)
+    assert (old.question_id, old.polarity) == (None, None)
+
+
+def test_carry_outcomes_keeps_question_on_old_when_text_differs(db):
+    post, old_extraction = make_extraction(db, make_channel(db, 8009), 1)
+    question = create_question(db, "Подорожает ли нефть до 100")
+    old = add_forecast(
+        db, post, old_extraction, "c1", text="Нефть подорожает до 100",
+        question_id=question.id, polarity="same",
+    )  # fmt: skip
+    new_extraction = second_extraction(db, post, old_extraction)
+    new = add_forecast(db, post, new_extraction, "c1", text="Золото упадёт ниже 2000 долларов")
+
+    assert carry_outcomes(db, post.id, [new]) == 0
+
+    assert new.question_id is None and new.polarity is None
+    assert (old.question_id, old.polarity) == (question.id, "same")
+
+
+# --- rating by questions ---
+
+
+def question_forecast(db, post, extraction, local_id, question, polarity="same", **kw):
+    return add_forecast(
+        db, post, extraction, local_id, question_id=question.id, polarity=polarity, **kw
+    )
+
+
+def test_channel_ratings_three_forecasts_one_question_is_one_entry(db):
+    channel = make_channel(db, 1)
+    question = create_question(db, "Нефть выше 100?")
+    for i, p in enumerate((0.9, 0.7, 0.5)):
+        post, extraction = make_extraction(db, channel, i + 1)
+        question_forecast(db, post, extraction, "c1", question, outcome="yes", probability=p)
+    (rating,) = channel_ratings(db)
+    assert rating.n == 1
+    assert rating.brier == pytest.approx((0.01 + 0.09 + 0.25) / 3)
+    assert rating.hit_share == 1.0  # mean probability 0.7 and the question came true
+
+
+def test_channel_ratings_question_entry_weighs_as_one_forecast(db):
+    channel = make_channel(db, 1)
+    question = create_question(db, "Вопрос")
+    for i, p in enumerate((1.0, 1.0, 1.0)):
+        post, extraction = make_extraction(db, channel, i + 1)
+        question_forecast(db, post, extraction, "c1", question, outcome="yes", probability=p)
+    post, extraction = make_extraction(db, channel, 10)
+    add_forecast(db, post, extraction, "c1", outcome="no", probability=1.0)  # no question
+    (rating,) = channel_ratings(db)
+    assert rating.n == 2
+    assert rating.brier == pytest.approx(0.5)  # (0.0 + 1.0) / 2, not 1/4
+
+
+def test_channel_ratings_same_question_different_channels_two_entries(db):
+    question = create_question(db, "Вопрос")
+    for tg_id in (1, 2):
+        channel = make_channel(db, tg_id)
+        post, extraction = make_extraction(db, channel, 1)
+        question_forecast(db, post, extraction, "c1", question, outcome="yes", probability=0.8)
+    assert sorted(r.n for r in channel_ratings(db)) == [1, 1]
+
+
+def test_channel_ratings_opposite_polarity_uses_adjusted_probability(db):
+    channel = make_channel(db, 1)
+    question = create_question(db, "Вопрос")
+    post1, extraction1 = make_extraction(db, channel, 1)
+    post2, extraction2 = make_extraction(db, channel, 2)
+    same = question_forecast(db, post1, extraction1, "c1", question, "same", probability=0.9)
+    opposite = question_forecast(
+        db, post2, extraction2, "c1", question, "opposite", probability=0.1
+    )
+    set_question_outcome(db, question, "yes")
+    assert (same.outcome, opposite.outcome) == ("yes", "no")
+    (rating,) = channel_ratings(db)
+    assert rating.n == 1
+    assert rating.brier == pytest.approx(0.01)  # both say 0.9 for the question
+    assert rating.hit_share == 1.0
+
+
+def test_channel_ratings_opposite_forecast_that_missed(db):
+    channel = make_channel(db, 1)
+    question = create_question(db, "Вопрос")
+    post, extraction = make_extraction(db, channel, 1)
+    question_forecast(db, post, extraction, "c1", question, "opposite", probability=0.8)
+    set_question_outcome(db, question, "yes")  # the forecast said "no" with 0.8
+    (rating,) = channel_ratings(db)
+    assert rating.brier == pytest.approx(0.64)
+    assert rating.hit_share == 0.0
+
+
+def test_channel_ratings_question_without_probability_counts_only_in_hit_share(db):
+    channel = make_channel(db, 1)
+    question = create_question(db, "Вопрос")
+    post, extraction = make_extraction(db, channel, 1)
+    question_forecast(db, post, extraction, "c1", question, outcome="yes")
+    (rating,) = channel_ratings(db)
+    assert rating.n == 0
+    assert rating.brier is None
+    assert rating.hit_share == 1.0
+
+
+def test_channel_ratings_question_void_or_open_not_counted(db):
+    channel = make_channel(db, 1)
+    question = create_question(db, "Вопрос")
+    post, extraction = make_extraction(db, channel, 1)
+    question_forecast(db, post, extraction, "c1", question, outcome="void", probability=0.8)
+    post, extraction = make_extraction(db, channel, 2)
+    question_forecast(db, post, extraction, "c1", question, probability=0.8)
+    assert channel_ratings(db) == []

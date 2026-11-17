@@ -17,5 +17,5 @@
 - Код запечён в образ: после правки — `docker compose up -d --build`, иначе работает старый воркер.
 
 ## Как проверить
-- `tests/test_worker_health.py` (пульс, пинг монитора), `tests/test_worker_status.py` (`record_status`), `tests/test_extraction_step.py` (`run_llm_steps`: пропуск шагов, ошибки шлюза), порядок шагов — `tests/test_profile_quick.py`, шаги сводки и тезисов — `tests/test_digest_schedule.py`. Команды — корневой `CLAUDE.md`, «Команды».
+- `tests/test_worker_health.py` (пульс, пинг монитора), `tests/test_worker_status.py` (`record_status`), `tests/test_extraction_step.py` (`run_llm_steps`: пропуск шагов, ошибки шлюза), порядок шагов — `tests/test_profile_quick.py`, шаги сводки, тезисов и `forecast_link` — `tests/test_digest_schedule.py`. Команды — корневой `CLAUDE.md`, «Команды».
 - Логи: `docker compose logs worker --since 10m`.

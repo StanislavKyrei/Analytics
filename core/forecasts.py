@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from core.config import get_settings
 from core.db.models import FORECAST_OUTCOMES, Channel, Extraction, Forecast, Post
 from core.extraction.quotes import QUOTE_THRESHOLD, normalize
+from core.questions.store import adjusted, outcome_for
 
 FORECAST_STATUSES = ("open", "due", "resolved", "unverifiable")
 # A channel's Brier score is shown from this number of rated forecasts.
@@ -135,14 +136,15 @@ def same_forecast(a: str | None, b: str | None) -> bool:
 
 
 def carry_outcomes(session: Session, post_id: int, new_forecasts: Sequence[Forecast]) -> int:
-    """Move outcomes of the post's forecasts from past extractions to `new_forecasts`.
+    """Move outcomes and question links of the post's old forecasts to `new_forecasts`.
 
-    Old forecasts of the post with an outcome (from extractions other than the new ones) are
-    matched with the new ones one to one, best match above the threshold first. The outcome and
-    `resolved_at` are moved: set on the new forecast and cleared on the old one (no duplicates).
-    Flushes; the caller commits. Returns the number of moved outcomes.
+    Old forecasts of the post with an outcome or a question (from extractions other than the
+    new ones) are matched with the new ones one to one, best match above the threshold first.
+    The outcome, `resolved_at`, `question_id` and `polarity` are moved: set on the new forecast
+    and cleared on the old one (no duplicates; a forecast with a question but no outcome moves
+    its question too). Flushes; the caller commits. Returns the number of moved forecasts.
     """
-    candidates = [f for f in new_forecasts if f.outcome is None]
+    candidates = [f for f in new_forecasts if f.outcome is None and f.question_id is None]
     if not candidates:
         return 0
     new_extraction_ids = {f.extraction_id for f in new_forecasts}
@@ -151,7 +153,7 @@ def carry_outcomes(session: Session, post_id: int, new_forecasts: Sequence[Forec
         select(Forecast)
         .where(
             Forecast.post_id == post_id,
-            Forecast.outcome.is_not(None),
+            or_(Forecast.outcome.is_not(None), Forecast.question_id.is_not(None)),
             Forecast.extraction_id.not_in(new_extraction_ids),
         )
         .order_by(Forecast.id)
@@ -174,8 +176,12 @@ def carry_outcomes(session: Session, post_id: int, new_forecasts: Sequence[Forec
         old_forecast, new_forecast = old[old_index], candidates[new_index]
         new_forecast.outcome = old_forecast.outcome
         new_forecast.resolved_at = old_forecast.resolved_at
+        new_forecast.question_id = old_forecast.question_id
+        new_forecast.polarity = old_forecast.polarity
         old_forecast.outcome = None
         old_forecast.resolved_at = None
+        old_forecast.question_id = None  # CHECK: no question without polarity
+        old_forecast.polarity = None
         moved += 1
     session.flush()
     return moved
@@ -307,7 +313,8 @@ def smoothed(n: int, b: float | None, b_mean: float | None, k: int = SMOOTHING_K
 class ChannelRating:
     channel_id: int
     username: str | None
-    # Forecasts with outcome yes/no and a probability (they enter Brier).
+    # Rated entries: forecasts without a question and (channel, question) pairs, with yes/no and a
+    # probability (they enter Brier).
     n: int
     brier: float | None
     # None while n < MIN_RATED.
@@ -322,33 +329,78 @@ class ChannelRating:
 def channel_ratings(session: Session) -> list[ChannelRating]:
     """Accuracy rating of channels by visible forecasts (current extraction or with an outcome).
 
-    Channels with at least one yes/no outcome. B_mean is the Brier over all (probability, outcome)
-    pairs of all channels together (a channel with 100 forecasts weighs 100 times a channel with
-    one). Shown channels first (best smoothed first), then the rest by n.
+    Channels with at least one yes/no outcome. A rated entry is a forecast without a question, or
+    all forecasts of one channel on one question: one entry per (channel, question), its Brier is
+    the mean of its forecasts' Brier values and its probability for `hit_share` is their mean
+    adjusted probability (the question's own probability). Brier of a forecast is the same in the
+    forecast's frame and in the question's frame: the outcome of a forecast with `opposite`
+    polarity is already inverted by `set_question_outcome`. B_mean is the mean over the entries of
+    all channels together (a channel with 100 entries weighs 100 times a channel with one). Shown
+    channels first (best smoothed first), then the rest by n.
     """
     stmt = (
         _visible_forecasts()
-        .with_only_columns(Channel.id, Channel.username, Forecast.outcome, Forecast.probability)
+        .with_only_columns(
+            Channel.id,
+            Channel.username,
+            Forecast.outcome,
+            Forecast.probability,
+            Forecast.question_id,
+            Forecast.polarity,
+        )
         .where(Forecast.outcome.in_(("yes", "no")))
+        .order_by(Forecast.id)
     )
     usernames: dict[int, str | None] = {}
-    pairs: dict[int, list[tuple[float, float]]] = {}
+    # Entry: (probability for hit_share, outcome is yes, Brier or None without a probability).
+    entries: dict[int, list[tuple[float | None, bool, float | None]]] = {}
+    # Forecasts of one question: (channel, question) -> [(probability, polarity, question is yes)].
+    grouped: dict[tuple[int, int], list[tuple[float | None, str | None, bool]]] = {}
+    for channel_id, username, outcome, probability, question_id, polarity in session.execute(
+        stmt
+    ).all():
+        usernames[channel_id] = username
+        if question_id is None:
+            score = None
+            if probability is not None:
+                score = brier([(probability, 1.0 if outcome == "yes" else 0.0)])
+            entries.setdefault(channel_id, []).append((probability, outcome == "yes", score))
+        else:
+            question_yes = outcome_for(outcome, polarity) == "yes"
+            grouped.setdefault((channel_id, question_id), []).append(
+                (probability, polarity, question_yes)
+            )
+    for (channel_id, _), items in grouped.items():
+        pairs = [
+            (adjusted(prob, pol), 1.0 if yes else 0.0)
+            for prob, pol, yes in items
+            if prob is not None
+        ]
+        if pairs:
+            hit_probability = sum(p for p, _ in pairs) / len(pairs)
+        else:  # no probabilities: each forecast says "will happen" in its own frame
+            says = [adjusted(1.0, pol) for _, pol, _ in items]
+            hit_probability = sum(says) / len(says)
+        # Entry outcome: the question's, taken from the first forecast (they agree by invariant).
+        entries.setdefault(channel_id, []).append((hit_probability, items[0][2], brier(pairs)))
+    scores: dict[int, list[float]] = {}
     hits: dict[int, int] = {}
     counted: dict[int, int] = {}
-    for channel_id, username, outcome, probability in session.execute(stmt).all():
-        usernames[channel_id] = username
-        # NULL probability counts as "will happen" (> 0.5); exactly 0.5 says nothing either way.
-        if probability is None or probability != 0.5:
-            counted[channel_id] = counted.get(channel_id, 0) + 1
-            expected_yes = probability is None or probability > 0.5
-            hits[channel_id] = hits.get(channel_id, 0) + (expected_yes == (outcome == "yes"))
-        if probability is not None:
-            pairs.setdefault(channel_id, []).append((probability, 1.0 if outcome == "yes" else 0.0))
-    briers = {cid: brier(p) for cid, p in pairs.items()}
-    b_mean = brier(pair for channel_pairs in pairs.values() for pair in channel_pairs)
+    for channel_id, channel_entries in entries.items():
+        for probability, yes, score in channel_entries:
+            # NULL probability counts as "will happen" (> 0.5); exactly 0.5 says nothing either way.
+            if probability is None or probability != 0.5:
+                counted[channel_id] = counted.get(channel_id, 0) + 1
+                expected_yes = probability is None or probability > 0.5
+                hits[channel_id] = hits.get(channel_id, 0) + (expected_yes == yes)
+            if score is not None:
+                scores.setdefault(channel_id, []).append(score)
+    briers = {cid: sum(v) / len(v) for cid, v in scores.items()}
+    all_scores = [score for channel_scores in scores.values() for score in channel_scores]
+    b_mean = sum(all_scores) / len(all_scores) if all_scores else None
     ratings = []
     for channel_id, username in usernames.items():
-        n = len(pairs.get(channel_id, []))
+        n = len(scores.get(channel_id, []))
         b = briers.get(channel_id)
         shown = n >= MIN_RATED
         ratings.append(

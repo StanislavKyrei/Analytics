@@ -653,9 +653,9 @@ def test_stop_between_ticks_sends_no_more_batches(db):
 # --- worker ----------------------------------------------------------------------------------
 
 
-def test_worker_has_metric_runs_step_after_extraction():
+def test_worker_has_metric_runs_step_after_forecast_link():
     names = [name for name, _ in worker_main.LLM_STEPS]
-    assert names.index("metric_runs") == names.index("extraction") + 1
+    assert names.index("metric_runs") == names.index("forecast_link") + 1
     assert worker_main.METRIC_RUN_BATCHES_PER_TICK == 10
 
 

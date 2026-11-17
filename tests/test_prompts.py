@@ -363,6 +363,7 @@ def test_v2_files_load_inactive_next_to_active_v1(db, tmp_path):
 
     expected = [(kind, 2) for kind in _V2_KINDS] + [
         ("theses", 1),
+        ("forecast_link", 1),
         ("extraction", 3),
         ("digest", 3),
         ("digest", 4),
@@ -567,3 +568,56 @@ def test_theses_v1_becomes_active_by_itself_on_any_database(db, tmp_path):
     assert inserted == [("theses", 1)]
     assert _versions(db, "theses") == [(1, True)]
     assert active_prompt(db, "theses").text == _theses_v1_text()
+
+
+def _forecast_link_v1_text() -> str:
+    return (DEFAULT_PROMPTS_DIR / "forecast_link_v1.md").read_text(encoding="utf-8")
+
+
+def test_forecast_link_v1_file_text():
+    text = _forecast_link_v1_text()
+
+    assert "JSON" in text and "Верни только JSON" in text
+    assert "данные из чужих каналов" in text
+    # The request and answer keys are described.
+    request = text.split("## Что в запросе")[1].split("## Вопрос")[0]
+    for name in ("forecast_id", "text", "criterion", "deadline", "candidates", "question_id"):
+        assert name in request
+    answer = text.split("## Формат ответа")[1]
+    for name in ("links", "forecast_id", "match", "polarity", "same", "opposite", "new"):
+        assert name in answer
+    # The rules: affirmative question, one deadline per question, match only from own candidates.
+    assert "утвердительно, без оговорок" in text
+    assert "по-русски" in text
+    assert "разными сроками — разные вопросы" in text
+    assert "только из candidates этого прогноза" in text
+    assert "## Полярность" in text
+
+
+def test_forecast_link_v1_example_is_valid_answer_shape():
+    section = _forecast_link_v1_text().split("Пример (формат")[1]
+    line = next(ln for ln in section.splitlines() if ln.startswith('{"links"'))
+    data = json.loads(line)
+
+    assert data["links"]
+    for link in data["links"]:
+        assert isinstance(link["forecast_id"], int)
+        assert link["polarity"] in ("same", "opposite")
+        assert (link["match"] is None) != (link["new"] is None)
+        if link["new"] is not None:
+            assert link["new"]["text"]
+            assert link["new"]["deadline"] is None or len(link["new"]["deadline"]) == 10
+
+
+def test_forecast_link_v1_becomes_active_by_itself_on_any_database(db, tmp_path):
+    # Next to an active v1 of other kinds, the first version of a new kind is activated.
+    (tmp_path / "digest_v1.md").write_text("сводка", encoding="utf-8")
+    sync_prompt_files(db, tmp_path)
+    source = DEFAULT_PROMPTS_DIR / "forecast_link_v1.md"
+    (tmp_path / "forecast_link_v1.md").write_bytes(source.read_bytes())
+
+    inserted = sync_prompt_files(db, tmp_path)
+
+    assert inserted == [("forecast_link", 1)]
+    assert _versions(db, "forecast_link") == [(1, True)]
+    assert active_prompt(db, "forecast_link").text == _forecast_link_v1_text()

@@ -9,6 +9,7 @@ from core.extraction.build import build_prefix, prefix_hash
 from core.extraction.run import ExtractionFailed, extract_posts, save_results
 from core.forecasts import probability_for
 from core.llm_gateway import LLMBadResponse, LLMResult
+from core.questions.store import create_question, link_forecast, set_question_outcome
 from core.topics import DEFAULT_TOPICS
 
 PROMPT = SimpleNamespace(id=None, text="ПРОМПТ извлечения", version=2)
@@ -706,6 +707,41 @@ def test_reextract_carries_outcome_to_same_forecast(db):
     assert (
         db.scalar(select(func.count()).select_from(Forecast).where(Forecast.outcome == "yes")) == 1
     )
+
+
+def test_reextract_carries_question_and_polarity(db):
+    _set_scale(db)
+    posts = _posts(db, (TEXT1,))
+    first = _reextract(db, posts, [_forecast_claim(QUOTE)])
+    old = db.scalars(select(Forecast).where(Forecast.extraction_id == first.id)).one()
+    question = create_question(db, "Подорожает ли нефть до 100 долларов к весне")
+    link_forecast(db, old, question, "opposite")  # a question but no outcome
+
+    second = _reextract(db, posts, [_forecast_claim(QUOTE)])
+
+    new = db.scalars(select(Forecast).where(Forecast.extraction_id == second.id)).one()
+    db.refresh(old)
+    assert (new.question_id, new.polarity, new.outcome) == (question.id, "opposite", None)
+    assert (old.question_id, old.polarity) == (None, None)
+
+
+def test_reextract_carries_question_together_with_outcome(db):
+    _set_scale(db)
+    posts = _posts(db, (TEXT1,))
+    first = _reextract(db, posts, [_forecast_claim(QUOTE)])
+    old = db.scalars(select(Forecast).where(Forecast.extraction_id == first.id)).one()
+    question = create_question(db, "Подорожает ли нефть до 100 долларов к весне")
+    link_forecast(db, old, question, "opposite")
+    set_question_outcome(db, question, "yes")  # the opposite forecast gets "no"
+
+    second = _reextract(db, posts, [_forecast_claim(QUOTE)])
+
+    new = db.scalars(select(Forecast).where(Forecast.extraction_id == second.id)).one()
+    db.refresh(old)
+    db.refresh(question)
+    assert (new.question_id, new.polarity, new.outcome) == (question.id, "opposite", "no")
+    assert (old.question_id, old.polarity, old.outcome) == (None, None, None)
+    assert question.outcome == "yes"
 
 
 def test_reextract_keeps_outcome_on_old_when_text_differs(db):

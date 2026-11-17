@@ -115,6 +115,7 @@ def test_thinking_enabled_explicitly(db):
         ("draft", 4000),
         ("metric_trial", 4000),
         ("theses", 8000),
+        ("forecast_link", 8000),
         ("ping", 50),
         ("something_new", 8000),
     ],
@@ -666,3 +667,7 @@ def test_get_client_without_key_caches_nothing(db, fake_openai):
         get_client(resolved, env_settings(None), db)
     assert fake_openai.created == []
     assert client_module._clients == {}
+
+
+def test_forecast_link_has_its_own_max_tokens_entry():
+    assert client_module.MAX_TOKENS["forecast_link"] == 8000

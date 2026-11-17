@@ -518,6 +518,7 @@ def test_steps_section_shows_spend_by_purpose(client: TestClient, db: Session):
     add_usage(db, purpose="theses", cost=0.5)
     add_usage(db, purpose="digest", cost=3.0)
     add_usage(db, purpose="theses", cost=9.0, ts=datetime.now(UTC) - timedelta(days=62))
+    add_usage(db, purpose="forecast_link", cost=1.5)
     rows = step_rows(db)
     assert rows == [
         {
@@ -526,10 +527,31 @@ def test_steps_section_shows_spend_by_purpose(client: TestClient, db: Session):
             "purpose": "theses",
             "enabled": False,
             "spent": pytest.approx(0.75),
-        }
+        },
+        {
+            "key": "forecast_link_enabled",
+            "label": "Привязка прогнозов",
+            "purpose": "forecast_link",
+            "enabled": False,
+            "spent": pytest.approx(1.5),
+        },
     ]
     html = client.post("/settings/steps", data={}, headers=HX).text
-    assert "$0.7500" in html
+    assert "$0.7500" in html and "$1.50" in html
+
+
+def test_forecast_link_toggle_is_off_by_default_and_saved(client: TestClient, db: Session):
+    html = client.get("/settings").text
+    assert re.search(r'<input type="checkbox" name="enabled" value="forecast_link_enabled">', html)
+    assert get_setting(db, "forecast_link_enabled") is None
+
+    client.post("/settings/steps", data={"enabled": ["forecast_link_enabled"]})
+    assert get_setting(db, "forecast_link_enabled") is True
+    assert get_setting(db, "theses_enabled") is False  # unchecked key is switched off
+    assert 'value="forecast_link_enabled" checked' in client.get("/settings").text
+
+    client.post("/settings/steps", data={"enabled": ["theses_enabled"]})
+    assert get_setting(db, "forecast_link_enabled") is False
 
 
 def test_saved_roles_feed_channel_form(client: TestClient, db: Session):

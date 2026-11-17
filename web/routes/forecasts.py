@@ -11,10 +11,12 @@ from sqlalchemy.orm import Session
 
 from core.db.models import Channel, Extraction, Forecast, Post
 from core.forecasts import (
+    CALIBRATION_MIN,
     DEFAULT_PAGE_SIZE,
     MIN_RATED,
     ForecastRow,
     all_forecasts,
+    calibration,
     channel_ratings,
     check_status,
     count_forecasts,
@@ -31,6 +33,7 @@ TABS = {
     "all": ("Все", None),
     "unverifiable": ("Непроверяемые", "unverifiable"),
     "rating": ("Рейтинг", None),
+    "calibration": ("Калибровка", None),
 }
 DEFAULT_TAB = "due"
 
@@ -88,10 +91,16 @@ def forecasts_index(
     fixed_status = TABS[tab][1]
     status_filter = fixed_status or user_status
 
+    calibration_rows = []
     if tab == "rating":
         # The rating covers all channels: no list, no filters, no paging.
         rows, total = [], 0
         ratings = channel_ratings(session)
+    elif tab == "calibration":
+        # Calibration: no list, only the channel filter.
+        rows, total = [], 0
+        ratings = []
+        calibration_rows = calibration(session, channel)
     else:
         rows = all_forecasts(
             session,
@@ -102,7 +111,7 @@ def forecasts_index(
         )
         total = count_forecasts(session, channel, status_filter)
         ratings = []
-    shown_status = None if fixed_status or tab == "rating" else user_status
+    shown_status = None if fixed_status or tab in ("rating", "calibration") else user_status
     channels = list(
         session.execute(
             select(Channel.id, Channel.username, Channel.title)
@@ -116,6 +125,16 @@ def forecasts_index(
         "rows": rows,
         "ratings": ratings,
         "min_rated": MIN_RATED,
+        "calibration_rows": calibration_rows,
+        "calibration_min": CALIBRATION_MIN,
+        "calibration_chart": {
+            "labels": [f"{c.label} (n={c.n})" for c in calibration_rows],
+            "hits": [round(c.hit_share * 100, 1) for c in calibration_rows],
+            "probabilities": [
+                None if c.mean_probability is None else round(c.mean_probability * 100, 1)
+                for c in calibration_rows
+            ],
+        },
         "total": total,
         "due_count": count_forecasts(session, None, "due"),
         "page": page,

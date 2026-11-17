@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterator
 from contextlib import nullcontext
 from datetime import timedelta
@@ -507,3 +508,67 @@ def test_reset_outcome_of_forecast_with_question_is_400(client, db):
     )
     assert response.status_code == 400
     assert outcome_of(db, forecast_id) == "yes"
+
+
+# --- calibration and skill ---
+
+
+def closed(db: Session, tg_id: int, username: str, items: list[tuple[int, float, str]]):
+    """Channel with one closed forecast per (level, probability, outcome); returns the channel."""
+    channel = make_channel(db, tg_id, username)
+    for i, (level, probability, outcome) in enumerate(items):
+        post, extraction = make_extraction(db, channel, i + 1)
+        add_forecast(
+            db,
+            post,
+            extraction,
+            "c1",
+            confidence_level=level,
+            probability=probability,
+            outcome=outcome,
+        )
+    db.commit()
+    return channel
+
+
+def test_calibration_tab_is_listed_and_empty(client, db):
+    html = client.get("/forecasts?tab=calibration").text
+    assert 'href="/forecasts?tab=calibration"' in client.get("/forecasts").text
+    assert 'href="/forecasts?tab=calibration"' not in html
+    assert "Нет уровня, где закрыто хотя бы 5 прогнозов." in html
+    assert 'id="calibration-chart"' not in html
+    assert 'name="channel_id"' in html
+
+
+def test_calibration_tab_table_and_chart_data(client, db):
+    closed(db, 1, "alpha", [(3, 0.6, "yes")] * 3 + [(3, 0.6, "no")] * 2)
+    html = client.get("/forecasts?tab=calibration").text
+    assert "уровень 3" in html
+    assert "<td>уровень 3</td>" in html
+    assert '<td class="num">60%</td>' in html
+    assert 'id="calibration-chart"' in html
+    assert "/static/echarts.min.js" in html
+    assert json.dumps("уровень 3 (n=5)") in html  # chart label (tojson escapes non-ASCII)
+    assert "Нет уровня" not in html
+
+
+def test_calibration_tab_channel_filter(client, db):
+    alpha = closed(db, 1, "alpha", [(3, 0.6, "yes")] * 5)
+    closed(db, 2, "beta", [(3, 0.6, "no")] * 5 + [(8, 0.9, "yes")] * 5)
+    html = client.get(f"/forecasts?tab=calibration&channel_id={alpha.id}").text
+    assert json.dumps("уровень 3 (n=5)") in html
+    assert json.dumps("уровень 8 (n=5)") not in html
+    assert f'<option value="{alpha.id}" selected>' in html
+    both = client.get("/forecasts?tab=calibration").text
+    assert json.dumps("уровень 3 (n=10)") in both and json.dumps("уровень 8 (n=5)") in both
+    assert client.get("/forecasts?tab=calibration&channel_id=abc").status_code == 400
+
+
+def test_rating_table_shows_skill(client, db):
+    rated(db, 1, "alpha", [("yes", 0.9)] * 5 + [("no", 0.1)] * 5)
+    rated(db, 2, "beta", [("yes", 0.1)] * 5 + [("no", 0.9)] * 5)
+    rated(db, 3, "gamma", [("yes", 0.8)])
+    html = client.get("/forecasts?tab=rating").text
+    assert "Навык" in html
+    assert "+0.96" in html  # 1 - 0.01 / 0.25 for alpha
+    assert "-2.25" in html  # 1 - 0.81 / B_ref for beta (r = 11 / 21)

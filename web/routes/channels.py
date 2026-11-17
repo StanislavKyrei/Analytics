@@ -21,7 +21,7 @@ from core.config import get_settings
 from core.db.models import Channel, Extraction, Forecast, Post, Setting
 from core.db.settings import get_setting
 from core.extraction.step import retry_errors
-from core.forecasts import MIN_RATED, channel_ratings
+from core.forecasts import CALIBRATION_MIN, MIN_RATED, calibration, channel_ratings
 from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMError, PeakHoursDeferred
 from core.llm_gateway.pricing import month_start
 from core.llm_gateway.stats import estimate_cost
@@ -386,9 +386,14 @@ def profile_context(
 
 
 def rating_context(session: Session, channel: Channel) -> dict:
-    """Context of the rating block: the channel's row of `channel_ratings` (None if absent)."""
+    """Context of the rating block: the channel row of `channel_ratings` (or None), calibration."""
     row = next((r for r in channel_ratings(session) if r.channel_id == channel.id), None)
-    return {"rating": row, "min_rated": MIN_RATED}
+    return {
+        "rating": row,
+        "min_rated": MIN_RATED,
+        "calibration_rows": calibration(session, channel.id),
+        "calibration_min": CALIBRATION_MIN,
+    }
 
 
 def consistency_context(session: Session, channel: Channel) -> dict:

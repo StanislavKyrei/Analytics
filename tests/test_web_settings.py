@@ -519,6 +519,7 @@ def test_steps_section_shows_spend_by_purpose(client: TestClient, db: Session):
     add_usage(db, purpose="digest", cost=3.0)
     add_usage(db, purpose="theses", cost=9.0, ts=datetime.now(UTC) - timedelta(days=62))
     add_usage(db, purpose="forecast_link", cost=1.5)
+    add_usage(db, purpose="outcome_hint", cost=0.125)
     rows = step_rows(db)
     assert rows == [
         {
@@ -535,9 +536,16 @@ def test_steps_section_shows_spend_by_purpose(client: TestClient, db: Session):
             "enabled": False,
             "spent": pytest.approx(1.5),
         },
+        {
+            "key": "outcome_hint_enabled",
+            "label": "Подсказка исходов",
+            "purpose": "outcome_hint",
+            "enabled": False,
+            "spent": pytest.approx(0.125),
+        },
     ]
     html = client.post("/settings/steps", data={}, headers=HX).text
-    assert "$0.7500" in html and "$1.50" in html
+    assert "$0.7500" in html and "$1.50" in html and "$0.1250" in html
 
 
 def test_forecast_link_toggle_is_off_by_default_and_saved(client: TestClient, db: Session):
@@ -552,6 +560,21 @@ def test_forecast_link_toggle_is_off_by_default_and_saved(client: TestClient, db
 
     client.post("/settings/steps", data={"enabled": ["theses_enabled"]})
     assert get_setting(db, "forecast_link_enabled") is False
+
+
+def test_outcome_hint_toggle_is_off_by_default_and_saved(client: TestClient, db: Session):
+    html = client.get("/settings").text
+    assert re.search(r'<input type="checkbox" name="enabled" value="outcome_hint_enabled">', html)
+    assert "Подсказка исходов" in html
+    assert get_setting(db, "outcome_hint_enabled") is None
+
+    client.post("/settings/steps", data={"enabled": ["outcome_hint_enabled"]})
+    assert get_setting(db, "outcome_hint_enabled") is True
+    assert get_setting(db, "theses_enabled") is False
+    assert 'value="outcome_hint_enabled" checked' in client.get("/settings").text
+
+    client.post("/settings/steps", data={"enabled": ["theses_enabled"]})
+    assert get_setting(db, "outcome_hint_enabled") is False
 
 
 def test_saved_roles_feed_channel_form(client: TestClient, db: Session):

@@ -30,6 +30,7 @@ from core.metrics.runs import metric_runs_step
 from core.profile.profile import profile_step
 from core.profile.quick import quick_analysis_step
 from core.prompts import sync_prompts_at_startup
+from core.questions.hints import outcome_hint_step
 from core.questions.link import forecast_link_step
 from core.secrets_box import fallback_key_in_use
 from core.telegram_setup import ClientParams
@@ -117,6 +118,10 @@ def _theses(session: Session) -> int:
     return theses_step(session)
 
 
+def _outcome_hint(session: Session) -> int:
+    return outcome_hint_step(session)
+
+
 def _profile(session: Session) -> int:
     return profile_step(session)
 
@@ -129,6 +134,7 @@ LLM_STEPS: list[tuple[str, Callable[[Session], int]]] = [
     ("metric_runs", _metric_runs),
     ("digest", _digest),
     ("theses", _theses),
+    ("outcome_hint", _outcome_hint),
     ("profile", _profile),
 ]
 
@@ -140,6 +146,7 @@ STEP_ROUTES = {
     "metric_runs": "metric_run",
     "digest": "digest",
     "theses": "theses",
+    "outcome_hint": "outcome_hint",
     "profile": "profile",
 }
 

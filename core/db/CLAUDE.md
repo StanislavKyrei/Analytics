@@ -8,7 +8,7 @@
 
 ## Инварианты
 - Схема меняется только миграцией. Миграции применяются при старте web (`alembic upgrade head` в `docker-compose.yml`, сервис `web`); вручную — команда «Команды» в корневом `CLAUDE.md`.
-- Новая миграция — отдельный файл `versions/NNNN_<что>.py`, где `NNNN` — следующий после последнего в `versions/` (сейчас последний `0023_question_edges.py`). `revision = "NNNN"`, `down_revision` — `revision` предыдущего: цепочка без ветвлений. Образец — самый новый файл (шапка `Revision ID` / `Revises` / `Create Date`, `upgrade`, `downgrade`).
+- Новая миграция — отдельный файл `versions/NNNN_<что>.py`, где `NNNN` — следующий после последнего в `versions/` (сейчас последний `0024_outcome_hint_kind.py`). `revision = "NNNN"`, `down_revision` — `revision` предыдущего: цепочка без ветвлений. Образец — самый новый файл (шапка `Revision ID` / `Revises` / `Create Date`, `upgrade`, `downgrade`).
 - `downgrade` есть всегда и обратен `upgrade`; на миграции в `tests/test_models.py` есть тесты `test_migration_NNNN_…downgrades_to_…` (`upgrade` до прошлой версии, данные, `upgrade`, `downgrade`, снова `head`). Данные при откате не теряют молча: `0009` переводит `review` в `rejected`, `0004` удаляет только свои ключи настроек.
 - Модель в `models.py` правят в той же подзадаче, что и миграцию. Расхождение моделей и миграций тесты сами не ловят: схему они строят из миграций, а не из моделей.
 - Время — `DateTime(timezone=True)`, в базе UTC; показ в Asia/Tbilisi (`app_tz` в `core/config.py`) — задача слоя отображения, не этого пакета. `created_at` — `server_default=func.now()`.
@@ -51,6 +51,6 @@
 - Новая таблица или колонка: тест умолчаний, тест каждого `CHECK` / уникального ограничения, тест отката по образцу `test_migration_0013_adds_cursor_columns_and_downgrades_to_0012`.
 
 ## Связи
-- `docs/ARCHITECTURE.md`, «Миграции» (таблица 0001–0023), «Настройки (таблица settings)», «Статусы каналов и постов».
+- `docs/ARCHITECTURE.md`, «Миграции» (таблица 0001–0024), «Настройки (таблица settings)», «Статусы каналов и постов».
 - `mcp_server/db_role.py` — роль только на чтение поверх этих таблиц.
 - Запись и upsert по этим индексам делают `core/collector/`, `core/extraction/`, `core/metrics/`, `core/digest/`.

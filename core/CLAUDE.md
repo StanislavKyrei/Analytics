@@ -10,7 +10,7 @@
 | `telegram_setup.py`, `env_import.py` | аккаунты, боты, цели, маршруты уведомлений — без сети и Telethon; разовый импорт из `.env` при старте воркера | `test_telegram_setup.py`, `test_env_import.py` | то же |
 | `bot.py` | Bot API через `httpx`; любая ошибка — `BotError` | `test_bot.py` | «Сводки, профиль, прогнозы, черновики» |
 | `drafts.py` | черновик по сюжету, одобрение, публикация | `test_drafts.py` | то же |
-| `forecasts.py` | исходы прогнозов, перенос исходов и привязки к вопросу, рейтинг каналов (запись на пару «канал, вопрос») | `test_forecasts.py` | то же |
+| `forecasts.py` | исходы прогнозов, перенос исходов и привязки к вопросу, рейтинг каналов (запись на пару «канал, вопрос»), навык, калибровка | `test_forecasts.py` | то же |
 | `questions/` (пакет) | вопросы: полярность, исходы, привязка, слияние — см. `core/questions/CLAUDE.md` | `test_questions_*.py` | то же |
 | `prompts.py` | версии промптов, `active_prompt`, снимки | `test_prompts.py` | «Промпты и снимки» |
 | `topics.py` | темы извлечения: `DEFAULT_TOPICS`, `load_topics(session)` (ключ `settings.topics`, битое значение — умолчание), `topic_codes` | `test_topics.py` | «Промпты и снимки», «Настройки (таблица settings)» |

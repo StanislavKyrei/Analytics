@@ -2615,3 +2615,54 @@ def test_migration_0023_downgrades_to_0022_and_back():
             void = conn.execute(text("SELECT condition_void FROM forecasts")).scalar()
             assert void is False
         engine.dispose()
+
+
+def test_prompt_kind_accepts_outcome_hint(db):
+    prompt = _prompt(db, kind="outcome_hint")
+    assert prompt.kind == "outcome_hint"
+    assert "outcome_hint" in PROMPT_KINDS
+
+
+def test_prompt_kind_rejects_unknown_kind(db):
+    with pytest.raises(IntegrityError, match="ck_prompts_kind"):
+        _prompt(db, kind="no_such_kind")
+
+
+def test_migration_0024_downgrades_to_0023_and_back():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "head")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO prompt_snapshots (hash, text) VALUES ('h', 'p')"))
+            prompt_id = conn.execute(
+                text(
+                    "INSERT INTO prompts (kind, version, text) VALUES ('outcome_hint', 1, 'p') "
+                    "RETURNING id"
+                )
+            ).scalar()
+            conn.execute(text("UPDATE prompt_snapshots SET prompt_id = :p"), {"p": prompt_id})
+            conn.execute(
+                text("INSERT INTO prompts (kind, version, text) VALUES ('forecast_link', 1, 'f')")
+            )
+
+        command.downgrade(config, "0023")
+        with engine.connect() as conn:
+            hint = conn.execute(text("SELECT count(*) FROM prompts WHERE kind = 'outcome_hint'"))
+            assert hint.scalar() == 0
+            link = conn.execute(text("SELECT count(*) FROM prompts WHERE kind = 'forecast_link'"))
+            assert link.scalar() == 1
+            # the snapshot keeps its text and loses the link
+            assert conn.execute(text("SELECT prompt_id FROM prompt_snapshots")).scalar() is None
+            assert conn.execute(text("SELECT text FROM prompt_snapshots")).scalar() == "p"
+        with pytest.raises(IntegrityError, match="ck_prompts_kind"), engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO prompts (kind, version, text) VALUES ('outcome_hint', 2, 'p')")
+            )
+
+        command.upgrade(config, "head")
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO prompts (kind, version, text) VALUES ('outcome_hint', 2, 'p')")
+            )
+        engine.dispose()

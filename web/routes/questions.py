@@ -98,6 +98,32 @@ def _get_question(session: Session, question_id: int) -> Question:
     return question
 
 
+def hint_state(question: Question) -> str | None:
+    """State of the outcome hint of a question: None (no hint), "error" (the model failed),
+    "unclear" (no outcome to accept) or "ready" (yes/no, the author may accept it)."""
+    hint = question.hint
+    if not isinstance(hint, dict) or not hint:
+        return None
+    if hint.get("error"):
+        return "error"
+    if hint.get("outcome") in ("yes", "no"):
+        return "ready"
+    return "unclear"
+
+
+def _hint_posts(session: Session, hint: dict | None) -> list[tuple[int, str | None]]:
+    """(post id, url) of the posts the hint cites, in the order of the hint; one query. A post that
+    is gone keeps its id without a link. Ids come from the model's answer: only integers count."""
+    ids = [i for i in (hint or {}).get("post_ids") or [] if isinstance(i, int) and i > 0]
+    if not ids:
+        return []
+    urls = {
+        post_id: url
+        for post_id, url in session.execute(select(Post.id, Post.url).where(Post.id.in_(ids)))
+    }
+    return [(i, urls.get(i) or None) for i in dict.fromkeys(ids)]
+
+
 def _get_forecast(session: Session, forecast_id: int) -> Forecast:
     forecast = session.get(Forecast, forecast_id)
     if forecast is None:
@@ -183,6 +209,11 @@ def questions_index(
     rows, total = question_rows(session, status, sort, page, datetime.now(UTC))
     context = {
         "rows": rows,
+        "hinted": {
+            r.question.id
+            for r in rows
+            if r.question.outcome is None and hint_state(r.question) in ("ready", "unclear")
+        },
         "total": total,
         "status": status,
         "sort": sort,
@@ -324,6 +355,8 @@ def question_page(request: Request, session: SessionDep, question_id: int):
         "outcome_labels": OUTCOME_LABELS,
         "polarity_labels": POLARITY_LABELS,
         "consequences": _consequence_rows(session, question),
+        "hint_state": hint_state(question),
+        "hint_posts": _hint_posts(session, question.hint),
     }
     return templates.TemplateResponse(request, "question.html", context)
 
@@ -391,6 +424,37 @@ def change_question_outcome(
         set_question_outcome(session, question, None if outcome == CLEAR else outcome)
     except ValueError as e:
         return _fail(request, session, str(e))
+    session.commit()
+    return _done(request, f"/questions/{question_id}")
+
+
+@router.post("/questions/{question_id:int}/hint/accept")
+def accept_hint(request: Request, session: SessionDep, question_id: int):
+    """Set the outcome the model suggested. Rechecked here: the hint is a yes/no without an error,
+    the question is not merged and has no outcome yet (a hint never overwrites the author's
+    outcome). The hint itself stays in the row as the record of where the outcome came from."""
+    question = _get_question(session, question_id)
+    if question.merged_into_id is not None:
+        return _fail(request, session, "Вопрос слит с другим: подсказка к нему не применяется")
+    if question.outcome is not None:
+        return _fail(request, session, "У вопроса уже есть исход")
+    if hint_state(question) != "ready":
+        return _fail(request, session, "Подсказку нельзя принять: в ней нет исхода «да» или «нет»")
+    try:
+        set_question_outcome(session, question, question.hint["outcome"])
+    except ValueError as e:
+        return _fail(request, session, str(e))
+    session.commit()
+    return _done(request, f"/questions/{question_id}")
+
+
+@router.post("/questions/{question_id:int}/hint/reject")
+def reject_hint(request: Request, session: SessionDep, question_id: int):
+    """Drop the hint; `hint_at` stays, so the step asks again only after the repeat period."""
+    question = _get_question(session, question_id)
+    if hint_state(question) is None:
+        return _fail(request, session, "У вопроса нет подсказки")
+    question.hint = None
     session.commit()
     return _done(request, f"/questions/{question_id}")
 

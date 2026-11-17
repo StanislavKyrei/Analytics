@@ -61,10 +61,13 @@
           <dt>n</dt><dd>{{ rating.n }}</dd>
           <dt>Brier</dt><dd>{{ "%.3f"|format(rating.brier) }}</dd>
           <dt>Сглаженный</dt><dd>{{ "%.3f"|format(rating.smoothed) }}</dd>
+          <dt>Навык</dt><dd>{% if rating.skill is none %}—{% else %}{{ "%+.2f"|format(rating.skill) }}{% endif %}</dd>
           <dt>Доля верных</dt><dd>{% if rating.hit_share is none %}—{% else %}{{ (rating.hit_share * 100)|round|int }}%{% endif %}</dd>
         </dl>
         {% endif %}
-        <p class="hint">Точность высказанных прогнозов, а не предсказательная сила. Brier: чем меньше, тем точнее.</p>
+        <p class="hint">Точность высказанных прогнозов, а не предсказательная сила. Brier: чем меньше, тем точнее. Навык больше 0 — лучше прогноза базовой частотой по всем каналам.</p>
+        <h3>Калибровка</h3>
+        {% include "_calibration_table.html" %}
         </div>
       </div>
     </div>

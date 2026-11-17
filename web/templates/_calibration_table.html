@@ -1,0 +1,23 @@
+{% import "_ui.html" as ui %}
+{% if calibration_rows %}
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Уровень</th><th class="num">Закрытых</th><th class="num">Доля сбывшихся</th><th class="num">Средняя вероятность</th></tr>
+  </thead>
+  <tbody>
+  {% for c in calibration_rows %}
+    <tr>
+      <td>{{ c.label }}</td>
+      <td class="num">{{ c.n }}</td>
+      <td class="num">{{ (c.hit_share * 100)|round|int }}%</td>
+      <td class="num">{% if c.mean_probability is none %}—{% else %}{{ (c.mean_probability * 100)|round|int }}%{% endif %}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}
+{{ ui.empty("Нет уровня, где закрыто хотя бы " ~ calibration_min ~ " прогнозов.") }}
+{% endif %}
+<p class="hint">Калибровка: у хорошо откалиброванного автора доля сбывшихся близка к средней вероятности уровня. Строка показывается от {{ calibration_min }} закрытых прогнозов; «без оговорок» — уровень 4 без оговорочных слов.</p>

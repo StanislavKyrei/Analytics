@@ -2,14 +2,14 @@ import json
 import re
 from collections.abc import Iterator
 from contextlib import nullcontext
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from core.config import Settings
-from core.db.models import QuestionEdge
+from core.db.models import Post, QuestionEdge
 from core.forecasts import local_today
 from core.questions.graph import add_edge, confirm_edge, reject_edge
 from core.questions.store import create_question
@@ -792,3 +792,169 @@ def test_question_page_links_to_graph(client, db):
     merged.merged_into_id = q.id
     db.commit()
     assert "/graph" not in client.get(f"/questions/{merged.id}").text
+
+
+HX = {"HX-Request": "true"}
+
+
+def hinted(db, hint, outcome=None, polarities=("same", "opposite")):
+    """A question with one forecast per polarity and the given hint."""
+    q = create_question(db, "Вопрос с подсказкой", deadline=date(2030, 1, 15))
+    base = db.info.setdefault("hint_channel_n", 100)
+    db.info["hint_channel_n"] = base + len(polarities)
+    forecasts = [
+        position(db, make_channel(db, base + i), 1, q, 0.6, polarity=p)
+        for i, p in enumerate(polarities)
+    ]
+    q.hint = hint
+    q.hint_at = datetime(2030, 1, 20, tzinfo=UTC)
+    q.outcome = outcome
+    db.commit()
+    return q, forecasts
+
+
+def yes_hint(post_ids=(), reason="ЦБ объявил о снижении"):
+    return {"outcome": "yes", "post_ids": list(post_ids), "reason": reason, "model": "m"}
+
+
+def test_hint_block_shows_outcome_reason_and_post_links(client, db):
+    q, (forecast, _) = hinted(db, yes_hint([0]))
+    post = db.get(Post, forecast.post_id)
+    q.hint = yes_hint([post.id, 999999], reason="<b>ЦБ</b> снизил")
+    db.commit()
+    text = client.get(f"/questions/{q.id}").text
+    assert 'id="outcome-hint"' in text
+    assert "&lt;b&gt;ЦБ&lt;/b&gt; снизил" in text  # model text is escaped
+    assert f'href="{post.url}"' in text
+    assert f"пост №{post.id}</a>" in text
+    assert "пост №999999" in text and 'href="None"' not in text  # unknown post: no link
+    assert f'action="/questions/{q.id}/hint/accept"' in text
+    assert f'action="/questions/{q.id}/hint/reject"' in text
+
+
+def test_post_without_url_is_listed_without_a_link(client, db):
+    q, (forecast, _) = hinted(db, yes_hint())
+    post = db.get(Post, forecast.post_id)
+    post.url = None
+    q.hint = yes_hint([post.id])
+    db.commit()
+    text = client.get(f"/questions/{q.id}").text
+    assert f"пост №{post.id}" in text and f"пост №{post.id}</a>" not in text
+
+
+def test_no_hint_means_no_block_and_no_badge(client, db):
+    q, _ = hinted(db, None)
+    assert 'id="outcome-hint"' not in client.get(f"/questions/{q.id}").text
+    assert "есть подсказка" not in client.get("/questions").text
+
+
+def test_unclear_and_error_hints_have_only_reject(client, db):
+    for hint in (
+        {"outcome": "unclear", "post_ids": [], "reason": "Нет постов по теме"},
+        {"error": "Негодный ответ модели"},
+    ):
+        q, _ = hinted(db, hint)
+        text = client.get(f"/questions/{q.id}").text
+        assert 'id="outcome-hint"' in text
+        assert f"/questions/{q.id}/hint/accept" not in text
+        assert f'action="/questions/{q.id}/hint/reject"' in text
+    assert "Негодный ответ модели" in text
+
+
+def test_list_badge_only_for_a_hint_without_error_and_without_outcome(client, db):
+    ready, _ = hinted(db, yes_hint())
+    assert "есть подсказка" in client.get("/questions").text
+    ready.hint = {"error": "x"}
+    db.commit()
+    assert "есть подсказка" not in client.get("/questions").text
+    ready.hint = yes_hint()
+    ready.outcome = "yes"
+    db.commit()
+    assert "есть подсказка" not in client.get("/questions").text
+
+
+def test_accept_hint_sets_outcome_of_question_and_forecasts_and_keeps_the_hint(client, db):
+    q, (same, opposite) = hinted(db, yes_hint())
+    response = client.post(f"/questions/{q.id}/hint/accept")
+    assert response.status_code == 303
+    assert response.headers["location"] == f"/questions/{q.id}"
+    db.expire_all()
+    assert q.outcome == "yes" and q.resolved_at is not None
+    assert (same.outcome, opposite.outcome) == ("yes", "no")  # polarity is taken into account
+    assert q.hint["outcome"] == "yes"  # the record stays
+    text = client.get(f"/questions/{q.id}").text
+    assert f"/questions/{q.id}/hint/accept" not in text  # outcome is set: no accept button
+
+
+def test_accept_hint_htmx_redirects(client, db):
+    q, _ = hinted(db, {"outcome": "no", "post_ids": [], "reason": "r"})
+    response = client.post(f"/questions/{q.id}/hint/accept", headers=HX)
+    assert response.status_code == 200
+    assert response.headers["HX-Redirect"] == f"/questions/{q.id}"
+    db.expire_all()
+    assert q.outcome == "no"
+
+
+@pytest.mark.parametrize(
+    "hint",
+    [
+        {"outcome": "unclear", "post_ids": [], "reason": "r"},
+        {"error": "x"},
+        {"outcome": "yes", "error": "x"},
+        {"outcome": "void"},
+        None,
+    ],
+)
+def test_accept_unusable_hint_is_400_and_nothing_changes(client, db, hint):
+    q, (forecast, _) = hinted(db, hint)
+    response = client.post(f"/questions/{q.id}/hint/accept")
+    assert response.status_code == 400
+    response = client.post(f"/questions/{q.id}/hint/accept", headers=HX)
+    assert response.status_code == 400 and "status fail" in response.text
+    db.expire_all()
+    assert q.outcome is None and forecast.outcome is None and q.resolved_at is None
+
+
+def test_hint_does_not_overwrite_the_outcome_of_the_author(client, db):
+    q, (forecast, _) = hinted(db, yes_hint(), outcome="no")
+    response = client.post(f"/questions/{q.id}/hint/accept")
+    assert response.status_code == 400
+    db.expire_all()
+    assert q.outcome == "no"
+
+
+def test_accept_for_merged_or_unknown_question_is_rejected(client, db):
+    q, _ = hinted(db, yes_hint())
+    target = create_question(db, "Другой")
+    q.merged_into_id = target.id
+    db.commit()
+    assert client.post(f"/questions/{q.id}/hint/accept").status_code == 400
+    db.expire_all()
+    assert q.outcome is None
+    assert client.post("/questions/999999/hint/accept").status_code == 404
+    assert client.post("/questions/999999/hint/reject").status_code == 404
+
+
+def test_reject_hint_clears_it_and_keeps_hint_at(client, db):
+    q, _ = hinted(db, yes_hint())
+    before = q.hint_at
+    response = client.post(f"/questions/{q.id}/hint/reject")
+    assert response.status_code == 303
+    db.expire_all()
+    assert q.hint is None and q.hint_at == before and q.outcome is None
+    text = client.get(f"/questions/{q.id}").text
+    assert 'id="outcome-hint"' not in text
+    assert "есть подсказка" not in client.get("/questions").text
+
+
+def test_reject_works_for_error_hint_and_htmx(client, db):
+    q, _ = hinted(db, {"error": "x"})
+    response = client.post(f"/questions/{q.id}/hint/reject", headers=HX)
+    assert response.headers["HX-Redirect"] == f"/questions/{q.id}"
+    db.expire_all()
+    assert q.hint is None and q.hint_at is not None
+
+
+def test_reject_without_hint_is_400(client, db):
+    q, _ = hinted(db, None)
+    assert client.post(f"/questions/{q.id}/hint/reject").status_code == 400

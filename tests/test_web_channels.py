@@ -13,6 +13,7 @@ from core.config import Settings
 from core.db.models import Channel, Extraction, Forecast, LlmUsage, Post, Prompt, PromptSnapshot
 from core.db.settings import set_setting
 from core.llm_gateway import BudgetExceeded, LLMError, LLMResult, PeakHoursDeferred
+from tests.test_forecasts import calibrated_channel
 from tests.test_llm_registry import seed_model_id
 from web.app import app
 from web.deps import get_app_settings, get_llm, get_session
@@ -1687,3 +1688,24 @@ def test_channel_page_consistency_lists_contradictions_with_links(client, db):
     assert f'href="/questions/{questions[1].id}"' in block
     assert "&lt;b&gt;долларов&lt;/b&gt;" in block  # question text is escaped
     assert "70% + 60% = 130%" in block
+
+
+# --- calibration and skill on the channel page ---
+
+
+def test_channel_page_shows_calibration_table_and_skill(client, db):
+    channel = calibrated_channel(db, 7001, [(4, None, 0.7, "yes")] * 5 + [(4, None, 0.7, "no")] * 5)
+    db.commit()
+    html = client.get(f"/channels/{channel.id}").text
+    assert "<h3>Калибровка</h3>" in html
+    assert "<td>уровень 4</td>" in html
+    assert "<td>без оговорок</td>" in html
+    assert "<dt>Навык</dt>" in html
+
+
+def test_channel_page_calibration_empty_message(client, db):
+    channel = Channel(tg_id=7002, username="calib_empty", status="active")
+    db.add(channel)
+    db.commit()
+    html = client.get(f"/channels/{channel.id}").text
+    assert "Нет уровня, где закрыто хотя бы 5 прогнозов." in html

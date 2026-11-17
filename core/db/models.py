@@ -37,6 +37,7 @@ PROMPT_KINDS = (
     "draft",
     "theses",
     "forecast_link",
+    "outcome_hint",
 )
 THESIS_STANCES = ("support", "oppose")
 EXTRACTION_REVIEWS = ("ok", "wrong")

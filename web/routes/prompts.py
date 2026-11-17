@@ -51,6 +51,7 @@ KIND_LABELS = {
     "draft": "Черновик поста",
     "theses": "Тезисы",
     "forecast_link": "Привязка прогнозов к вопросам",
+    "outcome_hint": "Подсказка исходов",
 }
 
 router = APIRouter()

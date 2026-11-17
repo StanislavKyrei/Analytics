@@ -30,7 +30,7 @@
     {% for r in rows %}
       {% set q = r.question %}
       <tr>
-        <td class="text"><a href="/questions/{{ q.id }}">{{ q.text }}</a></td>
+        <td class="text"><a href="/questions/{{ q.id }}">{{ q.text }}</a>{% if q.id in hinted %} {{ ui.badge("есть подсказка", "info") }}{% endif %}</td>
         <td>{% if q.deadline %}{{ q.deadline.strftime("%d.%m.%Y") }}{% else %}—{% endif %}</td>
         <td>{{ ui.status_badge(r.status, status_labels.get(r.status, "без срока") ~ ((": " ~ outcome_labels.get(q.outcome, q.outcome)) if q.outcome else "")) }}</td>
         <td class="num">{{ r.stats.channels }}</td>

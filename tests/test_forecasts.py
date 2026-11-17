@@ -4,9 +4,11 @@ import pytest
 
 from core.db.models import Channel, Extraction, Forecast, Post, PromptSnapshot
 from core.forecasts import (
+    CALIBRATION_MIN,
     MIN_RATED,
     all_forecasts,
     brier,
+    calibration,
     carry_outcomes,
     channel_ratings,
     check_status,
@@ -747,3 +749,120 @@ def test_carry_outcomes_moves_condition_void(db):
 
     assert (new.outcome, new.condition_void) == ("void", True)
     assert (old.outcome, old.condition_void) == (None, False)
+
+
+# --- skill ---
+
+
+def test_channel_ratings_skill_zero_for_base_rate_forecaster(db):
+    # 5 of 10 came true, every forecast says 0.5: B = B_ref = 0.25
+    rated_channel(db, 1, [("yes", 0.5)] * 5 + [("no", 0.5)] * 5)
+    (rating,) = channel_ratings(db)
+    assert rating.skill == pytest.approx(0.0)
+
+
+def test_channel_ratings_skill_positive_and_negative(db):
+    good = rated_channel(db, 1, [("yes", 0.9)] * 5 + [("no", 0.1)] * 5)
+    bad = rated_channel(db, 2, [("yes", 0.1)] * 5 + [("no", 0.9)] * 5)
+    ratings = {r.channel_id: r for r in channel_ratings(db)}
+    # base rate over both channels is 0.5, B_ref = 0.25
+    assert ratings[good.id].skill == pytest.approx(1 - 0.01 / 0.25)
+    assert ratings[bad.id].skill == pytest.approx(1 - 0.81 / 0.25)
+
+
+def test_channel_ratings_skill_none_when_base_rate_degenerate(db):
+    rated_channel(db, 1, [("yes", 0.8)] * MIN_RATED)  # r = 1, B_ref = 0
+    (rating,) = channel_ratings(db)
+    assert rating.shown is True
+    assert rating.skill is None
+
+
+def test_channel_ratings_skill_none_below_min_rated(db):
+    small = rated_channel(db, 1, [("yes", 0.8)] * 4 + [("no", 0.2)] * (MIN_RATED - 5))
+    rated_channel(db, 2, [("yes", 0.8)] * 5 + [("no", 0.2)] * 5)
+    ratings = {r.channel_id: r for r in channel_ratings(db)}
+    assert ratings[small.id].n == MIN_RATED - 1
+    assert ratings[small.id].skill is None
+
+
+# --- calibration ---
+
+
+def calibrated_channel(db, tg_id, items):
+    """Channel with one closed forecast per (level, hedge, probability, outcome)."""
+    channel = make_channel(db, tg_id)
+    for i, (level, hedge, probability, outcome) in enumerate(items):
+        post, extraction = make_extraction(db, channel, i + 1)
+        add_forecast(
+            db,
+            post,
+            extraction,
+            "c1",
+            confidence_level=level,
+            hedge=hedge,
+            probability=probability,
+            outcome=outcome,
+        )
+    return channel
+
+
+def test_calibration_row_appears_from_calibration_min(db):
+    calibrated_channel(
+        db,
+        1,
+        [(3, None, 0.6, "yes")] * CALIBRATION_MIN + [(5, None, 0.8, "yes")] * (CALIBRATION_MIN - 1),
+    )
+    rows = calibration(db)
+    assert [r.level for r in rows] == [3]
+    assert rows[0].n == CALIBRATION_MIN
+    assert rows[0].hit_share == 1.0
+    assert rows[0].mean_probability == pytest.approx(0.6)
+
+
+def test_calibration_hit_share_mean_probability_and_order(db):
+    calibrated_channel(
+        db,
+        1,
+        [(7, None, 0.9, "yes")] * 3 + [(7, None, 0.7, "no")] * 2 + [(2, None, 0.3, "no")] * 5,
+    )
+    rows = calibration(db)
+    assert [r.level for r in rows] == [2, 7]
+    assert rows[0].hit_share == 0.0
+    assert rows[1].hit_share == pytest.approx(0.6)
+    assert rows[1].mean_probability == pytest.approx((0.9 * 3 + 0.7 * 2) / 5)
+
+
+def test_calibration_plain_row_is_level_4_without_hedge_only(db):
+    calibrated_channel(
+        db,
+        1,
+        [(4, None, 0.7, "yes")] * 3
+        + [(4, "  ", 0.7, "no")] * 2  # blank hedge is empty
+        + [(4, "возможно", 0.7, "no")] * 5
+        + [(6, None, 0.9, "yes")] * 5,  # other level without hedge is not "plain"
+    )
+    rows = {r.level: r for r in calibration(db)}
+    assert set(rows) == {4, 6, None}
+    assert rows[4].n == 10
+    assert rows[None].label == "без оговорок"
+    assert rows[None].n == 5
+    assert rows[None].hit_share == pytest.approx(0.6)
+    assert list(rows)[-1] is None  # the plain row goes last
+
+
+def test_calibration_ignores_void_open_and_no_level(db):
+    calibrated_channel(
+        db,
+        1,
+        [(3, None, 0.6, "void")] * 5 + [(3, None, 0.6, None)] * 5 + [(None, None, 0.6, "yes")] * 5,
+    )
+    assert calibration(db) == []
+
+
+def test_calibration_channel_filter_and_null_probability(db):
+    first = calibrated_channel(db, 1, [(3, None, None, "yes")] * 5)
+    calibrated_channel(db, 2, [(3, None, 0.6, "no")] * 5)
+    (all_rows,) = calibration(db)
+    assert all_rows.n == 10
+    (row,) = calibration(db, first.id)
+    assert row.n == 5 and row.hit_share == 1.0 and row.mean_probability is None

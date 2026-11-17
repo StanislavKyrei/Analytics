@@ -28,6 +28,10 @@ FORECAST_STATUSES = ("open", "due", "resolved", "unverifiable")
 MIN_RATED = 10
 # Smoothing strength: the channel mean is pulled to the all-channels mean as if k extra forecasts.
 SMOOTHING_K = 10
+# A calibration row is shown from this number of closed (yes/no) forecasts.
+CALIBRATION_MIN = 5
+# Confidence level whose forecasts without hedge words form the "without reservations" row.
+PLAIN_LEVEL = 4
 DEFAULT_PAGE_SIZE = 50
 
 
@@ -327,6 +331,9 @@ class ChannelRating:
     hit_share: float | None
     # True when n >= MIN_RATED: Brier and the smoothed value are shown.
     shown: bool
+    # Skill 1 - B / B_ref against the base-rate forecaster, B_ref = r * (1 - r), r = share of yes
+    # over the scored entries of all channels. None while n < MIN_RATED or when B_ref = 0.
+    skill: float | None = None
 
 
 def channel_ratings(session: Session) -> list[ChannelRating]:
@@ -387,6 +394,7 @@ def channel_ratings(session: Session) -> list[ChannelRating]:
         # Entry outcome: the question's, taken from the first forecast (they agree by invariant).
         entries.setdefault(channel_id, []).append((hit_probability, items[0][2], brier(pairs)))
     scores: dict[int, list[float]] = {}
+    scored_yes: list[bool] = []
     hits: dict[int, int] = {}
     counted: dict[int, int] = {}
     for channel_id, channel_entries in entries.items():
@@ -398,9 +406,12 @@ def channel_ratings(session: Session) -> list[ChannelRating]:
                 hits[channel_id] = hits.get(channel_id, 0) + (expected_yes == yes)
             if score is not None:
                 scores.setdefault(channel_id, []).append(score)
+                scored_yes.append(yes)
     briers = {cid: sum(v) / len(v) for cid, v in scores.items()}
     all_scores = [score for channel_scores in scores.values() for score in channel_scores]
     b_mean = sum(all_scores) / len(all_scores) if all_scores else None
+    base_rate = sum(scored_yes) / len(scored_yes) if scored_yes else 0.0
+    b_ref = base_rate * (1 - base_rate)
     ratings = []
     for channel_id, username in usernames.items():
         n = len(scores.get(channel_id, []))
@@ -417,6 +428,7 @@ def channel_ratings(session: Session) -> list[ChannelRating]:
                 if counted.get(channel_id)
                 else None,
                 shown=shown,
+                skill=1 - b / b_ref if shown and b is not None and b_ref > 0 else None,
             )
         )
     ratings.sort(
@@ -428,3 +440,60 @@ def channel_ratings(session: Session) -> list[ChannelRating]:
         )
     )
     return ratings
+
+
+@dataclass(frozen=True)
+class CalibrationRow:
+    # Confidence level; None for the "without reservations" row.
+    level: int | None
+    label: str
+    # Closed (yes/no) forecasts of the row.
+    n: int
+    # Share of forecasts that came true.
+    hit_share: float
+    # Mean probability of the row's forecasts that have one; None if none has.
+    mean_probability: float | None
+
+
+def calibration(session: Session, channel_id: int | None = None) -> list[CalibrationRow]:
+    """Calibration of visible forecasts with outcome yes/no and a confidence level.
+
+    One row per `confidence_level`, then the "without reservations" row (level `PLAIN_LEVEL` and an
+    empty `hedge`; it is a subset of that level's row). A row is returned from `CALIBRATION_MIN`
+    closed forecasts. Forecasts are taken in their own frame (own probability and outcome), no
+    grouping by question. `channel_id` limits the data to one channel.
+    """
+    stmt = (
+        _visible_forecasts()
+        .with_only_columns(
+            Forecast.confidence_level, Forecast.hedge, Forecast.probability, Forecast.outcome
+        )
+        .where(Forecast.outcome.in_(("yes", "no")), Forecast.confidence_level.is_not(None))
+    )
+    if channel_id is not None:
+        stmt = stmt.where(Post.channel_id == channel_id)
+    # level -> [(probability, came true)]; the key None is "without reservations".
+    groups: dict[int | None, list[tuple[float | None, bool]]] = {}
+    for level, hedge, probability, outcome in session.execute(stmt).all():
+        item = (probability, outcome == "yes")
+        groups.setdefault(level, []).append(item)
+        if level == PLAIN_LEVEL and not (hedge or "").strip():
+            groups.setdefault(None, []).append(item)
+    rows = []
+    for level in sorted(groups, key=lambda k: (k is None, k or 0)):
+        items = groups[level]
+        if len(items) < CALIBRATION_MIN:
+            continue
+        probabilities = [p for p, _ in items if p is not None]
+        rows.append(
+            CalibrationRow(
+                level=level,
+                label="без оговорок" if level is None else f"уровень {level}",
+                n=len(items),
+                hit_share=sum(yes for _, yes in items) / len(items),
+                mean_probability=(
+                    sum(probabilities) / len(probabilities) if probabilities else None
+                ),
+            )
+        )
+    return rows

@@ -658,3 +658,23 @@ def test_worker_has_forecast_link_step_after_extraction(db, monkeypatch):
 
     assert dict(worker_main.LLM_STEPS)["forecast_link"](db) == 3
     assert calls == [db]
+
+
+def test_worker_has_outcome_hint_step_between_theses_and_profile(db, monkeypatch):
+    names = [name for name, _ in worker_main.LLM_STEPS]
+    assert names == [
+        "channel_quick",
+        "extraction",
+        "forecast_link",
+        "metric_runs",
+        "digest",
+        "theses",
+        "outcome_hint",
+        "profile",
+    ]
+    assert worker_main.STEP_ROUTES["outcome_hint"] == "outcome_hint"
+    calls = []
+    monkeypatch.setattr(worker_main, "outcome_hint_step", lambda s: calls.append(s) or 1)
+
+    assert dict(worker_main.LLM_STEPS)["outcome_hint"](db) == 1
+    assert calls == [db]

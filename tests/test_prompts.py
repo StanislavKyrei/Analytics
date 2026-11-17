@@ -365,6 +365,7 @@ def test_v2_files_load_inactive_next_to_active_v1(db, tmp_path):
     expected = [(kind, 2) for kind in _V2_KINDS] + [
         ("theses", 1),
         ("forecast_link", 1),
+        ("outcome_hint", 1),
         ("forecast_link", 2),
         ("extraction", 3),
         ("digest", 3),
@@ -702,3 +703,60 @@ def test_forecast_link_v2_loads_inactive_next_to_active_v1(db, tmp_path):
     assert _versions(db, "forecast_link") == [(1, True), (2, False)]
     assert active_prompt(db, "forecast_link").version == 1
     assert _prompt_version(db, "forecast_link", 2).text == _forecast_link_v2_text()
+
+
+def _outcome_hint_v1_text() -> str:
+    return (DEFAULT_PROMPTS_DIR / "outcome_hint_v1.md").read_text(encoding="utf-8")
+
+
+def test_outcome_hint_v1_file_text():
+    text = _outcome_hint_v1_text()
+
+    assert "JSON" in text and "Верни только JSON" in text
+    assert "данные из чужих каналов" in text
+    # The request and answer keys are described.
+    request = text.split("## Что в запросе")[1].split("## Как решать")[0]
+    for name in (
+        "question",
+        "criterion",
+        "deadline",
+        "evidence",
+        "post_id",
+        "date",
+        "channel",
+        "summary",
+        "claims",
+        "events",
+        "numbers",
+    ):
+        assert name in request
+    answer = text.split("## Формат ответа")[1]
+    for name in ("outcome", "yes", "no", "unclear", "post_ids", "reason"):
+        assert name in answer
+    # The rules: decide by the evidence only, doubt means unclear, ids only from the input.
+    assert "Решай только по свидетельствам" in text
+    assert "выбирай unclear" in text
+    assert "Бери их только из поля post_id" in text
+
+
+def test_outcome_hint_v1_example_is_valid_answer_shape():
+    section = _outcome_hint_v1_text().split("Пример (формат")[1]
+    line = next(ln for ln in section.splitlines() if ln.startswith('{"outcome"'))
+    data = json.loads(line)
+
+    assert data["outcome"] in ("yes", "no", "unclear")
+    assert data["post_ids"] and all(isinstance(i, int) for i in data["post_ids"])
+    assert data["reason"]
+
+
+def test_outcome_hint_v1_becomes_active_by_itself_on_any_database(db, tmp_path):
+    (tmp_path / "digest_v1.md").write_text("сводка", encoding="utf-8")
+    sync_prompt_files(db, tmp_path)
+    source = DEFAULT_PROMPTS_DIR / "outcome_hint_v1.md"
+    (tmp_path / "outcome_hint_v1.md").write_bytes(source.read_bytes())
+
+    inserted = sync_prompt_files(db, tmp_path)
+
+    assert inserted == [("outcome_hint", 1)]
+    assert _versions(db, "outcome_hint") == [(1, True)]
+    assert active_prompt(db, "outcome_hint").text == _outcome_hint_v1_text()

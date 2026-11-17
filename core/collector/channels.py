@@ -162,17 +162,21 @@ def update_card(
     purpose: str | None,
     side: str | None,
     school: str | None,
+    side_code: str | None,
 ) -> Channel:
     """Set the channel card: roles (from `settings.roles`), school (from `settings.schools`),
-    purpose and side (free text, cut to 200 characters). Empty values become NULL.
+    side_code (from `settings.sides`), purpose and side (free text, cut to 200 characters).
+    Empty values become NULL.
 
     Raises ValueError (Russian text) before changing anything. The caller commits.
     """
     roles = _setting_list(session, "roles")
     schools = _setting_list(session, "schools")
+    sides = _setting_list(session, "sides")
     role_main = (role_main or "").strip() or None
     role_extra = (role_extra or "").strip() or None
     school = (school or "").strip() or None
+    side_code = (side_code or "").strip() or None
     purpose = (purpose or "").strip() or None
     side = (side or "").strip() or None
 
@@ -182,10 +186,13 @@ def update_card(
         raise ValueError("Дополнительной роли нет в настройках.")
     if school is not None and school not in schools:
         raise ValueError("Такой школы нет в настройках.")
+    if side_code is not None and side_code not in sides:
+        raise ValueError("Такой стороны нет в настройках.")
 
     channel.role_main = role_main
     channel.role_extra = role_extra
     channel.school = school
+    channel.side_code = side_code
     channel.purpose = purpose[:CARD_TEXT_MAX].rstrip() if purpose else None
     channel.side = side[:CARD_TEXT_MAX].rstrip() if side else None
     session.flush()

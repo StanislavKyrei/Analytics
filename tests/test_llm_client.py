@@ -114,6 +114,7 @@ def test_thinking_enabled_explicitly(db):
         ("extraction_trial", 16000),
         ("draft", 4000),
         ("metric_trial", 4000),
+        ("theses", 8000),
         ("ping", 50),
         ("something_new", 8000),
     ],
@@ -122,6 +123,10 @@ def test_max_tokens_by_purpose(db, purpose, expected):
     client = FakeClient(make_response())
     run(db, client, purpose=purpose)
     assert client.calls[0]["max_tokens"] == expected
+
+
+def test_theses_has_its_own_max_tokens_entry():
+    assert client_module.MAX_TOKENS["theses"] == 8000
 
 
 def test_explicit_max_tokens_wins(db):

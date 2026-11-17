@@ -21,6 +21,7 @@ from core.collector.telegram import TelegramCollector, make_client
 from core.collector.worker_tasks import run_tick
 from core.config import Settings, get_settings
 from core.digest.schedule import digest_step
+from core.digest.theses import theses_step
 from core.env_import import import_at_startup
 from core.extraction.step import extraction_step
 from core.llm_gateway import BudgetExceeded, LLMAuthError, PeakHoursDeferred
@@ -107,6 +108,10 @@ def _digest(session: Session) -> int:
     return digest_step(session)
 
 
+def _theses(session: Session) -> int:
+    return theses_step(session)
+
+
 def _profile(session: Session) -> int:
     return profile_step(session)
 
@@ -117,6 +122,7 @@ LLM_STEPS: list[tuple[str, Callable[[Session], int]]] = [
     ("extraction", _extraction),
     ("metric_runs", _metric_runs),
     ("digest", _digest),
+    ("theses", _theses),
     ("profile", _profile),
 ]
 
@@ -126,6 +132,7 @@ STEP_ROUTES = {
     "extraction": "extraction",
     "metric_runs": "metric_run",
     "digest": "digest",
+    "theses": "theses",
     "profile": "profile",
 }
 

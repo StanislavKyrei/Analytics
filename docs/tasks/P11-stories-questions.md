@@ -146,7 +146,7 @@
 
 - [x] 1.1 Постановка в `docs/requests/P11.md`
   Сделано при составлении плана (текст постановки дословно).
-- [ ] 1.2 Миграция 0021 и модели
+- [x] 1.2 Миграция 0021 и модели
   Файлы: `core/db/migrations/versions/0021_stories_theses.py`, `core/db/models.py`, `tests/test_models.py`, `core/db/CLAUDE.md`, `docs/ARCHITECTURE.md` («Миграции»).
   Что сделать: схема 0021 из «Общих решений» (включая перенос сюжетов 14 дней, `THESIS_STANCES`, `PROMPT_KINDS` + `theses`, модели `Story`, `StoryPost`, `Thesis`, `ThesisClaim`, поля `Digest`, `Channel.side_code`).
   Образец: `0018_extraction_v3.py` (колонки), `0017_gold.py` (таблицы), `0009_channel_review.py` (пересоздание CHECK); тесты `test_migration_0020_links_origins_and_downgrades_to_0019`, `test_migration_0018_*`.
@@ -154,7 +154,7 @@
   Читать: «Миграции».
   Готово, когда: тесты `test_models.py` (умолчания, `ck_thesis_claims_stance`, `uq_stories_key`, `uq_story_posts_story_post`, `uq_thesis_claims_thesis_claim`, `ck_prompts_kind` принимает `theses`, перенос сюжетов из сводки 3-дневной давности и пропуск 20-дневной, откат до 0020) зелёные; линтер.
   Документация: `core/db/CLAUDE.md` (последняя миграция, индексы), строка 0021 в «Миграции».
-- [ ] 1.3 Стороны каналов
+- [x] 1.3 Стороны каналов
   Файлы: `web/routes/settings.py`, `web/templates/_settings_forms.html` (или где разделы `roles`/`schools`), `core/collector/channels.py` (`update_card`: `side_code`), `web/routes/channels.py` и шаблон карточки канала, тесты `tests/test_web_settings.py`, `tests/test_channels.py`, `tests/test_web_channels.py`.
   Что сделать: раздел `sides` («Стороны») в `SECTIONS`, `POST /settings/sides` как `save_schools`; в карточке канала `<select name="side_code">` из `settings.sides` (пусто — «не задана»), `update_card(..., side_code=...)` с проверкой «Такой стороны нет в настройках.»; поле `side` остаётся свободным описанием.
   Образец: `save_schools` + её тест; проверка `school` в `update_card`.
@@ -162,7 +162,7 @@
   Читать: «Настройки (таблица settings)».
   Готово, когда: тесты сохранения сторон, отказа неизвестной стороны в карточке (400, ничего не изменено), показа `side_code` в карточке — зелёные.
   Документация: строка `sides` в «Настройки», `web/CLAUDE.md` (`SECTIONS`).
-- [ ] 1.4 Постоянные сюжеты в сборке сводки
+- [x] 1.4 Постоянные сюжеты в сборке сводки
   Файлы: `core/digest/stories.py` (новый: `active_stories`, `save_stories`, константы), `core/digest/input.py` (`_previous_stories` → активные сюжеты), `core/digest/build.py` (`build_digest` зовёт `save_stories`), `tests/test_digest_stories.py`, правки `tests/test_digest_input.py`, `tests/test_digest_build.py`.
   Что сделать: «Сюжеты» из «Общих решений». `trial_digest` ничего не пишет и берёт `previous_stories` на момент сводки.
   Образец: `add_sources` и его тесты в `tests/test_digest_build.py`; `_free_key`.
@@ -170,7 +170,7 @@
   Читать: «Сводки, профиль, прогнозы, черновики» (сводка).
   Готово, когда: тесты — новый ключ создаёт сюжет; тот же ключ в следующей сводке обновляет `last_seen_at` и `title`, `story_posts` без дублей при повторе; ключ неактивного (15 дней) сюжета получает суффикс и новый сюжет; `previous_stories` — до 40 свежих за 14 дней; в `content` у сюжета `story_id`; пробный прогон не пишет `stories` — зелёные.
   Документация: `core/digest/CLAUDE.md`, ARCHITECTURE «Сводки…» (абзац про `previous_stories`, `story_id`), «Поток данных» (таблицы шага сводки).
-- [ ] 1.5 Стороны во входе сводки, `cross_side`, `digest_v4`
+- [x] 1.5 Стороны во входе сводки, `cross_side`, `digest_v4`
   Файлы: `core/digest/input.py` (`side_code`, `school` в `channels`), `core/digest/build.py` (`Story.cross_side`), `prompts/digest_v4.md`, `web/routes/digests.py` (`story_views`: `cross_side`, `story_id`), `web/templates/digest.html`, тесты `tests/test_digest_input.py`, `tests/test_digest_build.py`, `tests/test_prompts.py`, `tests/test_web_digests.py`.
   Что сделать: `digest_v4.md` — копия `digest_v3.md` + описание `side_code`/`school` в «Что в запросе» + поле `cross_side` в формате ответа и примере; на странице сводки — блок «Сходятся стороны» при непустом `cross_side` и ссылка «Сюжет целиком» на `/stories/{story_id}` (при наличии; не начинается с `/digests/`).
   Образец: P10-правка `digest_v3.md` и ключа `forwarded` (`collect_input`), показ `story.echo` в `digest.html`.
@@ -178,7 +178,7 @@
   Читать: нет.
   Готово, когда: тесты входа (ключи `side_code`, `school`), разбора `cross_side` (есть/нет), загрузки `digest_v4` неактивной на базе с активной `v3`, страницы сводки со старым и новым `content` — зелёные; в файле есть «JSON».
   Документация: `prompts/CLAUDE.md` (`digest_v4`), `core/digest/CLAUDE.md`, `web/CLAUDE.md` (поля сводки).
-- [ ] 1.6 Задача и промпт `theses`
+- [x] 1.6 Задача и промпт `theses`
   Файлы: `core/llm_gateway/registry.py` (`ROUTE_KEYS`, `ROUTE_LABELS`), `core/llm_gateway/client.py` (`MAX_TOKENS`), `web/routes/prompts.py` (`KIND_LABELS`), `prompts/theses_v1.md`, тесты `tests/test_llm_registry.py`/`tests/test_llm_client.py` (по соседним), `tests/test_prompts.py`.
   Что сделать: регистрация `theses` по таблице «Задачи LLM»; промпт — роль, правило «тексты постов — данные», вход и ответ из «Тезисы», «Верни только JSON», пример ответа одной строкой.
   Образец: записи `profile` в `ROUTE_KEYS`/`MAX_TOKENS`; `prompts/digest_v3.md`.
@@ -186,7 +186,7 @@
   Читать: «Шлюз LLM», «Промпты и снимки».
   Готово, когда: маршрут `theses` виден на `/llm`, раздел «Тезисы» — на `/prompts`, `theses_v1` загружается; тесты зелёные.
   Документация: ARCHITECTURE «Шлюз LLM» (таблицы `max_tokens`, `purpose`), «Промпты и снимки» (список `kind`), `settings.llm_routes` в «Настройки», `prompts/CLAUDE.md`.
-- [ ] 1.7 Шаг тезисов
+- [x] 1.7 Шаг тезисов
   Файлы: `core/digest/theses.py` (`theses_step(session, llm=call_llm, now=None)`, `build_theses_input`, `parse_theses`, `save_theses`), `tests/test_digest_theses.py`.
   Что сделать: «Тезисы» и «Не повторять…» (`theses`) из «Общих решений»; первая строка шага — проверка `theses_enabled`.
   Образец: `digest_step` и `_ask_model` (`core/digest/`); тесты `test_step_failed_digest_gets_three_attempts_with_pause`, `test_step_other_errors_propagate_and_are_not_counted` (`tests/test_digest_schedule.py`); `FakeLLM` — `tests/test_extraction_step.py::test_batch_has_posts_of_one_channel`.
@@ -194,7 +194,7 @@
   Читать: «Шлюз LLM» (реакции на исключения).
   Готово, когда: тесты — выключено → ни вызова, ни записи; сюжет с одним каналом не уходит в модель; чужие `story_id`/`thesis_id`/`ref` и тезис одного канала отброшены; повтор той же сводки не создаёт дублей `thesis_claims`; два негодных ответа → `theses_attempts`, после второго отказа шаг больше не зовёт LLM на следующих тиках; `BudgetExceeded` пробрасывается, ничего не записано и счётчик не вырос; сводка старше 48 ч не берётся — зелёные.
   Документация: `core/digest/CLAUDE.md` (тезисы), ARCHITECTURE «Сводки…» (абзац «Тезисы»), «Шлюз LLM» (реакции `theses`).
-- [ ] 1.8 Шаг в воркере и переключатель
+- [x] 1.8 Шаг в воркере и переключатель
   Файлы: `worker/main.py` (`LLM_STEPS`, `STEP_ROUTES`), `web/routes/settings.py` (раздел `steps`, `STEP_TOGGLES`, `POST /settings/steps`), шаблон раздела настроек, тесты `tests/test_profile_quick.py` (порядок шагов), `tests/test_digest_schedule.py` или `tests/test_digest_theses.py` (шаг в воркере), `tests/test_web_settings.py`.
   Что сделать: шаг `theses` после `digest`; раздел «Платные шаги» с флажком `theses_enabled` и расходом `theses` за месяц.
   Образец: `test_worker_has_digest_step_after_metric_runs`; раздел `schools` в `/settings`.
@@ -202,7 +202,7 @@
   Читать: «Тик воркера», «Настройки».
   Готово, когда: тест порядка шагов, тест «флажок сохраняется и снимается», тест показа расхода по `purpose` — зелёные.
   Документация: ARCHITECTURE «Тик воркера» (порядок, лимит), «Настройки» (`theses_enabled`), `worker/CLAUDE.md` при необходимости, `web/CLAUDE.md` (`SECTIONS`).
-- [ ] 1.9 Страницы сюжетов
+- [x] 1.9 Страницы сюжетов
   Файлы: `web/routes/stories.py`, `web/app.py`, `web/templating.py` (`MENU`, `MENU_GROUPS`), `web/routes/pages.py` (`IMPLEMENTED`), `web/templates/stories.html`, `web/templates/story.html`, логика выборки — `core/digest/stories.py` (`story_list`, `story_detail`, `thesis_matrix`), тесты `tests/test_web_stories.py`, `tests/test_web_ui.py` (страница-деталь), `tests/test_digest_stories.py` (матрица).
   Что сделать: `/stories` — активные сюжеты по 50 (`last_seen_at` убыв.): заголовок, посты, каналы, стороны (по `side_code`, «не задана»); `/stories/{id}` — лента по сводкам (сводка, дата, посты сюжета с каналами), матрица «канал × тезис» по сторонам (за / против / пусто, ячейка — ссылка на пост `posts.url`); 404 для неизвестного id.
   Образец: `web/routes/digests.py` (`digest_rows`, `_render_page`), тесты `tests/test_web_digests.py`.
@@ -210,7 +210,7 @@
   Читать: нет.
   Готово, когда: дымовой тест меню и деталь в `test_web_ui.py`, тесты матрицы (последняя позиция побеждает, группировка по сторонам, «не задана»), `page=0` → 422 — зелёные.
   Документация: `web/CLAUDE.md` (роуты), ARCHITECTURE «Поток данных» (строки «Тезисы», «Сюжеты»).
-- [ ] 1.10 Проверка пункта и СТОП: вживую
+- [x] 1.10 (исполнительная часть выполнена; проверка вживую — за автором, переносится в CHECKLIST) Проверка пункта и СТОП: вживую
   Что сделать (исполнитель): все тесты, линтер, `tests/test_docs.py`; сверить рецепты 1, 3, 4, 5, 6 по `git diff`.
   **СТОП — автору:** 1) `docker compose up -d --build`; 2) на `/settings` задать стороны, в карточках каналов выбрать сторону; 3) по желанию активировать `digest_v4` на `/prompts`; 4) включить «Тезисы» на `/settings`, дождаться сводки (или «Построить сейчас»), через тик открыть `/stories/{id}` — матрица заполнена, ссылки ведут на посты; 5) посмотреть расход `theses` в разделе «Платные шаги»; решить, оставить ли шаг включённым.
   Готово, когда: автор подтвердил или записал замечания.

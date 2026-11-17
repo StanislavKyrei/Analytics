@@ -216,6 +216,7 @@ def test_reject_review(db: Session):
 def card_channel(db: Session, **kw) -> Channel:
     set_setting(db, "roles", ["Аналитик", "Новости", "Блогер"])
     set_setting(db, "schools", ["Реалисты", "Либералы"])
+    set_setting(db, "sides", ["Запад", "Восток"])
     ch = Channel(tg_id=7001, username="card_chan", status="active", **kw)
     db.add(ch)
     db.flush()
@@ -232,30 +233,49 @@ def test_update_card_saves_values(db: Session):
         purpose=" следить за рынком ",
         side="запад",
         school="Реалисты",
+        side_code=" Запад ",
     )
     assert out is ch
     db.expire(ch)
-    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school) == (
+    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school, ch.side_code) == (
         "Аналитик",
         "Новости",
         "следить за рынком",
         "запад",
         "Реалисты",
+        "Запад",
     )
 
 
 def test_update_card_empty_values_become_null(db: Session):
     ch = card_channel(
-        db, role_main="Аналитик", role_extra="Новости", purpose="x", side="y", school="Реалисты"
+        db,
+        role_main="Аналитик",
+        role_extra="Новости",
+        purpose="x",
+        side="y",
+        school="Реалисты",
+        side_code="Восток",
     )
-    update_card(db, ch, role_main="", role_extra=None, purpose="  ", side="", school="")
-    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school) == (None,) * 5
+    update_card(
+        db, ch, role_main="", role_extra=None, purpose="  ", side="", school="", side_code=""
+    )
+    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school, ch.side_code) == (
+        None,
+    ) * 6
 
 
 def test_update_card_truncates_texts_to_200(db: Session):
     ch = card_channel(db)
     update_card(
-        db, ch, role_main=None, role_extra=None, purpose="ц" * 300, side="с" * 201, school=None
+        db,
+        ch,
+        role_main=None,
+        role_extra=None,
+        purpose="ц" * 300,
+        side="с" * 201,
+        school=None,
+        side_code=None,
     )
     assert ch.purpose == "ц" * 200 and ch.side == "с" * 200
 
@@ -266,20 +286,24 @@ def test_update_card_truncates_texts_to_200(db: Session):
         ("role_main", "Нет такой", "Основной роли"),
         ("role_extra", "Нет такой", "Дополнительной роли"),
         ("school", "Нет такой", "школы"),
+        ("side_code", "Нет такой", "Такой стороны нет в настройках."),
     ],
 )
 def test_update_card_rejects_unknown_and_changes_nothing(db: Session, field, value, text):
-    ch = card_channel(db, role_main="Блогер", purpose="old", side="s", school="Либералы")
+    ch = card_channel(
+        db, role_main="Блогер", purpose="old", side="s", school="Либералы", side_code="Восток"
+    )
     values = {"role_main": "Аналитик", "role_extra": None, "purpose": "new", "side": "n"}
-    values |= {"school": "Реалисты", field: value}
+    values |= {"school": "Реалисты", "side_code": "Запад", field: value}
     with pytest.raises(ValueError, match=text):
         update_card(db, ch, **values)
-    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school) == (
+    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school, ch.side_code) == (
         "Блогер",
         None,
         "old",
         "s",
         "Либералы",
+        "Восток",
     )
 
 
@@ -296,5 +320,14 @@ def test_update_card_new_role_changes_active_metrics(db: Session):
         status="active",
     )
     assert "card_news_only" not in {m.code for m in active_metrics_for(db, ch)}
-    update_card(db, ch, role_main="Новости", role_extra=None, purpose=None, side=None, school=None)
+    update_card(
+        db,
+        ch,
+        role_main="Новости",
+        role_extra=None,
+        purpose=None,
+        side=None,
+        school=None,
+        side_code=None,
+    )
     assert "card_news_only" in {m.code for m in active_metrics_for(db, ch)}

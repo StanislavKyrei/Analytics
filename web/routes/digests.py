@@ -132,6 +132,8 @@ def story_views(session: Session, content: dict[str, Any]) -> list[dict[str, Any
                 "disagreement": story.get("disagreement"),
                 "new_vs_previous": story.get("new_vs_previous"),
                 "continues": story.get("continues"),
+                "cross_side": story.get("cross_side") or None,
+                "story_id": _int_id(story.get("story_id")),
                 "first": first,
                 "echo": echo,
             }

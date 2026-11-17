@@ -21,6 +21,7 @@ from web.routes import (
     posts,
     prompts,
     settings,
+    stories,
 )
 from web.security import OriginCheckMiddleware, allowed_hosts
 
@@ -39,6 +40,7 @@ app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts(get_settin
 app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
 app.include_router(pages.router)
 app.include_router(digests.router)
+app.include_router(stories.router)
 app.include_router(drafts.router)
 app.include_router(channels.router)
 app.include_router(forecasts.router)

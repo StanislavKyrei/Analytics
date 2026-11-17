@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
@@ -23,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from core.db.models import Digest, Post, Prompt
 from core.digest.input import collect_input, period_for
+from core.digest.stories import STORY_KEY_RE, free_key, save_stories
 from core.llm_gateway import LLMBadResponse, LLMResult, call_llm
 from core.prompts import active_prompt
 
@@ -31,8 +31,6 @@ logger = logging.getLogger(__name__)
 # One call and one retry after an unusable answer.
 MAX_ATTEMPTS = 2
 
-# A story key goes into a URL path and a draft link: lowercase latin, digits, hyphens.
-STORY_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 
 # Advisory lock key (PostgreSQL, session-level): one digest build at a time, worker or web.
 DIGEST_LOCK_KEY = 7_303_001
@@ -102,6 +100,7 @@ class Story(BaseModel):
     disagreement: str | None = None
     new_vs_previous: str | None = None
     continues: str | None = None
+    cross_side: str | None = None
 
 
 class DigestResponse(BaseModel):
@@ -129,17 +128,6 @@ def estimate_input_posts(session: Session, now: datetime) -> int:
     return len(collect_input(session, now)[0]["posts"])
 
 
-def _free_key(base: str, taken: set[str]) -> str:
-    """`base`, else `base-2`, `base-3`, ... (cut to fit STORY_KEY_RE): the first one not taken."""
-    n = 1
-    while True:
-        suffix = "" if n == 1 else f"-{n}"
-        candidate = base[: 63 - len(suffix)] + suffix
-        if candidate not in taken and STORY_KEY_RE.fullmatch(candidate):
-            return candidate
-        n += 1
-
-
 def _unique_keys(keys: list[tuple[int, str]]) -> list[str]:
     """Safe unique keys for stories given as (1-based number in the answer, model key).
 
@@ -155,7 +143,7 @@ def _unique_keys(keys: list[tuple[int, str]]) -> list[str]:
             seen.add(key)
             result.append(key)
             continue
-        new_key = _free_key(key if valid else f"story-{number}", taken)
+        new_key = free_key(key if valid else f"story-{number}", taken)
         taken.add(new_key)
         result.append(new_key)
         logger.warning("digest: story key %r replaced with %r", key, new_key)
@@ -348,7 +336,8 @@ def build_digest(
     otherwise the same posts would be sent to the model again on every tick.
     After saving, only the posts sent to the model get `digest_id`; those cut off by `MAX_POSTS`
     stay unmarked and wait for the next digest (their number is `content["left_posts"]`).
-    `period_from`/`period_to` are for display only.
+    `period_from`/`period_to` are for display only. The stories are linked to the persistent
+    `stories` rows (`save_stories`): `story_id` goes into the story of `content`.
     """
     period_from, period_to = period_for(session, now)
     digest_input, post_ids, left_posts = collect_input(session, now)
@@ -358,12 +347,13 @@ def build_digest(
     prompt = active_prompt(session, "digest")
     response, total_cost, model = _ask_model(session, prompt, digest_input, llm, "digest")
 
+    stories = add_sources(session, clean_stories(response, digest_input))
     digest = Digest(
         created_at=now,
         period_from=period_from,
         period_to=period_to,
         content={
-            "stories": add_sources(session, clean_stories(response, digest_input)),
+            "stories": stories,
             "model": model,
             "input_posts": len(digest_input["posts"]),
             "left_posts": left_posts,
@@ -372,5 +362,7 @@ def build_digest(
     )
     session.add(digest)
     session.flush()
+    # Link to the persistent stories (needs `digest.id`): content gets `story_id` and a new key.
+    digest.content = {**digest.content, "stories": save_stories(session, digest, stories, now)}
     session.execute(update(Post).where(Post.id.in_(post_ids)).values(digest_id=digest.id))
     return digest

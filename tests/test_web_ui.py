@@ -41,6 +41,8 @@ from tests.test_web_forecasts import seed as forecasts_seed
 from tests.test_web_gold import make_item as gold_make
 from tests.test_web_metrics import make_metric as metrics_make
 from tests.test_web_prompts import make_version as prompts_make
+from tests.test_web_stories import link as stories_link
+from tests.test_web_stories import make_story as stories_make
 from web.app import app
 from web.deps import get_app_settings, get_session
 from web.templating import (
@@ -436,6 +438,14 @@ def test_channel_review_page_renders(client, db):
 def test_digest_page_renders(client, db):
     digest = seeded_digest(db)
     assert_page(client.get(f"/digests/{digest.id}"))
+
+
+def test_story_page_renders(client, db):
+    digest = seeded_digest(db)
+    story = stories_make(db)
+    post = digest_post(db, digest_channel(db, 32), 12)
+    stories_link(db, story, digest, post)
+    assert_page(client.get(f"/stories/{story.id}"))
 
 
 @pytest.mark.parametrize("status", ["draft", "approved", "publishing", "published"])

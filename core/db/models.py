@@ -28,7 +28,16 @@ CHANNEL_STATUSES = ("new", "review", "backfill", "active", "paused", "rejected")
 CHANNEL_VERDICTS = ("confirmed", "partial", "not_confirmed")
 POST_STATUSES = ("new", "skipped", "done", "error")
 LLM_PRIORITIES = ("daily", "backfill")
-PROMPT_KINDS = ("extraction", "metric_only", "digest", "channel_quick", "profile", "draft")
+PROMPT_KINDS = (
+    "extraction",
+    "metric_only",
+    "digest",
+    "channel_quick",
+    "profile",
+    "draft",
+    "theses",
+)
+THESIS_STANCES = ("support", "oppose")
 EXTRACTION_REVIEWS = ("ok", "wrong")
 FORECAST_OUTCOMES = ("yes", "no", "void")
 METRIC_TYPES = ("number", "scale", "boolean", "choice", "text", "list")
@@ -79,6 +88,8 @@ class Channel(Base):
     purpose: Mapped[str | None] = mapped_column(Text)
     side: Mapped[str | None] = mapped_column(String)
     school: Mapped[str | None] = mapped_column(String)
+    # Code from settings.sides (political side); NULL: not set.
+    side_code: Mapped[str | None] = mapped_column(String)
     status: Mapped[str] = mapped_column(String, server_default="new")
     backfill_months: Mapped[int | None] = mapped_column(Integer)
     # Start of the period to load (UTC): history is read back to this moment.
@@ -441,6 +452,10 @@ class Digest(Base):
     # Set once the bot notification has been sent.
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     cost_usd: Mapped[float] = mapped_column(Float, server_default="0")
+    # Theses step: set on success or final refusal; attempts 0..2; last refusal reason.
+    theses_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    theses_attempts: Mapped[int] = mapped_column(Integer, server_default="0")
+    theses_error: Mapped[str | None] = mapped_column(Text)
 
 
 class Draft(Base):
@@ -579,4 +594,73 @@ class GoldRun(Base):
     items: Mapped[int] = mapped_column(Integer, server_default="0")
     scores: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'"))
     cost_usd: Mapped[float] = mapped_column(Float, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Story(Base):
+    """A persistent story: the same `key` across digests continues one row."""
+
+    __tablename__ = "stories"
+    __table_args__ = (
+        UniqueConstraint("key", name="uq_stories_key"),
+        Index("ix_stories_last_seen_at", "last_seen_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    key: Mapped[str] = mapped_column(String)
+    title: Mapped[str] = mapped_column(Text)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class StoryPost(Base):
+    """A post that appeared in a story's positions; `digest_id` is the digest that added it."""
+
+    __tablename__ = "story_posts"
+    __table_args__ = (
+        UniqueConstraint("story_id", "post_id", name="uq_story_posts_story_post"),
+        Index("ix_story_posts_post_id", "post_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    story_id: Mapped[int] = mapped_column(ForeignKey("stories.id"))
+    post_id: Mapped[int] = mapped_column(ForeignKey("posts.id"))
+    digest_id: Mapped[int] = mapped_column(ForeignKey("digests.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Thesis(Base):
+    """A statement about a story that channels support or oppose."""
+
+    __tablename__ = "theses"
+    __table_args__ = (Index("ix_theses_story_id", "story_id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    story_id: Mapped[int] = mapped_column(ForeignKey("stories.id"))
+    text: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class ThesisClaim(Base):
+    """A claim of a post taking a stance on a thesis; upsert updates `stance` and `digest_id`."""
+
+    __tablename__ = "thesis_claims"
+    __table_args__ = (
+        UniqueConstraint(
+            "thesis_id", "post_id", "claim_local_id", name="uq_thesis_claims_thesis_claim"
+        ),
+        CheckConstraint(_in_list("stance", THESIS_STANCES), name="ck_thesis_claims_stance"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    thesis_id: Mapped[int] = mapped_column(ForeignKey("theses.id"))
+    post_id: Mapped[int] = mapped_column(ForeignKey("posts.id"))
+    claim_local_id: Mapped[str] = mapped_column(String)
+    channel_id: Mapped[int] = mapped_column(ForeignKey("channels.id"))
+    stance: Mapped[str] = mapped_column(String)
+    digest_id: Mapped[int] = mapped_column(ForeignKey("digests.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

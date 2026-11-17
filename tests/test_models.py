@@ -12,6 +12,7 @@ from core.collector.store import text_hash
 from core.db.models import (
     DRAFT_STATUSES,
     LLM_PROVIDER_KINDS,
+    PROMPT_KINDS,
     Channel,
     Digest,
     Draft,
@@ -30,9 +31,13 @@ from core.db.models import (
     Prompt,
     PromptSnapshot,
     Setting,
+    Story,
+    StoryPost,
     TgAccount,
     TgBot,
     TgTarget,
+    Thesis,
+    ThesisClaim,
 )
 from core.topics import DEFAULT_TOPICS, topic_codes
 from tests.dbutil import alembic_config, temp_database
@@ -2032,3 +2037,251 @@ def test_post_origin_set_null_on_delete(db):
     db.refresh(repost)
 
     assert repost.origin_post_id is None
+
+
+def _story(db, key="s1", **kwargs) -> Story:
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    row = Story(key=key, title="Сюжет", first_seen_at=now, last_seen_at=now, **kwargs)
+    db.add(row)
+    db.flush()
+    return row
+
+
+def _thesis(db, story=None) -> Thesis:
+    row = Thesis(story_id=(story or _story(db)).id, text="Тезис")
+    db.add(row)
+    db.flush()
+    return row
+
+
+def test_story_defaults_and_unique_key(db):
+    story = _story(db)
+    db.refresh(story)
+    assert story.created_at.tzinfo is not None
+
+    with pytest.raises(IntegrityError, match="uq_stories_key"):
+        _story(db)
+
+
+def test_story_last_seen_index_exists(db):
+    indexes = {i["name"] for i in inspect(db.get_bind()).get_indexes("stories")}
+    assert "ix_stories_last_seen_at" in indexes
+
+
+def test_story_post_unique_per_story_and_post(db):
+    story = _story(db)
+    digest = _digest(db)
+    post = _post(_channel(db), 1, "text")
+    db.add(post)
+    db.flush()
+    db.add(StoryPost(story_id=story.id, post_id=post.id, digest_id=digest.id))
+    db.flush()
+    other = _story(db, key="s2")
+    db.add(StoryPost(story_id=other.id, post_id=post.id, digest_id=digest.id))  # other story: ok
+    db.flush()
+
+    db.add(StoryPost(story_id=story.id, post_id=post.id, digest_id=digest.id))
+    with pytest.raises(IntegrityError, match="uq_story_posts_story_post"):
+        db.flush()
+    indexes = {i["name"] for i in inspect(db.get_bind()).get_indexes("story_posts")}
+    assert "ix_story_posts_post_id" in indexes
+
+
+def test_thesis_defaults_and_requires_story(db):
+    thesis = _thesis(db)
+    db.refresh(thesis)
+    assert thesis.created_at.tzinfo is not None and thesis.updated_at.tzinfo is not None
+    assert "ix_theses_story_id" in {i["name"] for i in inspect(db.get_bind()).get_indexes("theses")}
+
+    db.add(Thesis(story_id=999999, text="x"))
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def _thesis_claim(db, thesis, post, channel, claim="c1", stance="support", digest=None):
+    row = ThesisClaim(
+        thesis_id=thesis.id,
+        post_id=post.id,
+        claim_local_id=claim,
+        channel_id=channel.id,
+        stance=stance,
+        digest_id=(digest or _digest(db)).id,
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def test_thesis_claim_defaults_and_stance_check(db):
+    channel = _channel(db)
+    post = _post(channel, 1, "text")
+    db.add(post)
+    db.flush()
+    thesis = _thesis(db)
+    digest = _digest(db)
+
+    row = _thesis_claim(db, thesis, post, channel, digest=digest)
+    db.refresh(row)
+    assert row.created_at.tzinfo is not None
+    _thesis_claim(db, thesis, post, channel, claim="c2", stance="oppose", digest=digest)
+
+    with pytest.raises(IntegrityError, match="ck_thesis_claims_stance"):
+        _thesis_claim(db, thesis, post, channel, claim="c3", stance="neutral", digest=digest)
+
+
+def test_thesis_claim_unique_per_thesis_and_claim(db):
+    channel = _channel(db)
+    post = _post(channel, 1, "text")
+    db.add(post)
+    db.flush()
+    thesis = _thesis(db)
+    digest = _digest(db)
+    _thesis_claim(db, thesis, post, channel, digest=digest)
+
+    with pytest.raises(IntegrityError, match="uq_thesis_claims_thesis_claim"):
+        _thesis_claim(db, thesis, post, channel, stance="oppose", digest=digest)
+
+
+def test_channel_side_code_and_digest_theses_defaults(db):
+    channel = _channel(db)
+    db.refresh(channel)
+    assert channel.side_code is None
+    digest = _digest(db)
+    db.refresh(digest)
+    assert digest.theses_at is None
+    assert digest.theses_attempts == 0
+    assert digest.theses_error is None
+
+
+def test_prompt_kind_accepts_theses(db):
+    prompt = _prompt(db, kind="theses")
+    assert prompt.kind == "theses"
+    assert "theses" in PROMPT_KINDS
+
+
+def _migration_0021_digest(conn, age_days, stories):
+    return conn.execute(
+        text(
+            "INSERT INTO digests (created_at, period_from, period_to, content) VALUES "
+            "(now() - make_interval(days => :age), now(), now(), CAST(:content AS jsonb)) "
+            "RETURNING id"
+        ),
+        {"age": age_days, "content": json.dumps({"stories": stories})},
+    ).scalar()
+
+
+def test_migration_0021_carries_over_recent_stories_and_downgrades_to_0020():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0020")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            channel_id = conn.execute(
+                text("INSERT INTO channels (tg_id, username) VALUES (1, 'c') RETURNING id")
+            ).scalar()
+            posts = [
+                conn.execute(
+                    text(
+                        "INSERT INTO posts (channel_id, tg_msg_id, date, text) "
+                        "VALUES (:c, :m, now(), 't') RETURNING id"
+                    ),
+                    {"c": channel_id, "m": m},
+                ).scalar()
+                for m in (1, 2, 3)
+            ]
+            ghost = max(posts) + 1000  # no such post: skipped
+            _migration_0021_digest(
+                conn,
+                20,
+                [{"key": "too-old", "title": "Старый", "positions": [{"post_ids": [posts[0]]}]}],
+            )
+            first = _migration_0021_digest(
+                conn,
+                3,
+                [{"key": "oil", "title": "Нефть", "positions": [{"post_ids": [posts[0], ghost]}]}],
+            )
+            second = _migration_0021_digest(
+                conn,
+                1,
+                [
+                    {
+                        "key": "oil",
+                        "title": "Нефть: новости",
+                        "positions": [{"post_ids": [posts[0], posts[1]]}, {"post_ids": [posts[2]]}],
+                    },
+                    {"key": "", "title": "Без ключа", "positions": []},
+                    {"key": "no-positions", "title": "Пустой"},
+                ],
+            )
+            # content of another shape is tolerated
+            conn.execute(
+                text(
+                    "INSERT INTO digests (period_from, period_to, content) "
+                    "VALUES (now(), now(), CAST('[]' AS jsonb))"
+                )
+            )
+
+        command.upgrade(config, "0021")
+        with engine.connect() as conn:
+            stories = conn.execute(
+                text("SELECT id, key, title, first_seen_at, last_seen_at FROM stories")
+            ).all()
+            links = conn.execute(
+                text("SELECT post_id, digest_id FROM story_posts ORDER BY post_id")
+            ).all()
+            created = dict(conn.execute(text("SELECT id, created_at FROM digests")).all())
+        keys = {s.key: s for s in stories}
+        assert set(keys) == {"oil", "no-positions"}  # the 20-day-old digest is not carried over
+        assert keys["oil"].title == "Нефть: новости"
+        assert keys["oil"].first_seen_at == created[first]
+        assert keys["oil"].last_seen_at == created[second]
+        # existing posts only; each goes with the first digest it appeared in
+        assert links == [(posts[0], first), (posts[1], second), (posts[2], second)]
+
+        command.downgrade(config, "0020")
+        names = set(inspect(engine).get_table_names())
+        assert not {"stories", "story_posts", "theses", "thesis_claims"} & names
+        assert "side_code" not in {c["name"] for c in inspect(engine).get_columns("channels")}
+        assert not {"theses_at", "theses_attempts", "theses_error"} & {
+            c["name"] for c in inspect(engine).get_columns("digests")
+        }
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM digests")).scalar() == 4
+
+        command.upgrade(config, "head")
+        assert "stories" in inspect(engine).get_table_names()
+        engine.dispose()
+
+
+def test_migration_0021_downgrade_drops_theses_prompts():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "head")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            prompt_id = conn.execute(
+                text(
+                    "INSERT INTO prompts (kind, version, text) VALUES ('theses', 1, 'p') "
+                    "RETURNING id"
+                )
+            ).scalar()
+            conn.execute(
+                text("INSERT INTO prompt_snapshots (hash, text, prompt_id) VALUES ('h', 'p', :p)"),
+                {"p": prompt_id},
+            )
+            conn.execute(
+                text("INSERT INTO prompts (kind, version, text) VALUES ('digest', 99, 'd')")
+            )
+
+        command.downgrade(config, "0020")
+        with engine.connect() as conn:
+            theses = conn.execute(text("SELECT count(*) FROM prompts WHERE kind = 'theses'"))
+            assert theses.scalar() == 0
+            digest = conn.execute(text("SELECT count(*) FROM prompts WHERE kind = 'digest'"))
+            assert digest.scalar() == 1
+            assert conn.execute(text("SELECT prompt_id FROM prompt_snapshots")).scalar() is None
+        with pytest.raises(IntegrityError, match="ck_prompts_kind"), engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO prompts (kind, version, text) VALUES ('theses', 2, 'p')")
+            )
+        engine.dispose()

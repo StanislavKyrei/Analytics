@@ -66,7 +66,8 @@ def test_labels():
     assert kind_label("extraction") == "Извлечение"
     assert kind_label("draft") == "Черновик поста"
     assert kind_label("unknown") == "unknown"
-    assert len(KIND_LABELS) == 6
+    assert len(KIND_LABELS) == 7
+    assert kind_label("theses") == "Тезисы"
     assert share_label(None) == "—"
     assert share_label(0.953) == "95%"
 

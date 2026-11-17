@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 
-from core.db.models import Channel, Digest, Extraction, Post, PromptSnapshot
+from core.db.models import Channel, Digest, Extraction, Post, PromptSnapshot, Story
 from core.digest.input import EXPIRED_WINDOW, MAX_AGE, collect_input, expired_without_digest
 
 T0 = datetime(2026, 11, 1, 8, 0, tzinfo=UTC)
@@ -94,6 +94,15 @@ def _digest(db, created_at, stories, **kwargs) -> Digest:
     return row
 
 
+def _story(db, key, title, last_seen_at, **kwargs) -> Story:
+    row = Story(
+        key=key, title=title, first_seen_at=last_seen_at, last_seen_at=last_seen_at, **kwargs
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
 def _ids(db, now=NOW, **kwargs) -> list[int]:
     return [p["id"] for p in collect_input(db, now, **kwargs)[0]["posts"]]
 
@@ -137,8 +146,13 @@ def test_post_format_and_channel_roles(db):
     result, ids, _ = collect_input(db, NOW)
 
     assert result["channels"] == {
-        str(channel.id): {"title": "Аналитик РФ", "role": "Аналитик, Инсайдер"},
-        str(other.id): {"title": "only_user", "role": None},
+        str(channel.id): {
+            "title": "Аналитик РФ",
+            "role": "Аналитик, Инсайдер",
+            "side_code": None,
+            "school": None,
+        },
+        str(other.id): {"title": "only_user", "role": None, "side_code": None, "school": None},
     }
     first = result["posts"][0]
     assert first == {
@@ -152,6 +166,21 @@ def test_post_format_and_channel_roles(db):
     }
     assert sorted(ids) == sorted(p["id"] for p in result["posts"])
     # The result is JSON-serialisable as is.
+    json.dumps(result, ensure_ascii=False)
+
+
+def test_channels_carry_side_code_and_school(db):
+    sided = _channel(db, side_code="west", school="realists")
+    plain = _channel(db)
+    _post(db, sided, data=_data())
+    _post(db, plain, data=_data())
+
+    result, _, _ = collect_input(db, NOW)
+
+    assert result["channels"][str(sided.id)]["side_code"] == "west"
+    assert result["channels"][str(sided.id)]["school"] == "realists"
+    assert result["channels"][str(plain.id)]["side_code"] is None
+    assert result["channels"][str(plain.id)]["school"] is None
     json.dumps(result, ensure_ascii=False)
 
 
@@ -335,36 +364,41 @@ def test_no_warning_up_to_the_limit(db, caplog):
     assert not caplog.records
 
 
-def test_previous_stories_come_from_the_latest_digest(db):
-    _digest(db, T0 - timedelta(days=2), [{"key": "old", "title": "Старый"}])
-    _digest(
-        db,
-        T0 - timedelta(days=1),
-        [
-            {"key": "oil", "title": "Нефть", "what_happened": "x", "positions": []},
-            {"key": "gas", "title": "Газ"},
-            {"title": "без ключа"},
-        ],
-    )
+def test_previous_stories_are_active_stories_newest_first(db):
+    _story(db, "oil", "Нефть", NOW - timedelta(days=1))
+    _story(db, "gas", "Газ", NOW - timedelta(hours=2))
+    _story(db, "old", "Старый", NOW - timedelta(days=15))  # not seen for more than 14 days
+    # Digest content is no longer the source.
+    _digest(db, T0 - timedelta(days=1), [{"key": "from-content", "title": "Из сводки"}])
 
     result = collect_input(db, NOW)[0]
 
     assert result["previous_stories"] == [
-        {"key": "oil", "title": "Нефть"},
         {"key": "gas", "title": "Газ"},
+        {"key": "oil", "title": "Нефть"},
     ]
 
 
-def test_previous_digest_without_stories(db):
-    _digest(db, T0 - timedelta(days=1), [])
+def test_previous_stories_are_cut_to_the_40_freshest(db):
+    for i in range(45):
+        _story(db, f"s{i}", f"Сюжет {i}", NOW - timedelta(days=13, minutes=i))
 
+    keys = [s["key"] for s in collect_input(db, NOW)[0]["previous_stories"]]
+
+    assert len(keys) == 40
+    assert keys == [f"s{i}" for i in range(40)]
+
+
+def test_previous_stories_empty_without_stories(db):
     assert collect_input(db, NOW)[0]["previous_stories"] == []
 
 
-def test_with_digest_takes_its_posts_and_the_digest_before_it(db):
+def test_with_digest_takes_its_posts_and_the_stories_before_it(db):
     channel = _channel(db)
-    _digest(db, T0 - timedelta(days=2), [{"key": "old", "title": "Старый"}])
-    last = _digest(db, T0 - timedelta(days=1), [{"key": "new", "title": "Новый"}])
+    _story(db, "old", "Старый", T0 - timedelta(days=1, hours=1))
+    _story(db, "own", "Свой", T0 - timedelta(days=1))  # seen by the digest itself: not previous
+    _story(db, "later", "Позже", T0)  # updated by a later digest: not previous either
+    last = _digest(db, T0 - timedelta(days=1), [{"key": "own", "title": "Свой"}])
     other = _digest(db, T0 - timedelta(hours=1), [])
     mine = _post(db, channel, data=_data(), digest_id=last.id)
     _post(db, channel, data=_data(), digest_id=other.id)  # marked by another digest

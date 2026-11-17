@@ -580,6 +580,44 @@ def test_first_and_echo_lines_absent_in_old_digest(client, db):
     assert "Первым написал" not in text and "Переслали" not in text
 
 
+def test_cross_side_and_full_story_link_shown(client, db):
+    c1 = make_channel(db, 1)
+    post = make_post(db, c1, 11)
+    positions = [{"channel_id": c1.id, "post_ids": [post.id], "text": "Нефть"}]
+    digest = make_digest(
+        db,
+        [
+            story(
+                "oil",
+                positions,
+                cross_side="Каналы сторон a и b сходятся: квоты изменены",
+                story_id=42,
+            )
+        ],
+    )
+
+    text = client.get(f"/digests/{digest.id}").text
+
+    assert "Сходятся стороны" in text
+    assert "Каналы сторон a и b сходятся: квоты изменены" in text
+    assert '<a href="/stories/42">Сюжет целиком</a>' in text
+    assert text.count('href="/digests/') == 1  # only the list row
+
+
+def test_cross_side_and_full_story_link_absent_in_old_digest(client, db):
+    c1 = make_channel(db, 1)
+    post = make_post(db, c1, 11)
+    positions = [{"channel_id": c1.id, "post_ids": [post.id], "text": "Нефть"}]
+    old = make_digest(db, [story("oil", positions)])
+    empty = make_digest(db, [story("oil", positions, cross_side=None, story_id=True)])
+
+    for digest in (old, empty):
+        text = client.get(f"/digests/{digest.id}").text
+        assert "Сходятся стороны" not in text
+        assert "Сюжет целиком" not in text
+        assert 'href="/stories/' not in text
+
+
 def test_story_views_first_and_echo_tolerate_garbage(db):
     c1 = make_channel(db, 1)
     views = story_views(

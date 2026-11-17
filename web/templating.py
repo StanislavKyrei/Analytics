@@ -25,6 +25,7 @@ TEXT_LIMIT = 1500  # longer post texts are cut in the feed; the full text is in 
 # Menu sections.
 MENU = [
     ("/", "Сводка"),
+    ("/stories", "Сюжеты"),
     ("/channels", "Каналы"),
     ("/metrics", "Метрики"),
     ("/prompts", "Промпты"),
@@ -47,7 +48,7 @@ STATUS_LABELS = {
 
 # Sidebar groups: paths only, titles come from MENU.
 MENU_GROUPS = [
-    ("Анализ", ["/", "/channels", "/forecasts", "/metrics"]),
+    ("Анализ", ["/", "/stories", "/channels", "/forecasts", "/metrics"]),
     ("Публикация", ["/drafts"]),
     ("Система", ["/prompts", "/gold", "/settings", "/llm", "/dev"]),
 ]

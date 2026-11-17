@@ -8,7 +8,7 @@
 
 ## Инварианты
 - Схема меняется только миграцией. Миграции применяются при старте web (`alembic upgrade head` в `docker-compose.yml`, сервис `web`); вручную — команда «Команды» в корневом `CLAUDE.md`.
-- Новая миграция — отдельный файл `versions/NNNN_<что>.py`, где `NNNN` — следующий после последнего в `versions/` (сейчас последний `0020_post_origin.py`). `revision = "NNNN"`, `down_revision` — `revision` предыдущего: цепочка без ветвлений. Образец — самый новый файл (шапка `Revision ID` / `Revises` / `Create Date`, `upgrade`, `downgrade`).
+- Новая миграция — отдельный файл `versions/NNNN_<что>.py`, где `NNNN` — следующий после последнего в `versions/` (сейчас последний `0021_stories_theses.py`). `revision = "NNNN"`, `down_revision` — `revision` предыдущего: цепочка без ветвлений. Образец — самый новый файл (шапка `Revision ID` / `Revises` / `Create Date`, `upgrade`, `downgrade`).
 - `downgrade` есть всегда и обратен `upgrade`; на миграции в `tests/test_models.py` есть тесты `test_migration_NNNN_…downgrades_to_…` (`upgrade` до прошлой версии, данные, `upgrade`, `downgrade`, снова `head`). Данные при откате не теряют молча: `0009` переводит `review` в `rejected`, `0004` удаляет только свои ключи настроек.
 - Модель в `models.py` правят в той же подзадаче, что и миграцию. Расхождение моделей и миграций тесты сами не ловят: схему они строят из миграций, а не из моделей.
 - Время — `DateTime(timezone=True)`, в базе UTC; показ в Asia/Tbilisi (`app_tz` в `core/config.py`) — задача слоя отображения, не этого пакета. `created_at` — `server_default=func.now()`.
@@ -34,6 +34,7 @@
 - `posts.text_hash` — sha256 (hex) от `normalize(text)`, считает `text_hash()` из `core/collector/store.py`; пустой текст после нормализации — `NULL`. Миграция `0019` заполняет его у существующих постов пачками по 500 копией `normalize` (`migration_normalize` в самом файле миграции: код приложения в миграциях не импортируют); копия и `text_hash()` должны совпадать — это проверяет `test_migration_0019_text_hash_matches_store`. Правишь `normalize` — правь и копию.
 - `posts.reply_to_msg_id`, `grouped_id`, `media_kind`, `reactions`, `deleted_at`, `text_changed_at`, `channels.last_recheck_at` — NULL без умолчаний; `post_versions.post_id` → `posts` без каскада (как у остальных дочерних таблиц постов), индекс `ix_post_versions_post_id`. MCP `post_versions` не читает. `downgrade` `0019` удаляет таблицу, индексы и колонки.
 - `posts.origin_post_id` — корневой оригинал пересылки или повтора (FK `posts.id`, `ON DELETE SET NULL`, `ix_posts_origin_post_id`); `NULL` — собственный пост. Всегда указывает на корень: у оригинала свой `origin_post_id` пуст. Миграция `0020` заполняет колонку SQL-ом для существующих постов: (а) `fwd_from_chat_id = channels.tg_id` и `fwd_from_msg_id = posts.tg_msg_id` (оба — «голый» id канала Telethon), (б) повтор ≥ 200 символов (`btrim`) по `text_hash` — самый ранний пост другого канала не более чем на 7 дней раньше; затем сжатие цепочек (не более 10 проходов). `downgrade` удаляет индекс и колонку.
+- `uq_stories_key` (`key`) — один сюжет на ключ; `uq_story_posts_story_post` (`story_id`, `post_id`) — пост входит в сюжет один раз (запись — `ON CONFLICT DO NOTHING`); `uq_thesis_claims_thesis_claim` (`thesis_id`, `post_id`, `claim_local_id`) — одно утверждение на тезис, повтор обновляет `stance` и `digest_id`; `ck_thesis_claims_stance` — `stance` из `THESIS_STANCES` (`support`, `oppose`). `story_posts`, `theses`, `thesis_claims` ссылаются на `stories`, `posts`, `digests`, `channels` без каскада. `digests.theses_at`, `theses_attempts`, `theses_error` — учёт шага `theses` (не повторять платный вызов каждый тик); `channels.side_code` — код стороны из `settings.sides`, NULL — не задана. Миграция `0021` данными переносит сюжеты сводок последних 14 дней в `stories`/`story_posts` (ключ, последний заголовок, `first_seen_at`/`last_seen_at` — `created_at` первой и последней сводки; только существующие посты), чтобы `previous_stories` не оборвались; `ck_prompts_kind` + `theses`; `downgrade` удаляет таблицы и колонки, а промпты `theses` — до пересоздания CHECK (снимки теряют ссылку `prompt_id`). MCP новые таблицы не читает.
 - `metrics.code` `unique`; `settings.key` — первичный ключ, на нём построен upsert в `set_setting`.
 
 ## Ловушки
@@ -48,6 +49,6 @@
 - Новая таблица или колонка: тест умолчаний, тест каждого `CHECK` / уникального ограничения, тест отката по образцу `test_migration_0013_adds_cursor_columns_and_downgrades_to_0012`.
 
 ## Связи
-- `docs/ARCHITECTURE.md`, «Миграции» (таблица 0001–0020), «Настройки (таблица settings)», «Статусы каналов и постов».
+- `docs/ARCHITECTURE.md`, «Миграции» (таблица 0001–0021), «Настройки (таблица settings)», «Статусы каналов и постов».
 - `mcp_server/db_role.py` — роль только на чтение поверх этих таблиц.
 - Запись и upsert по этим индексам делают `core/collector/`, `core/extraction/`, `core/metrics/`, `core/digest/`.

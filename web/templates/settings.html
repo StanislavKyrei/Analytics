@@ -95,7 +95,7 @@
   <h2>Настройки</h2>
   <p class="hint">Цены и часы пик — в карточке модели: <a href="/llm">«Модели LLM»</a> (/llm).</p>
   <div class="grid-2 settings-grid">
-  {% for name in ("limits", "digest_times", "confidence", "roles", "schools", "topics") %}
+  {% for name in ("limits", "digest_times", "confidence", "roles", "schools", "sides", "topics", "steps") %}
   {{ render(name, sections[name]) }}
   {% endfor %}
   </div>

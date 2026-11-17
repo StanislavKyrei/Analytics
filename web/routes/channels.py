@@ -420,9 +420,12 @@ def card_context(
         "purpose": channel.purpose or "",
         "side": channel.side or "",
         "school": channel.school or "",
+        "side_code": channel.side_code or "",
     }
     schools = get_setting(session, "schools")
     schools = [s for s in schools if isinstance(s, str)] if isinstance(schools, list) else []
+    sides = get_setting(session, "sides")
+    sides = [s for s in sides if isinstance(s, str)] if isinstance(sides, list) else []
     roles = _roles(session)
     return {
         "ch": channel,
@@ -431,6 +434,7 @@ def card_context(
             "role_main": _card_options(roles, form["role_main"]),
             "role_extra": _card_options(roles, form["role_extra"]),
             "school": _card_options(schools, form["school"]),
+            "side_code": _card_options(sides, form["side_code"]),
         },
         "text_max": CARD_TEXT_MAX,
         "message": message,
@@ -488,8 +492,9 @@ def channel_card_save(
     purpose: str = Form(""),
     side: str = Form(""),
     school: str = Form(""),
+    side_code: str = Form(""),
 ):
-    """Save the channel card (roles, purpose, side, school); answers with the card block."""
+    """Save the channel card (roles, purpose, side, school, side_code); answers with the block."""
     channel = _get_channel(session, channel_id)
     form = {
         "role_main": role_main,
@@ -497,6 +502,7 @@ def channel_card_save(
         "purpose": purpose,
         "side": side,
         "school": school,
+        "side_code": side_code,
     }
     try:
         if len(purpose.strip()) > CHANNEL_PURPOSE_MAX:

@@ -1458,6 +1458,7 @@ def test_retry_errors_unknown_channel_404(client):
 def card_setup(db: Session) -> Channel:
     set_setting(db, "roles", ["Аналитик", "Новости"])
     set_setting(db, "schools", ["Реалисты"])
+    set_setting(db, "sides", ["Запад", "Восток"])
     db.commit()
     return make_channel(db, role_main="Новости", purpose="old")
 
@@ -1469,6 +1470,7 @@ def card_form(**kw) -> dict:
         "purpose": " цель ",
         "side": "запад",
         "school": "Реалисты",
+        "side_code": "Запад",
     } | kw
 
 
@@ -1498,6 +1500,24 @@ def test_channel_page_shows_card_form(client, db):
     assert '<option value="Реалисты"' in html and 'value="old"' in html
 
 
+def test_channel_page_shows_side_code_select(client, db):
+    ch = card_setup(db)
+
+    html = client.get(f"/channels/{ch.id}").text
+    assert 'name="side_code"' in html and "не задана" in html
+    assert '<option value="Запад">' in html and "selected>Запад" not in html
+
+    ch.side_code = "Восток"
+    db.commit()
+    html = client.get(f"/channels/{ch.id}").text
+    assert '<option value="Восток" selected>' in html
+
+    ch.side_code = "Снятая"  # no longer in settings: stays visible, marked
+    db.commit()
+    html = client.get(f"/channels/{ch.id}").text
+    assert '<option value="Снятая" selected>Снятая (нет в настройках)</option>' in html
+
+
 def test_card_save_stores_values_and_answers_with_card(client, db):
     ch = card_setup(db)
 
@@ -1506,28 +1526,32 @@ def test_card_save_stores_values_and_answers_with_card(client, db):
     assert response.status_code == 200
     assert "Сохранено" in response.text and 'id="channel-card"' in response.text
     db.refresh(ch)
-    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school) == (
+    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school, ch.side_code) == (
         "Аналитик",
         "Новости",
         "цель",
         "запад",
         "Реалисты",
+        "Запад",
     )
 
 
 def test_card_save_empty_fields_become_null(client, db):
     ch = card_setup(db)
     ch.side = "x"
+    ch.side_code = "Запад"
     db.commit()
 
     response = client.post(
         f"/channels/{ch.id}/card",
-        data=card_form(role_main="", role_extra="", purpose="", side="", school=""),
+        data=card_form(role_main="", role_extra="", purpose="", side="", school="", side_code=""),
     )
 
     assert response.status_code == 200
     db.refresh(ch)
-    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school) == (None,) * 5
+    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school, ch.side_code) == (
+        None,
+    ) * 6
 
 
 @pytest.mark.parametrize(
@@ -1536,6 +1560,7 @@ def test_card_save_empty_fields_become_null(client, db):
         ("role_main", "Основной роли нет в настройках"),
         ("role_extra", "Дополнительной роли нет в настройках"),
         ("school", "Такой школы нет в настройках"),
+        ("side_code", "Такой стороны нет в настройках."),
     ],
 )
 def test_card_save_unknown_value_is_400_and_changes_nothing(client, db, field, text):
@@ -1547,10 +1572,11 @@ def test_card_save_unknown_value_is_400_and_changes_nothing(client, db, field, t
     assert text in response.text and "Сохранено" not in response.text
     assert 'value=" цель "' in response.text  # the typed values stay in the form
     db.refresh(ch)
-    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school) == (
+    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school, ch.side_code) == (
         "Новости",
         None,
         "old",
+        None,
         None,
         None,
     )

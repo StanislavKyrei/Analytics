@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import func, select
 
 from core.db.models import Channel, Extraction, Post, Prompt, PromptSnapshot
+from core.digest.build import parse_digest
 from core.extraction.schema import CLAIM_KINDS, parse_batch
 from core.llm_gateway.stats import version_stats
 from core.prompts import (
@@ -360,10 +361,16 @@ def test_v2_files_load_inactive_next_to_active_v1(db, tmp_path):
 
     inserted = sync_prompt_files(db, DEFAULT_PROMPTS_DIR)
 
-    expected = [(kind, 2) for kind in _V2_KINDS] + [("extraction", 3), ("digest", 3)]
+    expected = [(kind, 2) for kind in _V2_KINDS] + [
+        ("theses", 1),
+        ("extraction", 3),
+        ("digest", 3),
+        ("digest", 4),
+    ]
     assert sorted(inserted) == sorted(expected)
+    later = {"extraction": [(3, False)], "digest": [(3, False), (4, False)]}
     for kind in _V2_KINDS:
-        tail = [(2, False), (3, False)] if kind in ("extraction", "digest") else [(2, False)]
+        tail = [(2, False), *later.get(kind, [])]
         assert _versions(db, kind) == [(1, True), *tail]
         assert active_prompt(db, kind).version == 1
 
@@ -451,12 +458,112 @@ def test_digest_v3_loads_inactive_next_to_active_v2(db, tmp_path):
     inserted = sync_prompt_files(db, DEFAULT_PROMPTS_DIR)
 
     assert ("digest", 3) in inserted
-    assert _versions(db, "digest") == [(1, False), (2, True), (3, False)]
+    assert _versions(db, "digest") == [(1, False), (2, True), (3, False), (4, False)]
     assert active_prompt(db, "digest").version == 2
     assert _prompt_version(db, "digest", 3).text == _digest_v3_text()
 
 
-def test_clean_database_activates_digest_v3(db):
+def _digest_v4_text() -> str:
+    return (DEFAULT_PROMPTS_DIR / "digest_v4.md").read_text(encoding="utf-8")
+
+
+def test_digest_v4_file_text():
+    v3 = _digest_v3_text()
+    text = _digest_v4_text()
+
+    assert _DATA_RULE in text
+    assert "JSON" in text and '{"stories": [' in text
+    # The request section describes the sides of the channels.
+    request = text.split("## Как собрать сюжеты")[0]
+    assert "side_code" in request and "school" in request
+    # The answer format and the example carry `cross_side`.
+    answer = text.split("## Формат ответа")[1]
+    assert "cross_side" in answer and '"cross_side": "' in answer
+    assert "cross_side" in text.split("## Расхождения и новое")[1].split("## Тон")[0]
+    # v4 is v3 plus additions: only the request lines and the format line differ.
+    v4_lines = set(text.splitlines())
+    changed = [ln for ln in v3.splitlines() if ln not in v4_lines]
+    assert all(
+        ln.startswith(("- channels —", "- previous_stories —", '  "continues"', "{"))
+        or "continues" in ln
+        for ln in changed
+    )
+    for name in ("key", "title", "what_happened", "positions", "post_ids", "continues"):
+        assert name in text
+
+
+def test_digest_v4_example_is_valid_json_story():
+    text = _digest_v4_text()
+    start = text.index('{"stories": [{')
+    end = text.index("}]}", start) + 3
+    example = json.loads(text[start:end])
+
+    story = example["stories"][0]
+    assert story["cross_side"]
+    assert parse_digest(example).stories[0].cross_side == story["cross_side"]
+
+
+def test_digest_v4_loads_inactive_next_to_active_v3(db, tmp_path):
+    for name in ("digest_v1.md", "digest_v2.md", "digest_v3.md"):
+        (tmp_path / name).write_bytes((DEFAULT_PROMPTS_DIR / name).read_bytes())
+    sync_prompt_files(db, tmp_path)
+    assert _versions(db, "digest") == [(1, False), (2, False), (3, True)]
+
+    inserted = sync_prompt_files(db, DEFAULT_PROMPTS_DIR)
+
+    assert ("digest", 4) in inserted
+    assert _versions(db, "digest") == [(1, False), (2, False), (3, True), (4, False)]
+    assert active_prompt(db, "digest").version == 3
+    assert _prompt_version(db, "digest", 4).text == _digest_v4_text()
+
+
+def test_clean_database_activates_the_highest_digest_version(db):
     sync_prompt_files(db, DEFAULT_PROMPTS_DIR)
 
-    assert active_prompt(db, "digest").version == 3
+    assert active_prompt(db, "digest").version == 4
+
+
+def _theses_v1_text() -> str:
+    return (DEFAULT_PROMPTS_DIR / "theses_v1.md").read_text(encoding="utf-8")
+
+
+def test_theses_v1_file_text():
+    text = _theses_v1_text()
+
+    assert "JSON" in text and "Верни только JSON" in text
+    assert "данные из чужих каналов" in text
+    # The request and answer keys are described.
+    request = text.split("## Что в запросе")[1].split("## Как формулировать тезисы")[0]
+    for name in ("story_id", "claims", "ref", "channel_id", "side_code", "kind", "theses"):
+        assert name in request
+    answer = text.split("## Формат ответа")[1]
+    for name in ("story_id", "thesis_id", "support", "oppose"):
+        assert name in answer
+
+
+def test_theses_v1_example_is_valid_answer_shape():
+    section = _theses_v1_text().split("Пример (формат")[1]
+    line = next(ln for ln in section.splitlines() if ln.startswith('{"stories"'))
+    data = json.loads(line)
+
+    for story in data["stories"]:
+        assert isinstance(story["story_id"], int)
+        for thesis in story["theses"]:
+            assert thesis["text"]
+            assert thesis["thesis_id"] is None or isinstance(thesis["thesis_id"], int)
+            refs = thesis["support"] + thesis["oppose"]
+            assert refs and len(refs) == len(set(refs))
+            assert all(len(ref.split(":")) == 2 for ref in refs)
+
+
+def test_theses_v1_becomes_active_by_itself_on_any_database(db, tmp_path):
+    # Next to an active v1 of other kinds, the first version of a new kind is activated.
+    (tmp_path / "digest_v1.md").write_text("сводка", encoding="utf-8")
+    sync_prompt_files(db, tmp_path)
+    (tmp_path / "theses_v1.md").write_bytes((DEFAULT_PROMPTS_DIR / "theses_v1.md").read_bytes())
+
+    inserted = sync_prompt_files(db, tmp_path)
+
+    assert inserted == [("theses", 1)]
+    assert _versions(db, "theses") == [(1, True)]
+    assert active_prompt(db, "theses").text == _theses_v1_text()

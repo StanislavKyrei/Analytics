@@ -636,3 +636,14 @@ def test_lock_with_engine_bind_uses_own_connection_and_closes_it(migrated_db_url
         assert _can_take(other_connection)  # unlocked on the same connection
     finally:
         engine.dispose()
+
+
+def test_worker_has_theses_step_after_digest(db, monkeypatch):
+    names = [name for name, _ in worker_main.LLM_STEPS]
+    assert names.index("theses") == names.index("digest") + 1
+    assert worker_main.STEP_ROUTES["theses"] == "theses"
+    calls = []
+    monkeypatch.setattr(worker_main, "theses_step", lambda s: calls.append(s) or 1)
+
+    assert dict(worker_main.LLM_STEPS)["theses"](db) == 1
+    assert calls == [db]

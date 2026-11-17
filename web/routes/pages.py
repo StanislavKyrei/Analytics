@@ -7,6 +7,7 @@ from web.templating import MENU, templates
 # Sections served by their own routers; the rest are stubs.
 IMPLEMENTED = {
     "/",
+    "/stories",
     "/channels",
     "/metrics",
     "/prompts",

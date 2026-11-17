@@ -117,9 +117,11 @@
       {% for e in story.echo %}{{ e.channel_name }}{% if e.url %} (<a href="{{ e.url }}" target="_blank" rel="noopener">пост</a>){% endif %}{% if not loop.last %}, {% endif %}{% endfor %}
     </p>
     {% endif %}
+    {% if story.cross_side %}<h4>Сходятся стороны</h4><p>{{ story.cross_side }}</p>{% endif %}
     {% if story.disagreement %}<h4>Расхождения</h4><p>{{ story.disagreement }}</p>{% endif %}
     {% if story.new_vs_previous %}<h4>Что нового</h4><p>{{ story.new_vs_previous }}</p>{% endif %}
     {% if story.continues %}<h4>Продолжение сюжета</h4><p>{{ story.continues }}</p>{% endif %}
+    {% if story.story_id %}<p class="story-full"><a href="/stories/{{ story.story_id }}">Сюжет целиком</a></p>{% endif %}
   </section>
   {% else %}
   {{ ui.empty("В этом периоде сюжетов нет.") }}

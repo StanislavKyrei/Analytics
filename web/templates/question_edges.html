@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% block title %}Предложенные связи — geo-analytics{% endblock %}
+{% block content %}
+{{ ui.page_header("Предложенные связи", sub="Связи между вопросами, которые предложила модель. Сама система ничего не подтверждает: решает автор. Ждут решения: " ~ total, crumbs=[("Вопросы", "/questions")]) }}
+
+<div id="action-result"></div>
+
+{% if rows %}
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr><th>Вопрос</th><th>Связь</th><th>Вопрос</th><th></th></tr>
+    </thead>
+    <tbody>
+    {% for r in rows %}
+      <tr>
+        <td class="text"><a href="/questions/{{ r.source.id }}">№{{ r.source.id }}. {{ r.source.text }}</a></td>
+        <td>{{ ui.badge(kind_labels.get(r.edge.kind, r.edge.kind), "info") }}</td>
+        <td class="text"><a href="/questions/{{ r.target.id }}">№{{ r.target.id }}. {{ r.target.text }}</a></td>
+        <td>
+          <form method="post" action="/questions/edges/{{ r.edge.id }}/confirm" class="inline"
+                hx-post="/questions/edges/{{ r.edge.id }}/confirm" hx-target="#action-result" hx-swap="innerHTML">
+            <input type="hidden" name="page" value="{{ page }}">
+            <button type="submit" class="ok">Подтвердить</button>
+          </form>
+          <form method="post" action="/questions/edges/{{ r.edge.id }}/reject" class="inline"
+                hx-post="/questions/edges/{{ r.edge.id }}/reject" hx-target="#action-result" hx-swap="innerHTML">
+            <input type="hidden" name="page" value="{{ page }}">
+            <button type="submit" class="ghost">Отклонить</button>
+          </form>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+<p class="hint">Первый вопрос — откуда идёт связь. «Влечёт»: если первый сбылся, сбывается и второй. «Исключает»: вопросы вместе не сбываются. «Уточняет»: первый — частный случай второго. Отклонённая связь больше не предлагается.</p>
+<p class="pager">
+  {% if prev_url %}<a href="{{ prev_url }}">← назад</a>{% endif %}
+  {% if next_url %}<a href="{{ next_url }}">дальше →</a>{% endif %}
+</p>
+{% else %}
+{{ ui.empty("Предложенных связей нет: они появляются, когда включён шаг «Привязка прогнозов к вопросам» и модель находит связанные вопросы.") }}
+{% endif %}
+
+<section class="card">
+  <div class="card-header"><h2>Добавить связь вручную</h2></div>
+  <div class="card-body">
+    <form method="post" action="/questions/edges" class="stack"
+          hx-post="/questions/edges" hx-target="#action-result" hx-swap="innerHTML">
+      <label>Из вопроса №
+        <input type="number" name="from_id" min="1" required>
+      </label>
+      <label>Вид связи
+        <select name="kind">
+          {% for kind in logic_kinds %}<option value="{{ kind }}">{{ kind_labels.get(kind, kind) }}</option>{% endfor %}
+        </select>
+      </label>
+      <label>В вопрос №
+        <input type="number" name="to_id" min="1" required>
+      </label>
+      <button type="submit" class="primary">Добавить</button>
+    </form>
+    <p class="hint">Добавленная вручную связь подтверждена сразу. Связи «условие» и «причина» берутся из постов и вручную не добавляются. Цепочка «влечёт» не может замыкаться в цикл.</p>
+  </div>
+</section>
+{% endblock %}

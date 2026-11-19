@@ -14,6 +14,7 @@ from core.db.models import (
     METRIC_RUN_STATUSES,
     METRIC_STATUSES,
     POST_STATUSES,
+    QUESTION_EDGE_STATUSES,
     TG_ACCOUNT_STATUSES,
     Channel,
     Digest,
@@ -23,7 +24,10 @@ from core.db.models import (
 from core.db.settings import set_setting
 from core.forecasts import FORECAST_STATUSES, local_today
 from core.llm_gateway import registry as reg
+from core.questions.graph import add_edge
+from core.questions.store import create_question
 from tests.test_forecasts import add_forecast, make_channel, make_extraction
+from tests.test_questions_stats import position
 from tests.test_web_channels import add_extraction as channels_extraction
 from tests.test_web_channels import make_channel as channels_make
 from tests.test_web_channels import make_post as channels_post
@@ -41,6 +45,8 @@ from tests.test_web_forecasts import seed as forecasts_seed
 from tests.test_web_gold import make_item as gold_make
 from tests.test_web_metrics import make_metric as metrics_make
 from tests.test_web_prompts import make_version as prompts_make
+from tests.test_web_stories import link as stories_link
+from tests.test_web_stories import make_story as stories_make
 from web.app import app
 from web.deps import get_app_settings, get_session
 from web.templating import (
@@ -90,6 +96,7 @@ def test_every_status_has_a_tone():
         *TG_ACCOUNT_STATUSES,
         *POST_STATUSES,
         *FORECAST_STATUSES,
+        *QUESTION_EDGE_STATUSES,
     }
     assert statuses <= set(STATUS_TONES)
     for status in statuses:
@@ -438,6 +445,34 @@ def test_digest_page_renders(client, db):
     assert_page(client.get(f"/digests/{digest.id}"))
 
 
+def test_story_page_renders(client, db):
+    digest = seeded_digest(db)
+    story = stories_make(db)
+    post = digest_post(db, digest_channel(db, 32), 12)
+    stories_link(db, story, digest, post)
+    assert_page(client.get(f"/stories/{story.id}"))
+
+
+def test_question_page_renders(client, db):
+    question = create_question(db, "Будет ли рост?", "Рост выше 2%", local_today())
+    position(db, make_channel(db, 33), 1, question, 0.6)
+    assert_page(client.get(f"/questions/{question.id}"))
+    merged = create_question(db, "Слитый вопрос")
+    merged.merged_into_id = question.id
+    db.flush()
+    assert_page(client.get(f"/questions/{merged.id}"))
+
+
+def test_question_edges_page_renders(client, db):
+    assert_page(client.get("/questions/edges"))
+    first = create_question(db, "Первый вопрос")
+    second = create_question(db, "Второй вопрос")
+    add_edge(db, first.id, second.id, "implies")
+    response = client.get("/questions/edges")
+    assert_page(response)
+    assert "Первый вопрос" in response.text
+
+
 @pytest.mark.parametrize("status", ["draft", "approved", "publishing", "published"])
 def test_draft_page_renders(client, db, status):
     digest = seeded_digest(db)
@@ -497,3 +532,17 @@ def test_dev_page_with_data_renders(client, db, status):
     bot = dev_bot(db)
     dev_notify(db, bot)
     assert_page(client.get("/dev"))
+
+
+def test_question_graph_page_renders(client, db):
+    first = create_question(db, "Первый вопрос")
+    second = create_question(db, "Второй вопрос")
+    assert_page(client.get(f"/questions/{first.id}/graph"))  # no edges: one node
+    add_edge(db, first.id, second.id, "implies")
+    response = client.get(f"/questions/{first.id}/graph")
+    assert_page(response)
+    assert "Второй вопрос" in response.text
+    merged = create_question(db, "Слитый вопрос")
+    merged.merged_into_id = first.id
+    db.flush()
+    assert_page(client.get(f"/questions/{merged.id}/graph"))

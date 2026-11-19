@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterator
 from contextlib import nullcontext
 from datetime import timedelta
@@ -8,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from core.db.models import Channel, Forecast
 from core.forecasts import local_today
+from core.questions.store import create_question
 from tests.test_forecasts import add_forecast, make_channel, make_extraction
 from web.app import app
 from web.deps import get_session
@@ -445,3 +447,128 @@ def test_channel_page_rating_block_other_channel_not_mixed(client, db):
 @pytest.mark.parametrize("page", ["0", "-1", "10001", str(10**20)])
 def test_page_out_of_range_is_422(client, page):
     assert client.get("/forecasts", params={"page": page}).status_code == 422
+
+
+# --- forecasts with a question ---
+
+
+def seed_question_forecast(db: Session, outcome: str | None = None) -> tuple[int, int]:
+    channel = make_channel(db, 1, "alpha")
+    post, extraction = make_extraction(db, channel, 1)
+    question = create_question(db, "Нефть выше 100?")
+    forecast = add_forecast(
+        db,
+        post,
+        extraction,
+        "q",
+        text="Нефть вырастет",
+        question_id=question.id,
+        polarity="same",
+        outcome=outcome,
+        deadline=local_today() - timedelta(days=1),
+    )
+    db.commit()
+    return forecast.id, question.id
+
+
+@pytest.mark.parametrize("outcome", [None, "yes"])
+def test_question_forecast_row_has_link_and_no_outcome_buttons(client, db, outcome):
+    forecast_id, question_id = seed_question_forecast(db, outcome)
+    html = client.get("/forecasts?tab=all").text
+    assert f'<a href="/questions/{question_id}">Вопрос №{question_id}</a>' in html
+    assert f'action="/forecasts/{forecast_id}/outcome"' not in html
+    for label in (">Да<", ">Нет<", ">Аннулировать<", ">Сбросить<"):
+        assert label not in html
+
+
+def test_forecast_without_question_has_no_question_link(client, db):
+    seed(db)
+    html = client.get("/forecasts").text
+    assert "Вопрос №" not in html
+    assert ">Да<" in html
+
+
+@pytest.mark.parametrize("htmx", [True, False])
+def test_outcome_of_forecast_with_question_is_400_and_changes_nothing(client, db, htmx):
+    forecast_id, _ = seed_question_forecast(db)
+    response = client.post(
+        f"/forecasts/{forecast_id}/outcome",
+        data={"outcome": "yes", "tab": "due"},
+        headers=HX if htmx else {},
+    )
+    assert response.status_code == 400
+    assert "Исход ставится вопросу" in response.text
+    assert outcome_of(db, forecast_id) is None
+
+
+def test_reset_outcome_of_forecast_with_question_is_400(client, db):
+    forecast_id, _ = seed_question_forecast(db, "yes")
+    response = client.post(
+        f"/forecasts/{forecast_id}/outcome", data={"outcome": "none", "tab": "all"}, headers=HX
+    )
+    assert response.status_code == 400
+    assert outcome_of(db, forecast_id) == "yes"
+
+
+# --- calibration and skill ---
+
+
+def closed(db: Session, tg_id: int, username: str, items: list[tuple[int, float, str]]):
+    """Channel with one closed forecast per (level, probability, outcome); returns the channel."""
+    channel = make_channel(db, tg_id, username)
+    for i, (level, probability, outcome) in enumerate(items):
+        post, extraction = make_extraction(db, channel, i + 1)
+        add_forecast(
+            db,
+            post,
+            extraction,
+            "c1",
+            confidence_level=level,
+            probability=probability,
+            outcome=outcome,
+        )
+    db.commit()
+    return channel
+
+
+def test_calibration_tab_is_listed_and_empty(client, db):
+    html = client.get("/forecasts?tab=calibration").text
+    assert 'href="/forecasts?tab=calibration"' in client.get("/forecasts").text
+    assert 'href="/forecasts?tab=calibration"' not in html
+    assert "Нет уровня, где закрыто хотя бы 5 прогнозов." in html
+    assert 'id="calibration-chart"' not in html
+    assert 'name="channel_id"' in html
+
+
+def test_calibration_tab_table_and_chart_data(client, db):
+    closed(db, 1, "alpha", [(3, 0.6, "yes")] * 3 + [(3, 0.6, "no")] * 2)
+    html = client.get("/forecasts?tab=calibration").text
+    assert "уровень 3" in html
+    assert "<td>уровень 3</td>" in html
+    assert '<td class="num">60%</td>' in html
+    assert 'id="calibration-chart"' in html
+    assert "/static/echarts.min.js" in html
+    assert json.dumps("уровень 3 (n=5)") in html  # chart label (tojson escapes non-ASCII)
+    assert "Нет уровня" not in html
+
+
+def test_calibration_tab_channel_filter(client, db):
+    alpha = closed(db, 1, "alpha", [(3, 0.6, "yes")] * 5)
+    closed(db, 2, "beta", [(3, 0.6, "no")] * 5 + [(8, 0.9, "yes")] * 5)
+    html = client.get(f"/forecasts?tab=calibration&channel_id={alpha.id}").text
+    assert json.dumps("уровень 3 (n=5)") in html
+    assert json.dumps("уровень 8 (n=5)") not in html
+    assert f'<option value="{alpha.id}" selected>' in html
+    both = client.get("/forecasts?tab=calibration").text
+    assert json.dumps("уровень 3 (n=10)") in both and json.dumps("уровень 8 (n=5)") in both
+    assert client.get("/forecasts?tab=calibration&channel_id=abc").status_code == 400
+
+
+def test_rating_table_shows_skill(client, db):
+    rated(db, 1, "alpha", [("yes", 0.9)] * 5 + [("no", 0.1)] * 5)
+    rated(db, 2, "beta", [("yes", 0.1)] * 5 + [("no", 0.9)] * 5)
+    rated(db, 3, "gamma", [("yes", 0.8)])
+    html = client.get("/forecasts?tab=rating").text
+    assert "Навык" in html
+    assert "+0.96" in html  # 1 - 0.01 / 0.25 for alpha
+    assert "-2.25" in html  # 1 - 0.81 / B_ref for beta (r = 11 / 21)

@@ -13,6 +13,7 @@ from core.db.models import (
     Post,
     Prompt,
     PromptSnapshot,
+    Story,
 )
 from core.digest.build import (
     STORY_KEY_RE,
@@ -385,9 +386,17 @@ def test_period_is_for_display_and_waiting_posts_are_selected_by_mark(db):
         created_at=last_to,
         period_from=NOW - timedelta(hours=12),
         period_to=last_to,
-        content={"stories": [{"key": "old-story", "title": "Старый"}]},
+        content={"stories": []},
     )
     db.add(last)
+    db.add(
+        Story(
+            key="old-story",
+            title="Старый",
+            first_seen_at=last_to,
+            last_seen_at=last_to,
+        )
+    )
     db.flush()
     already = _post(db, channel, 8, digest_id=last.id)  # taken by the previous digest
     # Published before the previous digest, collected after it: waits for this one.
@@ -564,6 +573,35 @@ def test_parse_digest_accepts_optional_fields_missing_and_extras():
     story = parsed.stories[0]
     assert story.what_happened is None
     assert story.continues is None
+    assert story.cross_side is None
+
+
+def test_parse_digest_reads_cross_side_and_it_survives_the_cleaning():
+    data = {
+        "stories": [
+            {
+                "key": "k",
+                "title": "T",
+                "positions": [{"channel_id": 10, "post_ids": [1], "text": "x"}],
+                "cross_side": "Каналы сторон a и b сходятся в факте",
+            },
+            {
+                "key": "k2",
+                "title": "T2",
+                "positions": [{"channel_id": 10, "post_ids": [1], "text": "x"}],
+                "cross_side": None,
+            },
+        ]
+    }
+
+    parsed = parse_digest(data)
+    cleaned = clean_stories(parsed, _clean_input((1, 10)))
+
+    assert parsed.stories[0].cross_side == "Каналы сторон a и b сходятся в факте"
+    assert parsed.stories[1].cross_side is None
+    by_key = {s["key"]: s for s in cleaned}
+    assert by_key["k"]["cross_side"] == "Каналы сторон a и b сходятся в факте"
+    assert by_key["k2"]["cross_side"] is None
 
 
 @pytest.mark.parametrize(
@@ -643,13 +681,8 @@ def test_trial_digest_uses_posts_of_the_last_digest_and_saves_nothing(db):
     _prompt(db)
     channel = _channel(db)
     p1, p2 = _post(db, channel, 3), _post(db, channel, 2)
-    older = Digest(
-        created_at=NOW - timedelta(hours=5),
-        period_from=NOW - timedelta(hours=29),
-        period_to=NOW - timedelta(hours=5),
-        content={"stories": [{"key": "older", "title": "Прежний"}]},
-    )
-    db.add(older)
+    older = NOW - timedelta(hours=5)
+    db.add(Story(key="older", title="Прежний", first_seen_at=older, last_seen_at=older))
     db.flush()
     last_digest = build_digest(
         db, NOW, llm=FakeLLM({"stories": [_story("old", [_pos(channel, [p1, p2])])]})

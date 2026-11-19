@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% block title %}Сюжеты — geo-analytics{% endblock %}
+{% block content %}
+{{ ui.page_header("Сюжеты", sub="Активные сюжеты: виденные в сводках за последние 14 дней. Всего: " ~ total) }}
+{% if rows %}
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>Сюжет</th><th class="num">Постов</th><th class="num">Каналов</th><th>Стороны</th><th>Последний раз</th></tr></thead>
+    <tbody>
+    {% for r in rows %}
+      <tr>
+        <td><a href="/stories/{{ r.story.id }}">{{ r.story.title }}</a></td>
+        <td class="num">{{ r.posts }}</td>
+        <td class="num">{{ r.channels }}</td>
+        <td>{% for s in r.sides %}{{ ui.badge(s.label ~ ": " ~ s.channels, "muted" if s.code is none else "info") }} {% endfor %}</td>
+        <td>{{ r.story.last_seen_at|local_dt }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+<p class="pager">
+  {% if has_prev %}<a href="/stories?page={{ page - 1 }}">← новее</a>{% endif %}
+  {% if has_next %}<a href="/stories?page={{ page + 1 }}">старее →</a>{% endif %}
+</p>
+{% else %}
+{{ ui.empty("Активных сюжетов пока нет: они появляются из сводок.") }}
+{% endif %}
+{% endblock %}

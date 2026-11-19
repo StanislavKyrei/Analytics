@@ -23,7 +23,18 @@ from core.llm_gateway.purposes import base_purpose
 from core.secrets_box import SecretsKeyMissing, SecretUnreadable, decrypt, encrypt
 
 ROUTES_KEY = "llm_routes"
-ROUTE_KEYS = ("default", "extraction", "metric_run", "digest", "draft", "channel_quick", "profile")
+ROUTE_KEYS = (
+    "default",
+    "extraction",
+    "metric_run",
+    "digest",
+    "draft",
+    "channel_quick",
+    "profile",
+    "theses",
+    "forecast_link",
+    "outcome_hint",
+)
 ROUTE_LABELS = {
     "default": "По умолчанию",
     "extraction": "Извлечение",
@@ -32,6 +43,9 @@ ROUTE_LABELS = {
     "draft": "Черновик",
     "channel_quick": "Быстрый анализ канала",
     "profile": "Профиль канала",
+    "theses": "Тезисы",
+    "forecast_link": "Привязка прогнозов к вопросам",
+    "outcome_hint": "Подсказка исходов",
 }
 
 MAX_NAME = 200

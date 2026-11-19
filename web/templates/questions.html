@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% block title %}Вопросы — geo-analytics{% endblock %}
+{% block content %}
+{{ ui.page_header("Вопросы", sub="Канонические вопросы, к которым привязаны прогнозы каналов. Считаются только собственные посты каналов (не репосты). Всего: " ~ total) }}
+
+{% set tab_items = [] %}
+{% for key, label, href in status_tabs %}
+{% set _ = tab_items.append((key or "all", label, href, none)) %}
+{% endfor %}
+{{ ui.tabs(tab_items, status or "all") }}
+
+<p class="hint">
+  Сортировка:
+  {% if sort == "deadline" %}<strong>по сроку</strong>{% else %}<a href="{{ sort_urls.deadline }}">по сроку</a>{% endif %} ·
+  {% if sort == "disputed" %}<strong>самые спорные</strong>{% else %}<a href="{{ sort_urls.disputed }}">самые спорные</a>{% endif %}
+  · <a href="/questions/edges">Предложенные связи</a>
+</p>
+
+{% if rows %}
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr>
+        <th>Вопрос</th><th>Срок</th><th>Исход</th><th class="num">Каналов</th>
+        <th class="num">Консенсус</th><th class="num">Разброс</th><th>По сторонам</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for r in rows %}
+      {% set q = r.question %}
+      <tr>
+        <td class="text"><a href="/questions/{{ q.id }}">{{ q.text }}</a>{% if q.id in hinted %} {{ ui.badge("есть подсказка", "info") }}{% endif %}</td>
+        <td>{% if q.deadline %}{{ q.deadline.strftime("%d.%m.%Y") }}{% else %}—{% endif %}</td>
+        <td>{{ ui.status_badge(r.status, status_labels.get(r.status, "без срока") ~ ((": " ~ outcome_labels.get(q.outcome, q.outcome)) if q.outcome else "")) }}</td>
+        <td class="num">{{ r.stats.channels }}</td>
+        <td class="num">{% if r.stats.consensus is none %}—{% else %}{{ (r.stats.consensus * 100)|round|int }}%{% endif %}</td>
+        <td class="num">{% if r.stats.spread is none %}—{% else %}{{ (r.stats.spread * 100)|round|int }} п.п.{% endif %}</td>
+        <td>{% for s in r.stats.sides %}{{ ui.badge(s.label ~ ": " ~ s.channels ~ " · " ~ ((s.consensus * 100)|round|int) ~ "%", "muted" if s.code is none else "info") }} {% endfor %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+<p class="hint">Консенсус — среднее вероятностей по каналам с учётом полярности (позиция канала — его последний прогноз по вопросу). Разброс — стандартное отклонение позиций в процентных пунктах.</p>
+<p class="pager">
+  {% if prev_url %}<a href="{{ prev_url }}">← назад</a>{% endif %}
+  {% if next_url %}<a href="{{ next_url }}">дальше →</a>{% endif %}
+</p>
+{% else %}
+{{ ui.empty("Вопросов пока нет: они появляются, когда включён шаг «Привязка прогнозов к вопросам».") }}
+{% endif %}
+{% endblock %}

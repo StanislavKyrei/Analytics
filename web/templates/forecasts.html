@@ -23,7 +23,7 @@
   <thead>
     <tr>
       <th>Канал</th><th class="num">n</th><th class="num">Brier</th>
-      <th class="num">Сглаженный</th><th class="num">Доля верных</th>
+      <th class="num">Сглаженный</th><th class="num">Навык</th><th class="num">Доля верных</th>
     </tr>
   </thead>
   <tbody>
@@ -34,18 +34,19 @@
       {% if r.shown %}
       <td class="num">{% if r.brier == best_brier %}<strong class="best">{{ "%.3f"|format(r.brier) }}</strong>{% else %}{{ "%.3f"|format(r.brier) }}{% endif %}</td>
       <td class="num">{% if r.smoothed == best_smoothed %}<strong class="best">{{ "%.3f"|format(r.smoothed) }}</strong>{% else %}{{ "%.3f"|format(r.smoothed) }}{% endif %}</td>
+      <td class="num">{% if r.skill is none %}—{% else %}{{ "%+.2f"|format(r.skill) }}{% endif %}</td>
       <td class="num">{% if r.hit_share is none %}—{% elif r.hit_share == best_hit %}<strong class="best">{{ (r.hit_share * 100)|round|int }}%</strong>{% else %}{{ (r.hit_share * 100)|round|int }}%{% endif %}</td>
       {% else %}
-      <td class="num" colspan="3">{{ ui.badge("мало данных (n < " ~ min_rated ~ ")", "muted") }}</td>
+      <td class="num" colspan="4">{{ ui.badge("мало данных (n < " ~ min_rated ~ ")", "muted") }}</td>
       {% endif %}
     </tr>
   {% else %}
-    <tr><td colspan="5">Исходов пока нет.</td></tr>
+    <tr><td colspan="6">Исходов пока нет.</td></tr>
   {% endfor %}
   </tbody>
 </table>
 </div>
-<p class="hint">Точность высказанных прогнозов, а не предсказательная сила. Brier: чем меньше, тем точнее. Сглаженный — Brier, подтянутый к среднему по каналам.</p>
+<p class="hint">Точность высказанных прогнозов, а не предсказательная сила. Brier: чем меньше, тем точнее. Сглаженный — Brier, подтянутый к среднему по каналам. Навык = 1 − Brier / Brier базовой частоты: больше 0 — лучше прогноза «всегда с долей сбывшихся по всем каналам», 0 — не лучше него, «—» — данных мало или базовая частота вырождена.</p>
 {% else %}
 <form method="get" action="/forecasts" class="toolbar">
   <input type="hidden" name="tab" value="{{ tab }}">
@@ -69,6 +70,32 @@
   {% endif %}
   <button type="submit">Показать</button>
 </form>
+
+{% if tab == "calibration" %}
+{% if calibration_rows %}
+<div id="calibration-chart" class="chart"></div>
+{% endif %}
+{% include "_calibration_table.html" %}
+{% if calibration_rows %}
+<script src="/static/echarts.min.js"></script>
+<script>
+  document.addEventListener("DOMContentLoaded", function () {
+    var rows = {{ calibration_chart|tojson }};
+    gaChart(document.getElementById("calibration-chart"), {
+      tooltip: { trigger: "axis" },
+      legend: { bottom: 0 },
+      grid: { left: 50, right: 20, top: 30, bottom: 50 },
+      xAxis: { type: "category", name: "Уровень", data: rows.labels },
+      yAxis: { type: "value", name: "%", min: 0, max: 100 },
+      series: [
+        { name: "Доля сбывшихся", type: "bar", data: rows.hits },
+        { name: "Средняя вероятность", type: "line", data: rows.probabilities }
+      ]
+    });
+  });
+</script>
+{% endif %}
+{% else %}
 
 {% if tab == "due" %}
 <p class="hint">Срок прогноза прошёл, исхода нет: отметьте, сбылся ли он. «Аннулировать» — прогноз нельзя проверить, он не попадёт в рейтинг.</p>
@@ -99,5 +126,6 @@
   {% if prev_url %}<a href="{{ prev_url }}">← назад</a>{% endif %}
   {% if next_url %}<a href="{{ next_url }}">дальше →</a>{% endif %}
 </p>
+{% endif %}
 {% endif %}
 {% endblock %}

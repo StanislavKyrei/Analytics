@@ -58,6 +58,12 @@
     <textarea name="text" rows="5">{{ s.form.text }}</textarea>
   </label>
 {% endcall %}
+{% elif name == "sides" %}
+{% call frame("sides", "Стороны", s, "/settings/sides", "По одной стороне в строке. Сторона каждого канала выбирается в его карточке; сводки и тезисы группируют каналы по сторонам.") %}
+  <label>Стороны
+    <textarea name="text" rows="5">{{ s.form.text }}</textarea>
+  </label>
+{% endcall %}
 {% elif name == "topics" %}
 {% call frame("topics", "Темы", s, "/settings/topics", "Темы используются при извлечении и в фильтре каналов. Код менять и удалять нельзя; подсказка попадает в промпт. Чтобы добавить тему, заполните пустую строку внизу (код — латиницей: буквы, цифры, «_»; название обязательно). Изменение тем меняет префикс извлечения: новые извлечения идут с другим снимком промпта.") %}
   <div class="table-wrap">
@@ -76,6 +82,24 @@
         <td><input type="text" name="new_title" value="{{ s.form.new_title }}" placeholder="название" maxlength="100"></td>
         <td><input type="text" name="new_hint" value="{{ s.form.new_hint }}" placeholder="подсказка" maxlength="100"></td>
       </tr>
+    </tbody>
+  </table>
+  </div>
+{% endcall %}
+{% elif name == "steps" %}
+{% call frame("steps", "Платные шаги", s, "/settings/steps", "Шаг, у которого флажок снят, не делает вызовов LLM. Расход — за текущий месяц по назначению шага.") %}
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Шаг</th><th>Включён</th><th>Назначение</th><th class="num">Расход за месяц</th></tr></thead>
+    <tbody>
+    {% for row in s.rows %}
+      <tr>
+        <td>{{ row.label }}</td>
+        <td><input type="checkbox" name="enabled" value="{{ row.key }}"{% if row.enabled %} checked{% endif %}></td>
+        <td><code>{{ row.purpose }}</code></td>
+        <td class="num">{{ row.spent|usd }}</td>
+      </tr>
+    {% endfor %}
     </tbody>
   </table>
   </div>

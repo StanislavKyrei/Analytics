@@ -1,3 +1,4 @@
+import re
 from collections.abc import Iterator
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
@@ -21,6 +22,7 @@ from web.routes.settings import (
     parse_peak_hours,
     parse_prices,
     purpose_label,
+    step_rows,
 )
 from web.templating import worker_banner
 
@@ -148,6 +150,7 @@ def snapshot(db: Session) -> dict:
         "confidence_scale",
         "roles",
         "schools",
+        "sides",
         "topics",
     )
     return {k: get_setting(db, k) for k in keys}
@@ -155,7 +158,16 @@ def snapshot(db: Session) -> dict:
 
 def test_page_has_all_forms(client: TestClient, db: Session):
     html = client.get("/settings").text
-    for action in ("limits", "digest-times", "confidence", "roles", "schools", "topics"):
+    for action in (
+        "limits",
+        "digest-times",
+        "confidence",
+        "roles",
+        "schools",
+        "sides",
+        "topics",
+        "steps",
+    ):
         assert f'hx-post="/settings/{action}"' in html
     assert 'value="08:30, 19:00"' in html
     assert 'name="p6" value="0.95"' in html
@@ -454,6 +466,115 @@ def test_save_roles_and_schools(client: TestClient, db: Session):
     assert get_setting(db, "schools") == ["реалисты", "либералы"]
     assert client.post("/settings/schools", data={"text": ""}).status_code == 200
     assert get_setting(db, "schools") == []
+
+
+def test_save_sides(client: TestClient, db: Session):
+    response = client.post("/settings/sides", data={"text": " Запад \n\nВосток\nЗапад\r\n"})
+    assert response.status_code == 200 and "Сохранено" in response.text
+    assert get_setting(db, "sides") == ["Запад", "Восток"]
+
+    htmx = client.post("/settings/sides", data={"text": "Юг"}, headers=HX)
+    assert htmx.status_code == 200 and "Юг" in htmx.text
+    assert get_setting(db, "sides") == ["Юг"]
+
+    assert client.post("/settings/sides", data={"text": ""}).status_code == 200
+    assert get_setting(db, "sides") == []
+
+
+def test_too_long_side_rejected(client: TestClient, db: Session):
+    before = snapshot(db)
+    response = client.post("/settings/sides", data={"text": "я" * 101})
+    assert response.status_code == 400
+    assert snapshot(db) == before
+
+
+def test_page_has_steps_section_with_flag_off(client: TestClient, db: Session):
+    html = client.get("/settings").text
+    assert 'id="sec-steps"' in html and "Платные шаги" in html
+    assert re.search(r'<input type="checkbox" name="enabled" value="theses_enabled">', html)
+    assert get_setting(db, "theses_enabled") is None
+
+
+def test_save_steps_sets_and_clears_flag(client: TestClient, db: Session):
+    response = client.post("/settings/steps", data={"enabled": ["theses_enabled"]})
+    assert response.status_code == 200 and "Сохранено" in response.text
+    assert get_setting(db, "theses_enabled") is True
+    assert 'value="theses_enabled" checked' in client.get("/settings").text
+
+    htmx = client.post("/settings/steps", data={}, headers=HX)
+    assert htmx.status_code == 200 and 'id="sec-steps"' in htmx.text
+    assert get_setting(db, "theses_enabled") is False
+    assert "checked" not in htmx.text
+
+
+def test_save_steps_ignores_unknown_keys(client: TestClient, db: Session):
+    client.post("/settings/steps", data={"enabled": ["theses_enabled", "bogus_enabled"]})
+    assert get_setting(db, "theses_enabled") is True
+    assert get_setting(db, "bogus_enabled") is None
+
+
+def test_steps_section_shows_spend_by_purpose(client: TestClient, db: Session):
+    add_usage(db, purpose="theses", cost=0.25)
+    add_usage(db, purpose="theses", cost=0.5)
+    add_usage(db, purpose="digest", cost=3.0)
+    add_usage(db, purpose="theses", cost=9.0, ts=datetime.now(UTC) - timedelta(days=62))
+    add_usage(db, purpose="forecast_link", cost=1.5)
+    add_usage(db, purpose="outcome_hint", cost=0.125)
+    rows = step_rows(db)
+    assert rows == [
+        {
+            "key": "theses_enabled",
+            "label": "Тезисы",
+            "purpose": "theses",
+            "enabled": False,
+            "spent": pytest.approx(0.75),
+        },
+        {
+            "key": "forecast_link_enabled",
+            "label": "Привязка прогнозов",
+            "purpose": "forecast_link",
+            "enabled": False,
+            "spent": pytest.approx(1.5),
+        },
+        {
+            "key": "outcome_hint_enabled",
+            "label": "Подсказка исходов",
+            "purpose": "outcome_hint",
+            "enabled": False,
+            "spent": pytest.approx(0.125),
+        },
+    ]
+    html = client.post("/settings/steps", data={}, headers=HX).text
+    assert "$0.7500" in html and "$1.50" in html and "$0.1250" in html
+
+
+def test_forecast_link_toggle_is_off_by_default_and_saved(client: TestClient, db: Session):
+    html = client.get("/settings").text
+    assert re.search(r'<input type="checkbox" name="enabled" value="forecast_link_enabled">', html)
+    assert get_setting(db, "forecast_link_enabled") is None
+
+    client.post("/settings/steps", data={"enabled": ["forecast_link_enabled"]})
+    assert get_setting(db, "forecast_link_enabled") is True
+    assert get_setting(db, "theses_enabled") is False  # unchecked key is switched off
+    assert 'value="forecast_link_enabled" checked' in client.get("/settings").text
+
+    client.post("/settings/steps", data={"enabled": ["theses_enabled"]})
+    assert get_setting(db, "forecast_link_enabled") is False
+
+
+def test_outcome_hint_toggle_is_off_by_default_and_saved(client: TestClient, db: Session):
+    html = client.get("/settings").text
+    assert re.search(r'<input type="checkbox" name="enabled" value="outcome_hint_enabled">', html)
+    assert "Подсказка исходов" in html
+    assert get_setting(db, "outcome_hint_enabled") is None
+
+    client.post("/settings/steps", data={"enabled": ["outcome_hint_enabled"]})
+    assert get_setting(db, "outcome_hint_enabled") is True
+    assert get_setting(db, "theses_enabled") is False
+    assert 'value="outcome_hint_enabled" checked' in client.get("/settings").text
+
+    client.post("/settings/steps", data={"enabled": ["theses_enabled"]})
+    assert get_setting(db, "outcome_hint_enabled") is False
 
 
 def test_saved_roles_feed_channel_form(client: TestClient, db: Session):

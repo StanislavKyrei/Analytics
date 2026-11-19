@@ -1,0 +1,203 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% block title %}Вопрос №{{ q.id }} — geo-analytics{% endblock %}
+{% block content %}
+{% call ui.page_header(q.text, sub="Вопрос №" ~ q.id, crumbs=[("Вопросы", "/questions")]) %}{% if not merged_into %}<a class="button" href="/questions/{{ q.id }}/graph">Граф связей</a>{% endif %}{% endcall %}
+
+{% if merged_into %}
+<section class="card">
+  <div class="card-body">
+    <p>Вопрос слит с другим: <a href="/questions/{{ merged_into.id }}">№{{ merged_into.id }}. {{ merged_into.text }}</a>. Прогнозы и исход теперь там.</p>
+  </div>
+</section>
+{% else %}
+<div class="stats">
+  {{ ui.stat("Срок", q.deadline.strftime("%d.%m.%Y") if q.deadline else "—") }}
+  {{ ui.stat("Исход", status_labels.get(status, "без срока") ~ ((": " ~ outcome_labels.get(q.outcome, q.outcome)) if q.outcome else ""), (q.resolved_at|local_dt) if q.resolved_at else none) }}
+  {{ ui.stat("Каналов", stats.channels) }}
+  {{ ui.stat("Консенсус", ((stats.consensus * 100)|round|int ~ "%") if stats.consensus is not none else "—") }}
+  {{ ui.stat("Разброс", ((stats.spread * 100)|round|int ~ " п.п.") if stats.spread is not none else "—") }}
+</div>
+
+<section class="card">
+  <div class="card-header"><h2>Вопрос</h2></div>
+  <div class="card-body">
+    <p class="text">{{ q.text }}</p>
+    <p class="hint">Критерий: {% if q.criterion %}{{ q.criterion }}{% else %}не задан{% endif %}</p>
+    <div id="action-result"></div>
+    <div class="actions-row">
+      {% for value, label, tone in (("yes", "Сбылся", "ok"), ("no", "Не сбылся", "danger"), ("void", "Аннулировать", "ghost")) if value != q.outcome %}
+      <form method="post" action="/questions/{{ q.id }}/outcome" class="inline"
+            hx-post="/questions/{{ q.id }}/outcome" hx-target="#action-result" hx-swap="innerHTML">
+        <input type="hidden" name="outcome" value="{{ value }}">
+        <button type="submit" class="{{ tone }}">{{ label }}</button>
+      </form>
+      {% endfor %}
+      {% if q.outcome %}
+      <form method="post" action="/questions/{{ q.id }}/outcome" class="inline"
+            hx-post="/questions/{{ q.id }}/outcome" hx-target="#action-result" hx-swap="innerHTML">
+        <input type="hidden" name="outcome" value="none">
+        <button type="submit" class="ghost">Сбросить исход</button>
+      </form>
+      {% endif %}
+    </div>
+    <p class="hint">Исход вопроса записывается всем его прогнозам с учётом полярности: у прогноза с полярностью «противоположна» «сбылся» и «не сбылся» меняются местами.</p>
+  </div>
+</section>
+
+{% if hint_state %}
+<section class="card" id="outcome-hint">
+  <div class="card-header"><h2>Подсказка исхода</h2></div>
+  <div class="card-body">
+    {% if hint_state == "error" %}
+    <p>Модель не дала годного ответа{% if q.hint_at %} ({{ q.hint_at|local_dt }}){% endif %}: {{ q.hint.error }}</p>
+    {% else %}
+    <p>
+      <strong>{% if q.hint.outcome == "unclear" %}Неясно{% else %}{{ outcome_labels.get(q.hint.outcome, q.hint.outcome) }}{% endif %}</strong>
+      {% if q.hint_at %}<span class="hint">· {{ q.hint_at|local_dt }}{% if q.hint.model %} · {{ q.hint.model }}{% endif %}</span>{% endif %}
+    </p>
+    {% if q.hint.reason %}<p class="text">{{ q.hint.reason }}</p>{% endif %}
+    <p class="hint">
+      Посты:
+      {% for post_id, url in hint_posts %}{% if url %}<a href="{{ url }}" target="_blank" rel="noopener noreferrer">пост №{{ post_id }}</a>{% else %}пост №{{ post_id }}{% endif %}{% if not loop.last %}, {% endif %}{% else %}не названы{% endfor %}
+    </p>
+    {% endif %}
+    <div class="actions-row">
+      {% if hint_state == "ready" and not q.outcome %}
+      <form method="post" action="/questions/{{ q.id }}/hint/accept" class="inline"
+            hx-post="/questions/{{ q.id }}/hint/accept" hx-target="#action-result" hx-swap="innerHTML"
+            hx-confirm="Поставить вопросу исход «{{ outcome_labels.get(q.hint.outcome, q.hint.outcome) }}»? Он запишется всем его прогнозам.">
+        <button type="submit" class="{{ 'ok' if q.hint.outcome == 'yes' else 'danger' }}">Принять</button>
+      </form>
+      {% endif %}
+      <form method="post" action="/questions/{{ q.id }}/hint/reject" class="inline"
+            hx-post="/questions/{{ q.id }}/hint/reject" hx-target="#action-result" hx-swap="innerHTML">
+        <button type="submit" class="ghost">Отклонить</button>
+      </form>
+    </div>
+    <p class="hint">Это предположение модели по найденным постам, а не решение. Ничего не применяется само: исход ставится только кнопкой «Принять». «Отклонить» убирает подсказку; новая появится не раньше чем через 7 дней.</p>
+  </div>
+</section>
+{% endif %}
+
+{% if consequences %}
+<section class="card" id="consequences">
+  <div class="card-header"><h2>Следствия</h2></div>
+  <div class="card-body">
+    <p class="hint">Предложения по подтверждённым связям. Ничего не применяется само: каждое следствие — отдельное решение автора.</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Что предлагается</th><th>Почему</th><th></th></tr>
+        </thead>
+        <tbody>
+        {% for row in consequences %}
+          {% set c = row.item %}
+          <tr>
+            {% if c.forecast %}
+            <td class="text">Аннулировать прогноз канала {{ row.channel_label or "—" }}: {{ c.forecast.text }}<br><span class="hint">Условие: {{ c.forecast.condition }}</span></td>
+            <td>{{ c.reason }}</td>
+            <td>
+              <form method="post" action="/forecasts/{{ c.forecast.id }}/condition-void" class="inline"
+                    hx-post="/forecasts/{{ c.forecast.id }}/condition-void" hx-target="#action-result" hx-swap="innerHTML"
+                    hx-confirm="Аннулировать прогноз? Исход вопроса его больше не затронет.">
+                <button type="submit" class="ghost">Аннулировать</button>
+              </form>
+            </td>
+            {% else %}
+            <td class="text">Вопрос <a href="/questions/{{ c.question.id }}">№{{ c.question.id }}</a>: {{ c.question.text }} — {{ outcome_labels.get(c.outcome, c.outcome) }}</td>
+            <td>{{ c.reason }}</td>
+            <td>
+              <form method="post" action="/questions/{{ q.id }}/consequence" class="inline"
+                    hx-post="/questions/{{ q.id }}/consequence" hx-target="#action-result" hx-swap="innerHTML"
+                    hx-confirm="Поставить вопросу №{{ c.question.id }} исход «{{ outcome_labels.get(c.outcome, c.outcome) }}»? Он запишется всем его прогнозам.">
+                <input type="hidden" name="target_id" value="{{ c.question.id }}">
+                <input type="hidden" name="outcome" value="{{ c.outcome }}">
+                <button type="submit" class="{{ 'ok' if c.outcome == 'yes' else 'danger' }}">Применить</button>
+              </form>
+            </td>
+            {% endif %}
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+{% endif %}
+
+<section class="card">
+  <div class="card-header"><h2>Прогнозы по каналам</h2></div>
+  <div class="card-body">
+  {% if positions %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Канал</th><th>Дата поста</th><th>Прогноз</th><th class="num">Вероятность</th>
+            <th class="num">По вопросу</th><th>Полярность</th><th>Пост</th><th>Привязка</th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for p in positions %}
+          {% set f = p.forecast %}
+          <tr id="forecast-{{ f.id }}">
+            <td><a href="/channels/{{ p.channel_id }}">{{ p.channel_label }}</a></td>
+            <td>{{ p.post.date|local_dt }}{% if p.post.origin_post_id %}<br><span class="hint">повтор</span>{% endif %}</td>
+            <td class="text">{{ f.text }}{% if f.criterion %}<br><span class="hint">Критерий: {{ f.criterion }}</span>{% endif %}</td>
+            <td class="num">{% if f.probability is none %}—{% else %}{{ (f.probability * 100)|round|int }}%{% endif %}</td>
+            <td class="num">{% if p.adjusted is none %}—{% else %}{{ (p.adjusted * 100)|round|int }}%{% endif %}</td>
+            <td>{{ polarity_labels.get(f.polarity, "—") }}</td>
+            <td>{% if p.post.url %}<a href="{{ p.post.url }}" target="_blank" rel="noopener noreferrer">пост</a>{% else %}—{% endif %}</td>
+            <td>
+              <details>
+                <summary>Изменить</summary>
+                <form method="post" action="/forecasts/{{ f.id }}/question" class="stack"
+                      hx-post="/forecasts/{{ f.id }}/question" hx-target="#action-result" hx-swap="innerHTML">
+                  <label>Вопрос №
+                    <input type="number" name="question_id" min="1" required>
+                  </label>
+                  <label>Полярность
+                    <select name="polarity">
+                      {% for code, label in polarity_labels.items() %}
+                      <option value="{{ code }}"{% if code == f.polarity %} selected{% endif %}>{{ label }}</option>
+                      {% endfor %}
+                    </select>
+                  </label>
+                  <button type="submit">Перепривязать</button>
+                </form>
+                <form method="post" action="/forecasts/{{ f.id }}/unlink" class="inline"
+                      hx-post="/forecasts/{{ f.id }}/unlink" hx-target="#action-result" hx-swap="innerHTML"
+                      hx-confirm="Отвязать прогноз от вопроса? Исход прогноза останется, ставить его придётся самому.">
+                  <button type="submit" class="danger">Отвязать</button>
+                </form>
+              </details>
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="hint">Прогнозы одного канала идут по дате поста: так видны пересмотры. «По вопросу» — вероятность самого вопроса с учётом полярности. Консенсус и разброс считаются только по собственным постам, по последнему прогнозу каждого канала.</p>
+  {% else %}
+    {{ ui.empty("К вопросу не привязано ни одного прогноза.") }}
+  {% endif %}
+  </div>
+</section>
+
+<section class="card">
+  <div class="card-header"><h2>Объединить с другим вопросом</h2></div>
+  <div class="card-body">
+    <form method="post" action="/questions/{{ q.id }}/merge" class="stack"
+          hx-post="/questions/{{ q.id }}/merge" hx-target="#action-result" hx-swap="innerHTML"
+          hx-confirm="Слить вопрос №{{ q.id }} в указанный? Прогнозы перейдут к нему, а этот вопрос исчезнет из списков. Отменить слияние нельзя.">
+      <label>Слить в вопрос №
+        <input type="number" name="target_id" min="1" required>
+      </label>
+      <button type="submit" class="danger">Слить</button>
+    </form>
+    <p class="hint">Если исходы вопросов разные, слияние не пройдёт: сначала приведите их к одному.</p>
+  </div>
+</section>
+{% endif %}
+{% endblock %}

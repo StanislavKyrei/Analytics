@@ -17,6 +17,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from core.db.models import Channel, Digest, Extraction, Post
+from core.digest.stories import previous_stories
 
 logger = logging.getLogger(__name__)
 
@@ -51,19 +52,6 @@ def _events(data: dict[str, Any]) -> list[dict[str, Any]]:
         {field: e.get(field) for field in _EVENT_FIELDS}
         for e in data.get("events") or []
         if isinstance(e, dict) and e.get("quote_ok") is True
-    ]
-
-
-def _previous_stories(session: Session, before: datetime | None) -> list[dict[str, Any]]:
-    query = select(Digest.content).order_by(Digest.created_at.desc(), Digest.id.desc()).limit(1)
-    if before is not None:
-        query = query.where(Digest.created_at < before)
-    content = session.execute(query).scalar_one_or_none()
-    stories = (content or {}).get("stories") or []
-    return [
-        {"key": s.get("key"), "title": s.get("title")}
-        for s in stories
-        if isinstance(s, dict) and s.get("key")
     ]
 
 
@@ -117,7 +105,8 @@ def collect_input(
     Telegram), `origin_post_id IS NULL` (own posts only: a repeat of a post that is in the
     base never goes to a digest), `created_at >= now - MAX_AGE`. The date of
     publication does not take part. With `digest` (a trial run): the posts marked with
-    `digest.id`, and `previous_stories` come from the digest before it.
+    `digest.id`. `previous_stories` are the active stories (`core.digest.stories`); for a trial
+    run - as of `digest.created_at`.
     The data holds at most `MAX_POSTS` newest posts, ordered by date ascending; the ids cover
     exactly these posts (the caller marks only them with `digest_id`). The older posts that did
     not fit stay unmarked and wait for the next digest; their number is the third value
@@ -139,10 +128,12 @@ def collect_input(
         )
         period_from, period_to = period_for(session, now)
         previous_before = None
+        previous_now = now
     else:
         base = base.where(Post.digest_id == digest.id)
         period_from, period_to = digest.period_from, digest.period_to
         previous_before = digest.created_at
+        previous_now = digest.created_at
 
     total = session.scalar(base.with_only_columns(func.count(Post.id))) or 0
     rows = session.execute(base.order_by(Post.date.desc(), Post.id.desc()).limit(MAX_POSTS)).all()
@@ -184,12 +175,14 @@ def collect_input(
             channels[str(channel.id)] = {
                 "title": channel.title or channel.username,
                 "role": _role(channel),
+                "side_code": channel.side_code,
+                "school": channel.school,
             }
 
     data = {
         "period": {"from": period_from.isoformat(), "to": period_to.isoformat()},
         "channels": channels,
         "posts": posts,
-        "previous_stories": _previous_stories(session, previous_before),
+        "previous_stories": previous_stories(session, previous_now, before=previous_before),
     }
     return data, sent_ids, left

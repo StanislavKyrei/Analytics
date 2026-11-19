@@ -472,3 +472,39 @@ def test_key_is_never_in_error_texts(db):
         assert KEY not in str(err.value)
     # the key sits in the table only as ciphertext
     assert KEY not in provider.api_key_enc
+
+
+def test_theses_route_is_registered_and_routed(db):
+    assert "theses" in reg.ROUTE_KEYS
+    assert reg.ROUTE_LABELS["theses"] == "Тезисы"
+    assert set(reg.ROUTE_LABELS) == set(reg.ROUTE_KEYS)
+    # No own model: the task goes to `default`; with an own model, to that model.
+    default_id = seed_model_id(db)
+    assert resolve_model(db, "theses").model_id == default_id
+    other = new_model(db, new_provider(db), name="theses-model")
+    reg.save_routes(db, route(db, theses=other.id))
+    assert resolve_model(db, "theses").model_id == other.id
+
+
+def test_forecast_link_route_is_registered_and_routed(db):
+    assert "forecast_link" in reg.ROUTE_KEYS
+    assert reg.ROUTE_LABELS["forecast_link"] == "Привязка прогнозов к вопросам"
+    assert set(reg.ROUTE_LABELS) == set(reg.ROUTE_KEYS)
+    # No own model: the task goes to `default`; with an own model, to that model.
+    default_id = seed_model_id(db)
+    assert resolve_model(db, "forecast_link").model_id == default_id
+    other = new_model(db, new_provider(db), name="link-model")
+    reg.save_routes(db, route(db, forecast_link=other.id))
+    assert resolve_model(db, "forecast_link").model_id == other.id
+
+
+def test_outcome_hint_route_is_registered_and_routed(db):
+    assert "outcome_hint" in reg.ROUTE_KEYS
+    assert reg.ROUTE_LABELS["outcome_hint"] == "Подсказка исходов"
+    assert set(reg.ROUTE_LABELS) == set(reg.ROUTE_KEYS)
+    # No own model: the task goes to `default`; with an own model, to that model.
+    default_id = seed_model_id(db)
+    assert resolve_model(db, "outcome_hint").model_id == default_id
+    other = new_model(db, new_provider(db), name="hint-model")
+    reg.save_routes(db, route(db, outcome_hint=other.id))
+    assert resolve_model(db, "outcome_hint").model_id == other.id

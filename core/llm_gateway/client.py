@@ -42,6 +42,9 @@ MAX_TOKENS: dict[str, int] = {
     "draft": 4000,
     "channel_quick": 2000,
     "profile": 4000,
+    "theses": 8000,
+    "forecast_link": 8000,
+    "outcome_hint": 2000,
     "ping": 50,
 }
 DEFAULT_MAX_TOKENS = 8000

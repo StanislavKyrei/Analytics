@@ -20,10 +20,10 @@ def make_server(db):
     return build_server(lambda: nullcontext(db))
 
 
-def test_server_registers_nine_tools(db):
+def test_server_registers_thirteen_tools(db):
     tools = asyncio.run(make_server(db).list_tools())
     assert sorted(t.name for t in tools) == sorted(TOOL_NAMES)
-    assert len(tools) == 9
+    assert len(tools) == 13
     for tool in tools:
         assert tool.description, tool.name
         assert any("а" <= ch.lower() <= "я" for ch in tool.description), tool.name
@@ -37,6 +37,23 @@ def test_tool_arguments_in_schema(db):
     assert tools["search_posts"].inputSchema["required"] == ["query"]
     assert tools["get_post"].inputSchema["required"] == ["post_id"]
     assert not tools["list_channels"].inputSchema.get("required")
+    assert tools["get_story"].inputSchema["required"] == ["story_id"]
+    assert tools["get_question"].inputSchema["required"] == ["question_id"]
+    assert not tools["list_stories"].inputSchema.get("required")
+    assert not tools["list_questions"].inputSchema.get("required")
+
+
+def test_story_and_question_tools(db):
+    result = _payload(asyncio.run(make_server(db).call_tool("list_stories", {})))
+    assert isinstance(result, list)
+    result = _payload(asyncio.run(make_server(db).call_tool("list_questions", {})))
+    assert isinstance(result, list)
+    with pytest.raises(ToolError, match="Сюжет с id 987654321 не найден"):
+        asyncio.run(make_server(db).call_tool("get_story", {"story_id": 987654321}))
+    with pytest.raises(ToolError, match="Вопрос с id 987654321 не найден"):
+        asyncio.run(make_server(db).call_tool("get_question", {"question_id": 987654321}))
+    with pytest.raises(ToolError, match="Статус вопроса"):
+        asyncio.run(make_server(db).call_tool("list_questions", {"status": "maybe"}))
 
 
 def test_call_tool_returns_data(db):

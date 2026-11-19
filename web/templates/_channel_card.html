@@ -23,7 +23,16 @@
     </dd>
     <dt><label for="card-purpose">Цель</label></dt>
     <dd><input type="text" id="card-purpose" name="purpose" value="{{ form.purpose }}" maxlength="{{ text_max }}"></dd>
-    <dt><label for="card-side">Сторона</label></dt>
+    <dt><label for="card-side-code">Сторона</label></dt>
+    <dd>
+      <select id="card-side-code" name="side_code">
+        <option value="">не задана</option>
+        {% for value, label in options.side_code %}
+        <option value="{{ value }}"{% if value == form.side_code %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </dd>
+    <dt><label for="card-side">Описание стороны</label></dt>
     <dd><input type="text" id="card-side" name="side" value="{{ form.side }}" maxlength="{{ text_max }}"></dd>
     <dt><label for="card-school">Школа</label></dt>
     <dd>

@@ -41,6 +41,9 @@ PURPOSE_LABELS = {
     "channel_quick": "быстрый анализ канала",
     "profile": "профиль канала",
     "draft": "черновик поста",
+    "theses": "тезисы",
+    "forecast_link": "привязка прогнозов",
+    "outcome_hint": "подсказка исходов",
 }
 
 router = APIRouter()
@@ -431,7 +434,14 @@ def parse_topics(raw: dict, current: list[dict[str, str]]) -> dict:
 
 # --- Section state for the templates ---
 
-SECTIONS = ("limits", "digest_times", "confidence", "roles", "schools", "topics")
+SECTIONS = ("limits", "digest_times", "confidence", "roles", "schools", "sides", "topics", "steps")
+# Paid worker steps the author switches on here: (settings key, label, purpose). The key is a
+# bool, `False` by default in code; the step itself reads it first (`get_setting(..., False)`).
+STEP_TOGGLES = [
+    ("theses_enabled", "Тезисы", "theses"),
+    ("forecast_link_enabled", "Привязка прогнозов", "forecast_link"),
+    ("outcome_hint_enabled", "Подсказка исходов", "outcome_hint"),
+]
 # Prices and peak hours are edited on the model card (/llm); parse_prices, parse_peak_hours and
 # PRICE_FIELDS are shared with it.
 PRICE_FIELDS = (
@@ -441,6 +451,25 @@ PRICE_FIELDS = (
     ("peak_multiplier", "Множитель в пик"),
 )
 MAX_ITEM_LENGTH = 100
+
+
+def _step_enabled(session: Session, key: str) -> bool:
+    return get_setting(session, key, False) is True
+
+
+def step_rows(session: Session) -> list[dict]:
+    """Rows of the "Платные шаги" section: label, flag, purpose and its spend this month."""
+    spent = spent_by_purpose(session)
+    return [
+        {
+            "key": key,
+            "label": label,
+            "purpose": purpose,
+            "enabled": _step_enabled(session, key),
+            "spent": spent.get(purpose, 0.0),
+        }
+        for key, label, purpose in STEP_TOGGLES
+    ]
 
 
 def section_form(session: Session, name: str) -> dict:
@@ -457,6 +486,8 @@ def section_form(session: Session, name: str) -> dict:
         return {f"p{row['level']}": fmt_num(float(row["probability"])) for row in scale}
     if name == "topics":
         return {"rows": load_topics(session), "new_code": "", "new_title": "", "new_hint": ""}
+    if name == "steps":
+        return {"enabled": [key for key, _, _ in STEP_TOGGLES if _step_enabled(session, key)]}
     return {"text": "\n".join(get_setting(session, name, []) or [])}
 
 
@@ -476,6 +507,8 @@ def section_state(
     if name == "confidence":
         scale = valid_scale(get_setting(session, "confidence_scale", []))
         state["scale"] = sorted(scale, key=lambda r: -r["level"])
+    if name == "steps":
+        state["rows"] = step_rows(session)
     return state
 
 
@@ -584,6 +617,34 @@ def save_schools(request: Request, session: SessionDep, text: str = Form("")):
         "schools",
         {"text": text},
         lambda: {"schools": parse_lines(text, "Школы")},
+    )
+
+
+@router.post("/settings/sides", response_class=HTMLResponse)
+def save_sides(request: Request, session: SessionDep, text: str = Form("")):
+    return apply(
+        request,
+        session,
+        "sides",
+        {"text": text},
+        lambda: {"sides": parse_lines(text, "Стороны")},
+    )
+
+
+@router.post("/settings/steps", response_class=HTMLResponse)
+def save_steps(
+    request: Request,
+    session: SessionDep,
+    enabled: Annotated[list[str], Form()] = [],  # noqa: B006 - FastAPI copies the default
+):
+    """Checked boxes arrive as the list `enabled` of keys; every other known key is switched off."""
+    raw = {"enabled": enabled}
+    return apply(
+        request,
+        session,
+        "steps",
+        raw,
+        lambda: {key: key in enabled for key, _, _ in STEP_TOGGLES},
     )
 
 

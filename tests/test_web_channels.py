@@ -13,6 +13,7 @@ from core.config import Settings
 from core.db.models import Channel, Extraction, Forecast, LlmUsage, Post, Prompt, PromptSnapshot
 from core.db.settings import set_setting
 from core.llm_gateway import BudgetExceeded, LLMError, LLMResult, PeakHoursDeferred
+from tests.test_forecasts import calibrated_channel
 from tests.test_llm_registry import seed_model_id
 from web.app import app
 from web.deps import get_app_settings, get_llm, get_session
@@ -1458,6 +1459,7 @@ def test_retry_errors_unknown_channel_404(client):
 def card_setup(db: Session) -> Channel:
     set_setting(db, "roles", ["Аналитик", "Новости"])
     set_setting(db, "schools", ["Реалисты"])
+    set_setting(db, "sides", ["Запад", "Восток"])
     db.commit()
     return make_channel(db, role_main="Новости", purpose="old")
 
@@ -1469,6 +1471,7 @@ def card_form(**kw) -> dict:
         "purpose": " цель ",
         "side": "запад",
         "school": "Реалисты",
+        "side_code": "Запад",
     } | kw
 
 
@@ -1498,6 +1501,24 @@ def test_channel_page_shows_card_form(client, db):
     assert '<option value="Реалисты"' in html and 'value="old"' in html
 
 
+def test_channel_page_shows_side_code_select(client, db):
+    ch = card_setup(db)
+
+    html = client.get(f"/channels/{ch.id}").text
+    assert 'name="side_code"' in html and "не задана" in html
+    assert '<option value="Запад">' in html and "selected>Запад" not in html
+
+    ch.side_code = "Восток"
+    db.commit()
+    html = client.get(f"/channels/{ch.id}").text
+    assert '<option value="Восток" selected>' in html
+
+    ch.side_code = "Снятая"  # no longer in settings: stays visible, marked
+    db.commit()
+    html = client.get(f"/channels/{ch.id}").text
+    assert '<option value="Снятая" selected>Снятая (нет в настройках)</option>' in html
+
+
 def test_card_save_stores_values_and_answers_with_card(client, db):
     ch = card_setup(db)
 
@@ -1506,28 +1527,32 @@ def test_card_save_stores_values_and_answers_with_card(client, db):
     assert response.status_code == 200
     assert "Сохранено" in response.text and 'id="channel-card"' in response.text
     db.refresh(ch)
-    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school) == (
+    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school, ch.side_code) == (
         "Аналитик",
         "Новости",
         "цель",
         "запад",
         "Реалисты",
+        "Запад",
     )
 
 
 def test_card_save_empty_fields_become_null(client, db):
     ch = card_setup(db)
     ch.side = "x"
+    ch.side_code = "Запад"
     db.commit()
 
     response = client.post(
         f"/channels/{ch.id}/card",
-        data=card_form(role_main="", role_extra="", purpose="", side="", school=""),
+        data=card_form(role_main="", role_extra="", purpose="", side="", school="", side_code=""),
     )
 
     assert response.status_code == 200
     db.refresh(ch)
-    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school) == (None,) * 5
+    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school, ch.side_code) == (
+        None,
+    ) * 6
 
 
 @pytest.mark.parametrize(
@@ -1536,6 +1561,7 @@ def test_card_save_empty_fields_become_null(client, db):
         ("role_main", "Основной роли нет в настройках"),
         ("role_extra", "Дополнительной роли нет в настройках"),
         ("school", "Такой школы нет в настройках"),
+        ("side_code", "Такой стороны нет в настройках."),
     ],
 )
 def test_card_save_unknown_value_is_400_and_changes_nothing(client, db, field, text):
@@ -1547,10 +1573,11 @@ def test_card_save_unknown_value_is_400_and_changes_nothing(client, db, field, t
     assert text in response.text and "Сохранено" not in response.text
     assert 'value=" цель "' in response.text  # the typed values stay in the form
     db.refresh(ch)
-    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school) == (
+    assert (ch.role_main, ch.role_extra, ch.purpose, ch.side, ch.school, ch.side_code) == (
         "Новости",
         None,
         "old",
+        None,
         None,
         None,
     )
@@ -1604,3 +1631,81 @@ def test_review_shows_titles_from_settings_and_code_for_unknown(client, db):
     html = client.get(f"/channels/{ch.id}").text
 
     assert "ИИ и технологии, old_code" in html
+
+
+# --- consistency of forecasts ---
+
+
+def consistent_block(html: str) -> str:
+    start = html.index('id="channel-consistency"')
+    return html[start : html.index("</aside>", start)]
+
+
+def test_channel_page_consistency_empty_without_questions(client, db):
+    ch = make_channel(db, 1)
+    make_post(db, ch, 1)
+    block = consistent_block(client.get(f"/channels/{ch.id}").text)
+    assert "Связность прогнозов" in block and "Противоречий не найдено" in block
+    assert "/questions/" not in block
+
+
+def test_channel_page_consistency_lists_contradictions_with_links(client, db):
+    from core.questions.graph import add_edge, confirm_edge
+    from core.questions.store import create_question, link_forecast
+
+    ch = make_channel(db, 1)
+    questions = [
+        create_question(db, "Нефть выше 100 <b>долларов</b>"),
+        create_question(db, "Нефть ниже 60"),
+    ]
+    confirm_edge(db, add_edge(db, questions[0].id, questions[1].id, "excludes"))
+    for n, (question, probability) in enumerate(zip(questions, (0.7, 0.6), strict=True), start=1):
+        post = make_post(db, ch, n)
+        snapshot = db.get(PromptSnapshot, "web-snap") or PromptSnapshot(hash="web-snap", text="p")
+        db.add(snapshot)
+        db.flush()
+        extraction = Extraction(
+            post_id=post.id, snapshot_hash="web-snap", model="m", data={}, is_current=True
+        )
+        db.add(extraction)
+        db.flush()
+        forecast = Forecast(
+            post_id=post.id,
+            extraction_id=extraction.id,
+            claim_local_id="c1",
+            text="прогноз",
+            probability=probability,
+        )
+        db.add(forecast)
+        db.flush()
+        link_forecast(db, forecast, question, "same")
+    db.commit()
+
+    block = consistent_block(client.get(f"/channels/{ch.id}").text)
+
+    assert "Противоречий не найдено" not in block
+    assert f'href="/questions/{questions[0].id}"' in block
+    assert f'href="/questions/{questions[1].id}"' in block
+    assert "&lt;b&gt;долларов&lt;/b&gt;" in block  # question text is escaped
+    assert "70% + 60% = 130%" in block
+
+
+# --- calibration and skill on the channel page ---
+
+
+def test_channel_page_shows_calibration_table_and_skill(client, db):
+    channel = calibrated_channel(db, 7001, [(4, None, 0.7, "yes")] * 5 + [(4, None, 0.7, "no")] * 5)
+    db.commit()
+    html = client.get(f"/channels/{channel.id}").text
+    assert "<h3>Калибровка</h3>" in html
+    assert "<td>уровень 4</td>" in html
+    assert "<td>без оговорок</td>" in html
+    assert "<dt>Навык</dt>" in html
+
+
+def test_channel_page_calibration_empty_message(client, db):
+    channel = Channel(tg_id=7002, username="calib_empty", status="active")
+    db.add(channel)
+    db.commit()
+    html = client.get(f"/channels/{channel.id}").text
+    assert "Нет уровня, где закрыто хотя бы 5 прогнозов." in html

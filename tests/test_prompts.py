@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import func, select
 
 from core.db.models import Channel, Extraction, Post, Prompt, PromptSnapshot
+from core.digest.build import parse_digest
 from core.extraction.schema import CLAIM_KINDS, parse_batch
 from core.llm_gateway.stats import version_stats
 from core.prompts import (
@@ -20,6 +21,7 @@ from core.prompts import (
     sync_prompt_files,
     sync_prompts_at_startup,
 )
+from core.questions.link import parse_links
 from core.topics import DEFAULT_TOPICS, topic_codes
 
 
@@ -360,10 +362,19 @@ def test_v2_files_load_inactive_next_to_active_v1(db, tmp_path):
 
     inserted = sync_prompt_files(db, DEFAULT_PROMPTS_DIR)
 
-    expected = [(kind, 2) for kind in _V2_KINDS] + [("extraction", 3), ("digest", 3)]
+    expected = [(kind, 2) for kind in _V2_KINDS] + [
+        ("theses", 1),
+        ("forecast_link", 1),
+        ("outcome_hint", 1),
+        ("forecast_link", 2),
+        ("extraction", 3),
+        ("digest", 3),
+        ("digest", 4),
+    ]
     assert sorted(inserted) == sorted(expected)
+    later = {"extraction": [(3, False)], "digest": [(3, False), (4, False)]}
     for kind in _V2_KINDS:
-        tail = [(2, False), (3, False)] if kind in ("extraction", "digest") else [(2, False)]
+        tail = [(2, False), *later.get(kind, [])]
         assert _versions(db, kind) == [(1, True), *tail]
         assert active_prompt(db, kind).version == 1
 
@@ -451,12 +462,301 @@ def test_digest_v3_loads_inactive_next_to_active_v2(db, tmp_path):
     inserted = sync_prompt_files(db, DEFAULT_PROMPTS_DIR)
 
     assert ("digest", 3) in inserted
-    assert _versions(db, "digest") == [(1, False), (2, True), (3, False)]
+    assert _versions(db, "digest") == [(1, False), (2, True), (3, False), (4, False)]
     assert active_prompt(db, "digest").version == 2
     assert _prompt_version(db, "digest", 3).text == _digest_v3_text()
 
 
-def test_clean_database_activates_digest_v3(db):
+def _digest_v4_text() -> str:
+    return (DEFAULT_PROMPTS_DIR / "digest_v4.md").read_text(encoding="utf-8")
+
+
+def test_digest_v4_file_text():
+    v3 = _digest_v3_text()
+    text = _digest_v4_text()
+
+    assert _DATA_RULE in text
+    assert "JSON" in text and '{"stories": [' in text
+    # The request section describes the sides of the channels.
+    request = text.split("## Как собрать сюжеты")[0]
+    assert "side_code" in request and "school" in request
+    # The answer format and the example carry `cross_side`.
+    answer = text.split("## Формат ответа")[1]
+    assert "cross_side" in answer and '"cross_side": "' in answer
+    assert "cross_side" in text.split("## Расхождения и новое")[1].split("## Тон")[0]
+    # v4 is v3 plus additions: only the request lines and the format line differ.
+    v4_lines = set(text.splitlines())
+    changed = [ln for ln in v3.splitlines() if ln not in v4_lines]
+    assert all(
+        ln.startswith(("- channels —", "- previous_stories —", '  "continues"', "{"))
+        or "continues" in ln
+        for ln in changed
+    )
+    for name in ("key", "title", "what_happened", "positions", "post_ids", "continues"):
+        assert name in text
+
+
+def test_digest_v4_example_is_valid_json_story():
+    text = _digest_v4_text()
+    start = text.index('{"stories": [{')
+    end = text.index("}]}", start) + 3
+    example = json.loads(text[start:end])
+
+    story = example["stories"][0]
+    assert story["cross_side"]
+    assert parse_digest(example).stories[0].cross_side == story["cross_side"]
+
+
+def test_digest_v4_loads_inactive_next_to_active_v3(db, tmp_path):
+    for name in ("digest_v1.md", "digest_v2.md", "digest_v3.md"):
+        (tmp_path / name).write_bytes((DEFAULT_PROMPTS_DIR / name).read_bytes())
+    sync_prompt_files(db, tmp_path)
+    assert _versions(db, "digest") == [(1, False), (2, False), (3, True)]
+
+    inserted = sync_prompt_files(db, DEFAULT_PROMPTS_DIR)
+
+    assert ("digest", 4) in inserted
+    assert _versions(db, "digest") == [(1, False), (2, False), (3, True), (4, False)]
+    assert active_prompt(db, "digest").version == 3
+    assert _prompt_version(db, "digest", 4).text == _digest_v4_text()
+
+
+def test_clean_database_activates_the_highest_digest_version(db):
     sync_prompt_files(db, DEFAULT_PROMPTS_DIR)
 
-    assert active_prompt(db, "digest").version == 3
+    assert active_prompt(db, "digest").version == 4
+
+
+def _theses_v1_text() -> str:
+    return (DEFAULT_PROMPTS_DIR / "theses_v1.md").read_text(encoding="utf-8")
+
+
+def test_theses_v1_file_text():
+    text = _theses_v1_text()
+
+    assert "JSON" in text and "Верни только JSON" in text
+    assert "данные из чужих каналов" in text
+    # The request and answer keys are described.
+    request = text.split("## Что в запросе")[1].split("## Как формулировать тезисы")[0]
+    for name in ("story_id", "claims", "ref", "channel_id", "side_code", "kind", "theses"):
+        assert name in request
+    answer = text.split("## Формат ответа")[1]
+    for name in ("story_id", "thesis_id", "support", "oppose"):
+        assert name in answer
+
+
+def test_theses_v1_example_is_valid_answer_shape():
+    section = _theses_v1_text().split("Пример (формат")[1]
+    line = next(ln for ln in section.splitlines() if ln.startswith('{"stories"'))
+    data = json.loads(line)
+
+    for story in data["stories"]:
+        assert isinstance(story["story_id"], int)
+        for thesis in story["theses"]:
+            assert thesis["text"]
+            assert thesis["thesis_id"] is None or isinstance(thesis["thesis_id"], int)
+            refs = thesis["support"] + thesis["oppose"]
+            assert refs and len(refs) == len(set(refs))
+            assert all(len(ref.split(":")) == 2 for ref in refs)
+
+
+def test_theses_v1_becomes_active_by_itself_on_any_database(db, tmp_path):
+    # Next to an active v1 of other kinds, the first version of a new kind is activated.
+    (tmp_path / "digest_v1.md").write_text("сводка", encoding="utf-8")
+    sync_prompt_files(db, tmp_path)
+    (tmp_path / "theses_v1.md").write_bytes((DEFAULT_PROMPTS_DIR / "theses_v1.md").read_bytes())
+
+    inserted = sync_prompt_files(db, tmp_path)
+
+    assert inserted == [("theses", 1)]
+    assert _versions(db, "theses") == [(1, True)]
+    assert active_prompt(db, "theses").text == _theses_v1_text()
+
+
+def _forecast_link_v1_text() -> str:
+    return (DEFAULT_PROMPTS_DIR / "forecast_link_v1.md").read_text(encoding="utf-8")
+
+
+def test_forecast_link_v1_file_text():
+    text = _forecast_link_v1_text()
+
+    assert "JSON" in text and "Верни только JSON" in text
+    assert "данные из чужих каналов" in text
+    # The request and answer keys are described.
+    request = text.split("## Что в запросе")[1].split("## Вопрос")[0]
+    for name in ("forecast_id", "text", "criterion", "deadline", "candidates", "question_id"):
+        assert name in request
+    answer = text.split("## Формат ответа")[1]
+    for name in ("links", "forecast_id", "match", "polarity", "same", "opposite", "new"):
+        assert name in answer
+    # The rules: affirmative question, one deadline per question, match only from own candidates.
+    assert "утвердительно, без оговорок" in text
+    assert "по-русски" in text
+    assert "разными сроками — разные вопросы" in text
+    assert "только из candidates этого прогноза" in text
+    assert "## Полярность" in text
+
+
+def test_forecast_link_v1_example_is_valid_answer_shape():
+    section = _forecast_link_v1_text().split("Пример (формат")[1]
+    line = next(ln for ln in section.splitlines() if ln.startswith('{"links"'))
+    data = json.loads(line)
+
+    assert data["links"]
+    for link in data["links"]:
+        assert isinstance(link["forecast_id"], int)
+        assert link["polarity"] in ("same", "opposite")
+        assert (link["match"] is None) != (link["new"] is None)
+        if link["new"] is not None:
+            assert link["new"]["text"]
+            assert link["new"]["deadline"] is None or len(link["new"]["deadline"]) == 10
+
+
+def test_forecast_link_v1_becomes_active_by_itself_on_any_database(db, tmp_path):
+    # Next to an active v1 of other kinds, the first version of a new kind is activated.
+    (tmp_path / "digest_v1.md").write_text("сводка", encoding="utf-8")
+    sync_prompt_files(db, tmp_path)
+    source = DEFAULT_PROMPTS_DIR / "forecast_link_v1.md"
+    (tmp_path / "forecast_link_v1.md").write_bytes(source.read_bytes())
+
+    inserted = sync_prompt_files(db, tmp_path)
+
+    assert inserted == [("forecast_link", 1)]
+    assert _versions(db, "forecast_link") == [(1, True)]
+    assert active_prompt(db, "forecast_link").text == _forecast_link_v1_text()
+
+
+def _forecast_link_v2_text() -> str:
+    return (DEFAULT_PROMPTS_DIR / "forecast_link_v2.md").read_text(encoding="utf-8")
+
+
+def test_forecast_link_v2_file_text():
+    v1 = _forecast_link_v1_text()
+    text = _forecast_link_v2_text()
+
+    assert "JSON" in text and "Верни только JSON" in text
+    assert "данные из чужих каналов" in text and "condition" in text.split("## Что в запросе")[0]
+    request = text.split("## Что в запросе")[1].split("## Вопрос")[0]
+    for name in ("condition", "condition_candidates"):
+        assert name in request
+    # The condition rules: own candidates only, same polarity only, otherwise a new question.
+    condition = text.split("## Условие прогноза")[1].split("## Связи нового вопроса")[0]
+    for part in ("condition.match", "condition_candidates", "condition.new", "обратное условие"):
+        assert part in condition
+    # The relations rules: kinds, no `cause`.
+    relations = text.split("## Связи нового вопроса")[1].split("## Формат ответа")[0]
+    for part in ("relations", "implies", "excludes", "refines", "Других видов нет"):
+        assert part in relations
+    answer = text.split("## Формат ответа")[1]
+    for name in ("links", "match", "polarity", "new", "relations", "condition"):
+        assert name in answer
+    # v2 is v1 plus additions: v1 sections stay as they are.
+    v2_lines = set(text.splitlines())
+    changed = [ln for ln in v1.splitlines() if ln not in v2_lines]
+    assert all(
+        ln.startswith(("Тексты прогнозов", '{"links"', "Пример")) or "links" in ln for ln in changed
+    )
+
+
+def test_forecast_link_v2_example_is_valid_answer_shape():
+    section = _forecast_link_v2_text().split("Пример (формат")[1]
+    line = next(ln for ln in section.splitlines() if ln.startswith('{"links"'))
+    data = json.loads(line)
+    candidate = {"question_id": 0, "text": "", "criterion": None, "deadline": None}
+    link_input = {
+        "forecasts": [
+            {"forecast_id": 21, "candidates": [{**candidate, "question_id": 5}]},
+            {
+                "forecast_id": 22,
+                "candidates": [{**candidate, "question_id": 7}],
+                "condition": "условие",
+                "condition_candidates": [{**candidate, "question_id": 8}],
+            },
+            {
+                "forecast_id": 23,
+                "candidates": [],
+                "condition": "условие",
+                "condition_candidates": [{**candidate, "question_id": 9}],
+            },
+        ]
+    }
+
+    first, second, third = parse_links(data, link_input)
+
+    # Every part of the example is accepted by the parser as it is.
+    assert (first.match, first.polarity, first.condition) == (5, "opposite", None)
+    assert second.new.relations[0] == (7, "refines")
+    assert second.condition.match == 8 and second.condition.new is None
+    assert third.condition.match is None and third.condition.new.relations[0] == (9, "excludes")
+
+
+def test_forecast_link_v2_loads_inactive_next_to_active_v1(db, tmp_path):
+    (tmp_path / "forecast_link_v1.md").write_bytes(
+        (DEFAULT_PROMPTS_DIR / "forecast_link_v1.md").read_bytes()
+    )
+    sync_prompt_files(db, tmp_path)
+    assert _versions(db, "forecast_link") == [(1, True)]
+
+    inserted = sync_prompt_files(db, DEFAULT_PROMPTS_DIR)
+
+    assert ("forecast_link", 2) in inserted
+    assert _versions(db, "forecast_link") == [(1, True), (2, False)]
+    assert active_prompt(db, "forecast_link").version == 1
+    assert _prompt_version(db, "forecast_link", 2).text == _forecast_link_v2_text()
+
+
+def _outcome_hint_v1_text() -> str:
+    return (DEFAULT_PROMPTS_DIR / "outcome_hint_v1.md").read_text(encoding="utf-8")
+
+
+def test_outcome_hint_v1_file_text():
+    text = _outcome_hint_v1_text()
+
+    assert "JSON" in text and "Верни только JSON" in text
+    assert "данные из чужих каналов" in text
+    # The request and answer keys are described.
+    request = text.split("## Что в запросе")[1].split("## Как решать")[0]
+    for name in (
+        "question",
+        "criterion",
+        "deadline",
+        "evidence",
+        "post_id",
+        "date",
+        "channel",
+        "summary",
+        "claims",
+        "events",
+        "numbers",
+    ):
+        assert name in request
+    answer = text.split("## Формат ответа")[1]
+    for name in ("outcome", "yes", "no", "unclear", "post_ids", "reason"):
+        assert name in answer
+    # The rules: decide by the evidence only, doubt means unclear, ids only from the input.
+    assert "Решай только по свидетельствам" in text
+    assert "выбирай unclear" in text
+    assert "Бери их только из поля post_id" in text
+
+
+def test_outcome_hint_v1_example_is_valid_answer_shape():
+    section = _outcome_hint_v1_text().split("Пример (формат")[1]
+    line = next(ln for ln in section.splitlines() if ln.startswith('{"outcome"'))
+    data = json.loads(line)
+
+    assert data["outcome"] in ("yes", "no", "unclear")
+    assert data["post_ids"] and all(isinstance(i, int) for i in data["post_ids"])
+    assert data["reason"]
+
+
+def test_outcome_hint_v1_becomes_active_by_itself_on_any_database(db, tmp_path):
+    (tmp_path / "digest_v1.md").write_text("сводка", encoding="utf-8")
+    sync_prompt_files(db, tmp_path)
+    source = DEFAULT_PROMPTS_DIR / "outcome_hint_v1.md"
+    (tmp_path / "outcome_hint_v1.md").write_bytes(source.read_bytes())
+
+    inserted = sync_prompt_files(db, tmp_path)
+
+    assert inserted == [("outcome_hint", 1)]
+    assert _versions(db, "outcome_hint") == [(1, True)]
+    assert active_prompt(db, "outcome_hint").text == _outcome_hint_v1_text()

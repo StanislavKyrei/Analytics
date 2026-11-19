@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% block title %}{{ story.title }} — geo-analytics{% endblock %}
+{% block content %}
+{{ ui.page_header(story.title, sub="Впервые: " ~ (story.first_seen_at|local_dt) ~ " · в последний раз: " ~ (story.last_seen_at|local_dt) ~ " (Тбилиси)", crumbs=[("Сюжеты", "/stories")]) }}
+
+<section class="card">
+  <div class="card-header"><h2>Тезисы: каналы и стороны</h2></div>
+  <div class="card-body">
+  {% if matrix.theses and matrix.groups %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Канал</th>
+            {% for t in matrix.theses %}<th>{{ t.text }}</th>{% endfor %}
+          </tr>
+        </thead>
+        {% for g in matrix.groups %}
+        <tbody>
+          <tr><th colspan="{{ matrix.theses|length + 1 }}">Сторона: {{ g.label }}</th></tr>
+          {% for row in g.rows %}
+          <tr>
+            <td><a href="/channels/{{ row.channel_id }}">{{ row.channel_name }}</a></td>
+            {% for cell in row.cells %}
+            <td>
+              {% if cell.stance == "support" %}<a href="{{ cell.url }}">{{ ui.badge("за", "ok") }}</a>
+              {% elif cell.stance == "oppose" %}<a href="{{ cell.url }}">{{ ui.badge("против", "fail") }}</a>
+              {% else %}<span class="meta">—</span>{% endif %}
+            </td>
+            {% endfor %}
+          </tr>
+          {% endfor %}
+        </tbody>
+        {% endfor %}
+      </table>
+    </div>
+  {% else %}
+    {{ ui.empty("Тезисов по сюжету пока нет: их строит шаг «Тезисы» (включается в настройках) для сюжетов, где пишут не меньше двух каналов.") }}
+  {% endif %}
+  </div>
+</section>
+
+<h2>Лента по сводкам</h2>
+{% for item in feed %}
+<section class="card">
+  <div class="card-header">
+    <h3>{{ item.created_at|local_dt }}</h3>
+    <a href="/digests/{{ item.digest_id }}">сводка</a>
+  </div>
+  <div class="card-body">
+    {% if item.what_happened %}<p class="story-lead"><b>Что произошло:</b> {{ item.what_happened }}</p>{% endif %}
+    {% if item.new_vs_previous %}<p><b>Что нового:</b> {{ item.new_vs_previous }}</p>{% endif %}
+    {% if item.posts %}
+    <ul class="positions">
+    {% for p in item.posts %}
+      <li><b>{{ p.channel_name }}</b>:
+        <a href="{{ p.url }}"{% if p.external %} target="_blank" rel="noopener"{% endif %}>{{ p.label }}</a>
+      </li>
+    {% endfor %}
+    </ul>
+    {% endif %}
+  </div>
+</section>
+{% else %}
+{{ ui.empty("В сводках этого сюжета нет постов.") }}
+{% endfor %}
+<p class="pager">
+  {% if has_prev %}<a href="/stories/{{ story.id }}?page={{ page - 1 }}">← новее</a>{% endif %}
+  {% if has_next %}<a href="/stories/{{ story.id }}?page={{ page + 1 }}">старее →</a>{% endif %}
+</p>
+{% endblock %}

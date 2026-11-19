@@ -61,11 +61,40 @@
           <dt>n</dt><dd>{{ rating.n }}</dd>
           <dt>Brier</dt><dd>{{ "%.3f"|format(rating.brier) }}</dd>
           <dt>Сглаженный</dt><dd>{{ "%.3f"|format(rating.smoothed) }}</dd>
+          <dt>Навык</dt><dd>{% if rating.skill is none %}—{% else %}{{ "%+.2f"|format(rating.skill) }}{% endif %}</dd>
           <dt>Доля верных</dt><dd>{% if rating.hit_share is none %}—{% else %}{{ (rating.hit_share * 100)|round|int }}%{% endif %}</dd>
         </dl>
         {% endif %}
-        <p class="hint">Точность высказанных прогнозов, а не предсказательная сила. Brier: чем меньше, тем точнее.</p>
+        <p class="hint">Точность высказанных прогнозов, а не предсказательная сила. Brier: чем меньше, тем точнее. Навык больше 0 — лучше прогноза базовой частотой по всем каналам.</p>
+        <h3>Калибровка</h3>
+        {% include "_calibration_table.html" %}
         </div>
+      </div>
+    </div>
+
+    <div class="card" id="channel-consistency">
+      <div class="card-header"><h2>Связность прогнозов</h2></div>
+      <div class="card-body">
+        {% if consistency %}
+        <ul>
+          {% for item in consistency %}
+          <li>
+            {% if item.kind == "excludes" %}
+            <a href="/questions/{{ item.first.id }}">{{ item.first.text|clip(80) }}</a> и
+            <a href="/questions/{{ item.second.id }}">{{ item.second.text|clip(80) }}</a> исключают друг друга:
+            {{ (item.first_p * 100)|round|int }}% + {{ (item.second_p * 100)|round|int }}% = {{ (item.value * 100)|round|int }}% (допустимо до {{ (item.limit * 100)|round|int }}%)
+            {% else %}
+            <a href="/questions/{{ item.first.id }}">{{ item.first.text|clip(80) }}</a> влечёт
+            <a href="/questions/{{ item.second.id }}">{{ item.second.text|clip(80) }}</a>:
+            {{ (item.first_p * 100)|round|int }}% против {{ (item.second_p * 100)|round|int }}% (разрыв {{ (item.value * 100)|round|int }} п.п., допустимо до {{ (item.limit * 100)|round|int }} п.п.)
+            {% endif %}
+          </li>
+          {% endfor %}
+        </ul>
+        {% else %}
+        {{ ui.empty("Противоречий не найдено") }}
+        {% endif %}
+        <p class="hint">Позиция канала по вопросу — его последний прогноз с вероятностью; берутся только подтверждённые связи «влечёт» и «исключает».</p>
       </div>
     </div>
   </aside>

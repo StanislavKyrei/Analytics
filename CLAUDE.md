@@ -31,6 +31,7 @@ core/                     общий Python-пакет; файлы верхне�
   extraction/             prefilter → сборка промпта → извлечение → цитаты → свой CLAUDE.md
   metrics/                метрики: типы, версии, пробный прогон, пересчёт → свой CLAUDE.md
   digest/                 сводки по расписанию и сюжеты → свой CLAUDE.md
+  questions/              вопросы: канонические прогнозы, привязка, исходы → свой CLAUDE.md
   profile/                быстрый анализ канала и профиль → свой CLAUDE.md
 web/                      админка: app.py, routes/, templates/ (_*.html — части для HTMX), static/, templating.py → свой CLAUDE.md
 worker/main.py            цикл воркера: тик раз в минуту → свой CLAUDE.md

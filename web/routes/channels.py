@@ -21,12 +21,13 @@ from core.config import get_settings
 from core.db.models import Channel, Extraction, Forecast, Post, Setting
 from core.db.settings import get_setting
 from core.extraction.step import retry_errors
-from core.forecasts import MIN_RATED, channel_ratings
+from core.forecasts import CALIBRATION_MIN, MIN_RATED, calibration, channel_ratings
 from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMError, PeakHoursDeferred
 from core.llm_gateway.pricing import month_start
 from core.llm_gateway.stats import estimate_cost
 from core.metrics.aggregate import channel_charts
 from core.profile.profile import build_profile
+from core.questions.graph import author_consistency
 from core.topics import load_topics
 from web.deps import LlmDep, SessionDep
 from web.templating import status_label, templates
@@ -385,9 +386,20 @@ def profile_context(
 
 
 def rating_context(session: Session, channel: Channel) -> dict:
-    """Context of the rating block: the channel's row of `channel_ratings` (None if absent)."""
+    """Context of the rating block: the channel row of `channel_ratings` (or None), calibration."""
     row = next((r for r in channel_ratings(session) if r.channel_id == channel.id), None)
-    return {"rating": row, "min_rated": MIN_RATED}
+    return {
+        "rating": row,
+        "min_rated": MIN_RATED,
+        "calibration_rows": calibration(session, channel.id),
+        "calibration_min": CALIBRATION_MIN,
+    }
+
+
+def consistency_context(session: Session, channel: Channel) -> dict:
+    """Context of the "Связность прогнозов" block: contradictions of the channel's positions with
+    confirmed question edges (empty list without questions or edges)."""
+    return {"consistency": author_consistency(session, channel.id)}
 
 
 def retry_context(session: Session, channel: Channel, message: str | None = None) -> dict:
@@ -420,9 +432,12 @@ def card_context(
         "purpose": channel.purpose or "",
         "side": channel.side or "",
         "school": channel.school or "",
+        "side_code": channel.side_code or "",
     }
     schools = get_setting(session, "schools")
     schools = [s for s in schools if isinstance(s, str)] if isinstance(schools, list) else []
+    sides = get_setting(session, "sides")
+    sides = [s for s in sides if isinstance(s, str)] if isinstance(sides, list) else []
     roles = _roles(session)
     return {
         "ch": channel,
@@ -431,6 +446,7 @@ def card_context(
             "role_main": _card_options(roles, form["role_main"]),
             "role_extra": _card_options(roles, form["role_extra"]),
             "school": _card_options(schools, form["school"]),
+            "side_code": _card_options(sides, form["side_code"]),
         },
         "text_max": CARD_TEXT_MAX,
         "message": message,
@@ -472,6 +488,7 @@ def channel_page(
     context.update(progress_context(session, channel))
     context.update(profile_context(session, channel))
     context.update(rating_context(session, channel))
+    context.update(consistency_context(session, channel))
     context.update(retry_context(session, channel))
     context["card"] = card_context(session, channel)
     context["charts"] = channel_charts(session, channel_id)
@@ -488,8 +505,9 @@ def channel_card_save(
     purpose: str = Form(""),
     side: str = Form(""),
     school: str = Form(""),
+    side_code: str = Form(""),
 ):
-    """Save the channel card (roles, purpose, side, school); answers with the card block."""
+    """Save the channel card (roles, purpose, side, school, side_code); answers with the block."""
     channel = _get_channel(session, channel_id)
     form = {
         "role_main": role_main,
@@ -497,6 +515,7 @@ def channel_card_save(
         "purpose": purpose,
         "side": side,
         "school": school,
+        "side_code": side_code,
     }
     try:
         if len(purpose.strip()) > CHANNEL_PURPOSE_MAX:

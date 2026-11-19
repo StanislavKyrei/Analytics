@@ -21,6 +21,7 @@ from core.collector.telegram import TelegramCollector, make_client
 from core.collector.worker_tasks import run_tick
 from core.config import Settings, get_settings
 from core.digest.schedule import digest_step
+from core.digest.theses import theses_step
 from core.env_import import import_at_startup
 from core.extraction.step import extraction_step
 from core.llm_gateway import BudgetExceeded, LLMAuthError, PeakHoursDeferred
@@ -29,6 +30,8 @@ from core.metrics.runs import metric_runs_step
 from core.profile.profile import profile_step
 from core.profile.quick import quick_analysis_step
 from core.prompts import sync_prompts_at_startup
+from core.questions.hints import outcome_hint_step
+from core.questions.link import forecast_link_step
 from core.secrets_box import fallback_key_in_use
 from core.telegram_setup import ClientParams
 from core.worker_status import build_status, write_status
@@ -99,12 +102,24 @@ def _extraction(session: Session) -> int:
     return extraction_step(session, EXTRACTION_BATCHES_PER_TICK)
 
 
+def _forecast_link(session: Session) -> int:
+    return forecast_link_step(session)
+
+
 def _metric_runs(session: Session) -> int:
     return metric_runs_step(session, METRIC_RUN_BATCHES_PER_TICK)
 
 
 def _digest(session: Session) -> int:
     return digest_step(session)
+
+
+def _theses(session: Session) -> int:
+    return theses_step(session)
+
+
+def _outcome_hint(session: Session) -> int:
+    return outcome_hint_step(session)
 
 
 def _profile(session: Session) -> int:
@@ -115,8 +130,11 @@ def _profile(session: Session) -> int:
 LLM_STEPS: list[tuple[str, Callable[[Session], int]]] = [
     ("channel_quick", _channel_quick),
     ("extraction", _extraction),
+    ("forecast_link", _forecast_link),
     ("metric_runs", _metric_runs),
     ("digest", _digest),
+    ("theses", _theses),
+    ("outcome_hint", _outcome_hint),
     ("profile", _profile),
 ]
 
@@ -124,8 +142,11 @@ LLM_STEPS: list[tuple[str, Callable[[Session], int]]] = [
 STEP_ROUTES = {
     "channel_quick": "channel_quick",
     "extraction": "extraction",
+    "forecast_link": "forecast_link",
     "metric_runs": "metric_run",
     "digest": "digest",
+    "theses": "theses",
+    "outcome_hint": "outcome_hint",
     "profile": "profile",
 }
 

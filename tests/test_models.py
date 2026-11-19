@@ -12,6 +12,9 @@ from core.collector.store import text_hash
 from core.db.models import (
     DRAFT_STATUSES,
     LLM_PROVIDER_KINDS,
+    PROMPT_KINDS,
+    QUESTION_EDGE_KINDS,
+    QUESTION_EDGE_STATUSES,
     Channel,
     Digest,
     Draft,
@@ -29,10 +32,16 @@ from core.db.models import (
     PostVersion,
     Prompt,
     PromptSnapshot,
+    Question,
+    QuestionEdge,
     Setting,
+    Story,
+    StoryPost,
     TgAccount,
     TgBot,
     TgTarget,
+    Thesis,
+    ThesisClaim,
 )
 from core.topics import DEFAULT_TOPICS, topic_codes
 from tests.dbutil import alembic_config, temp_database
@@ -2017,6 +2026,116 @@ def test_migrations_0017_to_head_keep_p9_data_and_roundtrip():
         engine.dispose()
 
 
+def test_migrations_0021_to_head_keep_p10_data_and_roundtrip():
+    """P10 data (revision 0020) survives upgrade to head, downgrade to 0020 and upgrade again."""
+    data = {"summary": "Итог", "claims": [{"id": "c1", "text": "Нефть вырастет"}]}
+
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0020")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            ch_a, ch_b = (
+                conn.execute(
+                    text("INSERT INTO channels (tg_id, username) VALUES (:t, :u) RETURNING id"),
+                    {"t": n, "u": f"c{n}"},
+                ).scalar()
+                for n in (3001, 3002)
+            )
+            root = conn.execute(
+                text(
+                    "INSERT INTO posts (channel_id, tg_msg_id, date, text) "
+                    "VALUES (:c, 1, now(), 'Оригинал') RETURNING id"
+                ),
+                {"c": ch_a},
+            ).scalar()
+            repost = conn.execute(
+                text(
+                    "INSERT INTO posts (channel_id, tg_msg_id, date, text, origin_post_id) "
+                    "VALUES (:c, 2, now(), 'Оригинал', :o) RETURNING id"
+                ),
+                {"c": ch_b, "o": root},
+            ).scalar()
+            conn.execute(text("INSERT INTO prompt_snapshots (hash, text) VALUES ('h', 'prefix')"))
+            extraction_id = conn.execute(
+                text(
+                    "INSERT INTO extractions (post_id, snapshot_hash, model, data) "
+                    "VALUES (:p, 'h', 'm', CAST(:d AS jsonb)) RETURNING id"
+                ),
+                {"p": root, "d": json.dumps(data)},
+            ).scalar()
+            conn.execute(
+                text(
+                    "INSERT INTO forecasts (post_id, extraction_id, claim_local_id, text, "
+                    "condition, hedge) VALUES (:p, :e, 'c1', 'Нефть вырастет', "
+                    "'если ОПЕК сократит добычу', 'возможно')"
+                ),
+                {"p": root, "e": extraction_id},
+            )
+            content = {
+                "stories": [
+                    {
+                        "key": "oil",
+                        "title": "Нефть",
+                        "positions": [{"channel_id": ch_a, "post_ids": [root]}],
+                        "echo": [{"channel_id": ch_b, "post_id": repost}],
+                    }
+                ]
+            }
+            digest_id = conn.execute(
+                text(
+                    "INSERT INTO digests (period_from, period_to, content) VALUES "
+                    "(now() - interval '1 day', now(), CAST(:c AS jsonb)) RETURNING id"
+                ),
+                {"c": json.dumps(content)},
+            ).scalar()
+
+        def check_state():
+            with engine.connect() as conn:
+                origin = dict(conn.execute(text("SELECT id, origin_post_id FROM posts")).all())
+                assert origin == {root: None, repost: root}
+                saved = conn.execute(
+                    text("SELECT data FROM extractions WHERE id = :i"), {"i": extraction_id}
+                ).scalar()
+                assert saved == data
+                forecast = conn.execute(text("SELECT condition, hedge FROM forecasts")).one()
+                assert tuple(forecast) == ("если ОПЕК сократит добычу", "возможно")
+                saved_content = conn.execute(
+                    text("SELECT content FROM digests WHERE id = :i"), {"i": digest_id}
+                ).scalar()
+                assert saved_content == content
+                assert conn.execute(text("SELECT count(*) FROM channels")).scalar() == 2
+
+        command.upgrade(config, "head")
+        check_state()
+        with engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT question_id, polarity, link_attempts, condition_void FROM forecasts")
+            ).one()
+            assert tuple(row) == (None, None, 0, False)
+            no_side = conn.execute(text("SELECT count(*) FROM channels WHERE side_code IS NULL"))
+            assert no_side.scalar() == 2
+            digest = conn.execute(
+                text("SELECT theses_at, theses_attempts, theses_error FROM digests")
+            ).one()
+            assert tuple(digest) == (None, 0, None)
+            # the recent story of the digest is carried over into the new tables
+            assert conn.execute(text("SELECT count(*) FROM stories")).scalar() == 1
+            assert conn.execute(text("SELECT count(*) FROM questions")).scalar() == 0
+
+        command.downgrade(config, "0020")
+        tables = set(inspect(engine).get_table_names())
+        assert not {"stories", "theses", "questions", "question_edges"} & tables
+        assert "condition_void" not in {c["name"] for c in inspect(engine).get_columns("forecasts")}
+        check_state()
+
+        command.upgrade(config, "head")
+        check_state()
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM stories")).scalar() == 1
+        engine.dispose()
+
+
 def test_post_origin_set_null_on_delete(db):
     channel = _channel(db)
     other = _channel(db, tg_id=200)
@@ -2032,3 +2151,628 @@ def test_post_origin_set_null_on_delete(db):
     db.refresh(repost)
 
     assert repost.origin_post_id is None
+
+
+def _story(db, key="s1", **kwargs) -> Story:
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    row = Story(key=key, title="Сюжет", first_seen_at=now, last_seen_at=now, **kwargs)
+    db.add(row)
+    db.flush()
+    return row
+
+
+def _thesis(db, story=None) -> Thesis:
+    row = Thesis(story_id=(story or _story(db)).id, text="Тезис")
+    db.add(row)
+    db.flush()
+    return row
+
+
+def test_story_defaults_and_unique_key(db):
+    story = _story(db)
+    db.refresh(story)
+    assert story.created_at.tzinfo is not None
+
+    with pytest.raises(IntegrityError, match="uq_stories_key"):
+        _story(db)
+
+
+def test_story_last_seen_index_exists(db):
+    indexes = {i["name"] for i in inspect(db.get_bind()).get_indexes("stories")}
+    assert "ix_stories_last_seen_at" in indexes
+
+
+def test_story_post_unique_per_story_and_post(db):
+    story = _story(db)
+    digest = _digest(db)
+    post = _post(_channel(db), 1, "text")
+    db.add(post)
+    db.flush()
+    db.add(StoryPost(story_id=story.id, post_id=post.id, digest_id=digest.id))
+    db.flush()
+    other = _story(db, key="s2")
+    db.add(StoryPost(story_id=other.id, post_id=post.id, digest_id=digest.id))  # other story: ok
+    db.flush()
+
+    db.add(StoryPost(story_id=story.id, post_id=post.id, digest_id=digest.id))
+    with pytest.raises(IntegrityError, match="uq_story_posts_story_post"):
+        db.flush()
+    indexes = {i["name"] for i in inspect(db.get_bind()).get_indexes("story_posts")}
+    assert "ix_story_posts_post_id" in indexes
+
+
+def test_thesis_defaults_and_requires_story(db):
+    thesis = _thesis(db)
+    db.refresh(thesis)
+    assert thesis.created_at.tzinfo is not None and thesis.updated_at.tzinfo is not None
+    assert "ix_theses_story_id" in {i["name"] for i in inspect(db.get_bind()).get_indexes("theses")}
+
+    db.add(Thesis(story_id=999999, text="x"))
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def _thesis_claim(db, thesis, post, channel, claim="c1", stance="support", digest=None):
+    row = ThesisClaim(
+        thesis_id=thesis.id,
+        post_id=post.id,
+        claim_local_id=claim,
+        channel_id=channel.id,
+        stance=stance,
+        digest_id=(digest or _digest(db)).id,
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def test_thesis_claim_defaults_and_stance_check(db):
+    channel = _channel(db)
+    post = _post(channel, 1, "text")
+    db.add(post)
+    db.flush()
+    thesis = _thesis(db)
+    digest = _digest(db)
+
+    row = _thesis_claim(db, thesis, post, channel, digest=digest)
+    db.refresh(row)
+    assert row.created_at.tzinfo is not None
+    _thesis_claim(db, thesis, post, channel, claim="c2", stance="oppose", digest=digest)
+
+    with pytest.raises(IntegrityError, match="ck_thesis_claims_stance"):
+        _thesis_claim(db, thesis, post, channel, claim="c3", stance="neutral", digest=digest)
+
+
+def test_thesis_claim_unique_per_thesis_and_claim(db):
+    channel = _channel(db)
+    post = _post(channel, 1, "text")
+    db.add(post)
+    db.flush()
+    thesis = _thesis(db)
+    digest = _digest(db)
+    _thesis_claim(db, thesis, post, channel, digest=digest)
+
+    with pytest.raises(IntegrityError, match="uq_thesis_claims_thesis_claim"):
+        _thesis_claim(db, thesis, post, channel, stance="oppose", digest=digest)
+
+
+def test_channel_side_code_and_digest_theses_defaults(db):
+    channel = _channel(db)
+    db.refresh(channel)
+    assert channel.side_code is None
+    digest = _digest(db)
+    db.refresh(digest)
+    assert digest.theses_at is None
+    assert digest.theses_attempts == 0
+    assert digest.theses_error is None
+
+
+def test_prompt_kind_accepts_theses(db):
+    prompt = _prompt(db, kind="theses")
+    assert prompt.kind == "theses"
+    assert "theses" in PROMPT_KINDS
+
+
+def _migration_0021_digest(conn, age_days, stories):
+    return conn.execute(
+        text(
+            "INSERT INTO digests (created_at, period_from, period_to, content) VALUES "
+            "(now() - make_interval(days => :age), now(), now(), CAST(:content AS jsonb)) "
+            "RETURNING id"
+        ),
+        {"age": age_days, "content": json.dumps({"stories": stories})},
+    ).scalar()
+
+
+def test_migration_0021_carries_over_recent_stories_and_downgrades_to_0020():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0020")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            channel_id = conn.execute(
+                text("INSERT INTO channels (tg_id, username) VALUES (1, 'c') RETURNING id")
+            ).scalar()
+            posts = [
+                conn.execute(
+                    text(
+                        "INSERT INTO posts (channel_id, tg_msg_id, date, text) "
+                        "VALUES (:c, :m, now(), 't') RETURNING id"
+                    ),
+                    {"c": channel_id, "m": m},
+                ).scalar()
+                for m in (1, 2, 3)
+            ]
+            ghost = max(posts) + 1000  # no such post: skipped
+            _migration_0021_digest(
+                conn,
+                20,
+                [{"key": "too-old", "title": "Старый", "positions": [{"post_ids": [posts[0]]}]}],
+            )
+            first = _migration_0021_digest(
+                conn,
+                3,
+                [{"key": "oil", "title": "Нефть", "positions": [{"post_ids": [posts[0], ghost]}]}],
+            )
+            second = _migration_0021_digest(
+                conn,
+                1,
+                [
+                    {
+                        "key": "oil",
+                        "title": "Нефть: новости",
+                        "positions": [{"post_ids": [posts[0], posts[1]]}, {"post_ids": [posts[2]]}],
+                    },
+                    {"key": "", "title": "Без ключа", "positions": []},
+                    {"key": "no-positions", "title": "Пустой"},
+                ],
+            )
+            # content of another shape is tolerated
+            conn.execute(
+                text(
+                    "INSERT INTO digests (period_from, period_to, content) "
+                    "VALUES (now(), now(), CAST('[]' AS jsonb))"
+                )
+            )
+
+        command.upgrade(config, "0021")
+        with engine.connect() as conn:
+            stories = conn.execute(
+                text("SELECT id, key, title, first_seen_at, last_seen_at FROM stories")
+            ).all()
+            links = conn.execute(
+                text("SELECT post_id, digest_id FROM story_posts ORDER BY post_id")
+            ).all()
+            created = dict(conn.execute(text("SELECT id, created_at FROM digests")).all())
+        keys = {s.key: s for s in stories}
+        assert set(keys) == {"oil", "no-positions"}  # the 20-day-old digest is not carried over
+        assert keys["oil"].title == "Нефть: новости"
+        assert keys["oil"].first_seen_at == created[first]
+        assert keys["oil"].last_seen_at == created[second]
+        # existing posts only; each goes with the first digest it appeared in
+        assert links == [(posts[0], first), (posts[1], second), (posts[2], second)]
+
+        command.downgrade(config, "0020")
+        names = set(inspect(engine).get_table_names())
+        assert not {"stories", "story_posts", "theses", "thesis_claims"} & names
+        assert "side_code" not in {c["name"] for c in inspect(engine).get_columns("channels")}
+        assert not {"theses_at", "theses_attempts", "theses_error"} & {
+            c["name"] for c in inspect(engine).get_columns("digests")
+        }
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM digests")).scalar() == 4
+
+        command.upgrade(config, "head")
+        assert "stories" in inspect(engine).get_table_names()
+        engine.dispose()
+
+
+def test_migration_0021_downgrade_drops_theses_prompts():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "head")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            prompt_id = conn.execute(
+                text(
+                    "INSERT INTO prompts (kind, version, text) VALUES ('theses', 1, 'p') "
+                    "RETURNING id"
+                )
+            ).scalar()
+            conn.execute(
+                text("INSERT INTO prompt_snapshots (hash, text, prompt_id) VALUES ('h', 'p', :p)"),
+                {"p": prompt_id},
+            )
+            conn.execute(
+                text("INSERT INTO prompts (kind, version, text) VALUES ('digest', 99, 'd')")
+            )
+
+        command.downgrade(config, "0020")
+        with engine.connect() as conn:
+            theses = conn.execute(text("SELECT count(*) FROM prompts WHERE kind = 'theses'"))
+            assert theses.scalar() == 0
+            digest = conn.execute(text("SELECT count(*) FROM prompts WHERE kind = 'digest'"))
+            assert digest.scalar() == 1
+            assert conn.execute(text("SELECT prompt_id FROM prompt_snapshots")).scalar() is None
+        with pytest.raises(IntegrityError, match="ck_prompts_kind"), engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO prompts (kind, version, text) VALUES ('theses', 2, 'p')")
+            )
+        engine.dispose()
+
+
+def _question(db, text="Будет ли X?", **kwargs) -> Question:
+    row = Question(text=text, **kwargs)
+    db.add(row)
+    db.flush()
+    return row
+
+
+def test_question_defaults(db):
+    question = _question(db)
+    db.refresh(question)
+    assert question.created_at.tzinfo is not None
+    assert question.criterion is None and question.deadline is None
+    assert question.outcome is None and question.resolved_at is None
+    assert question.hint is None and question.hint_at is None
+    assert question.merged_into_id is None
+
+
+def test_question_outcome_check(db):
+    for index, outcome in enumerate(("yes", "no", "void", None)):
+        _question(db, text=f"q{index}", outcome=outcome)
+
+    with pytest.raises(IntegrityError, match="ck_questions_outcome"):
+        _question(db, text="q9", outcome="maybe")
+
+
+def test_question_hint_is_jsonb_and_merge_target_set_null_on_delete(db):
+    target = _question(db, text="target")
+    source = _question(db, text="source", merged_into_id=target.id, hint={"outcome": "yes"})
+    db.refresh(source)
+    assert source.hint == {"outcome": "yes"}
+
+    db.delete(target)
+    db.flush()
+    db.refresh(source)
+    assert source.merged_into_id is None
+
+
+def test_question_indexes_exist(db):
+    indexes = {i["name"]: i for i in inspect(db.get_bind()).get_indexes("questions")}
+    assert indexes["ix_questions_deadline"]["column_names"] == ["deadline"]
+    assert "ix_questions_text_trgm" in indexes
+    definition = db.execute(
+        text("SELECT indexdef FROM pg_indexes WHERE indexname = 'ix_questions_text_trgm'")
+    ).scalar()
+    assert "gin" in definition and "gin_trgm_ops" in definition
+    forecast_indexes = {i["name"] for i in inspect(db.get_bind()).get_indexes("forecasts")}
+    assert "ix_forecasts_question_id" in forecast_indexes
+
+
+def test_similarity_function_works(db):
+    _question(db, text="Подпишут ли соглашение о нефти до конца года")
+    _question(db, text="Совсем другая тема про футбол")
+
+    rows = (
+        db.execute(
+            text(
+                "SELECT text FROM questions WHERE similarity(text, :q) >= 0.15 "
+                "ORDER BY similarity(text, :q) DESC"
+            ),
+            {"q": "Соглашение о нефти будет подписано до конца года?"},
+        )
+        .scalars()
+        .all()
+    )
+
+    assert rows == ["Подпишут ли соглашение о нефти до конца года"]
+
+
+def test_forecast_link_defaults(db):
+    forecast = _forecast(db, _extraction(db, _post_in_db(db), _snapshot(db)))
+    db.refresh(forecast)
+    assert forecast.question_id is None
+    assert forecast.polarity is None
+    assert forecast.link_attempts == 0
+
+
+def test_forecast_polarity_check(db):
+    extraction = _extraction(db, _post_in_db(db), _snapshot(db))
+    question = _question(db)
+    _forecast(db, extraction, claim="c1", question_id=question.id, polarity="same")
+    _forecast(db, extraction, claim="c2", question_id=question.id, polarity="opposite")
+    _forecast(db, extraction, claim="c3", polarity="same")  # polarity without a question is fine
+
+    with pytest.raises(IntegrityError, match="ck_forecasts_polarity"):
+        _forecast(db, extraction, claim="c4", question_id=question.id, polarity="maybe")
+
+
+def test_forecast_question_requires_polarity(db):
+    extraction = _extraction(db, _post_in_db(db), _snapshot(db))
+    question = _question(db)
+
+    with pytest.raises(IntegrityError, match="ck_forecasts_question_polarity"):
+        _forecast(db, extraction, question_id=question.id)
+
+
+def test_forecast_question_must_exist(db):
+    extraction = _extraction(db, _post_in_db(db), _snapshot(db))
+    with pytest.raises(IntegrityError):
+        _forecast(db, extraction, question_id=999999, polarity="same")
+
+
+def test_prompt_kind_accepts_forecast_link(db):
+    prompt = _prompt(db, kind="forecast_link")
+    assert prompt.kind == "forecast_link"
+    assert "forecast_link" in PROMPT_KINDS
+
+
+def test_migration_0022_downgrades_to_0021_with_forecasts_and_prompts():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "head")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            channel_id = conn.execute(
+                text("INSERT INTO channels (tg_id, username) VALUES (1, 'c') RETURNING id")
+            ).scalar()
+            post_id = conn.execute(
+                text(
+                    "INSERT INTO posts (channel_id, tg_msg_id, date, text) "
+                    "VALUES (:c, 1, now(), 't') RETURNING id"
+                ),
+                {"c": channel_id},
+            ).scalar()
+            conn.execute(text("INSERT INTO prompt_snapshots (hash, text) VALUES ('h', 'p')"))
+            extraction_id = conn.execute(
+                text(
+                    "INSERT INTO extractions (post_id, snapshot_hash, model, data) "
+                    "VALUES (:p, 'h', 'm', CAST('{}' AS jsonb)) RETURNING id"
+                ),
+                {"p": post_id},
+            ).scalar()
+            question_id = conn.execute(
+                text("INSERT INTO questions (text) VALUES ('q') RETURNING id")
+            ).scalar()
+            conn.execute(
+                text(
+                    "INSERT INTO forecasts (post_id, extraction_id, claim_local_id, text, "
+                    "question_id, polarity) VALUES (:p, :e, 'c1', 'f', :q, 'opposite')"
+                ),
+                {"p": post_id, "e": extraction_id, "q": question_id},
+            )
+            prompt_id = conn.execute(
+                text(
+                    "INSERT INTO prompts (kind, version, text) VALUES ('forecast_link', 1, 'p') "
+                    "RETURNING id"
+                )
+            ).scalar()
+            conn.execute(text("UPDATE prompt_snapshots SET prompt_id = :p"), {"p": prompt_id})
+            conn.execute(
+                text("INSERT INTO prompts (kind, version, text) VALUES ('digest', 99, 'd')")
+            )
+
+        command.downgrade(config, "0021")
+        inspector = inspect(engine)
+        assert "questions" not in inspector.get_table_names()
+        columns = {c["name"] for c in inspector.get_columns("forecasts")}
+        assert not {"question_id", "polarity", "link_attempts"} & columns
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM forecasts")).scalar() == 1
+            link = conn.execute(text("SELECT count(*) FROM prompts WHERE kind = 'forecast_link'"))
+            assert link.scalar() == 0
+            digest = conn.execute(text("SELECT count(*) FROM prompts WHERE kind = 'digest'"))
+            assert digest.scalar() == 1
+            assert conn.execute(text("SELECT prompt_id FROM prompt_snapshots")).scalar() is None
+            # the extension stays after downgrade
+            ext = conn.execute(text("SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm'"))
+            assert ext.scalar() == 1
+        with pytest.raises(IntegrityError, match="ck_prompts_kind"), engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO prompts (kind, version, text) VALUES ('forecast_link', 2, 'p')")
+            )
+
+        command.upgrade(config, "head")
+        assert "questions" in inspect(engine).get_table_names()
+        engine.dispose()
+
+
+def _edge(db, from_id, to_id, kind="implies", **kwargs) -> QuestionEdge:
+    row = QuestionEdge(from_id=from_id, to_id=to_id, kind=kind, **kwargs)
+    db.add(row)
+    db.flush()
+    return row
+
+
+def test_question_edge_defaults(db):
+    a, b = _question(db, "a"), _question(db, "b")
+    edge = _edge(db, a.id, b.id)
+    db.refresh(edge)
+    assert edge.status == "suggested"
+    assert edge.created_at.tzinfo is not None
+    assert edge.decided_at is None and edge.channel_id is None and edge.post_id is None
+
+
+def test_question_edge_kind_check(db):
+    a, b = _question(db, "a"), _question(db, "b")
+    assert QUESTION_EDGE_KINDS == ("condition", "cause", "implies", "excludes", "refines")
+    assert QUESTION_EDGE_STATUSES == ("suggested", "confirmed", "rejected")
+    for kind in QUESTION_EDGE_KINDS:
+        _edge(db, a.id, b.id, kind=kind)
+    with pytest.raises(IntegrityError, match="ck_question_edges_kind"):
+        _edge(db, a.id, b.id, kind="because")
+
+
+def test_question_edge_status_check(db):
+    a, b = _question(db, "a"), _question(db, "b")
+    for index, status in enumerate(QUESTION_EDGE_STATUSES):
+        _edge(db, a.id, b.id, kind=QUESTION_EDGE_KINDS[index], status=status)
+    with pytest.raises(IntegrityError, match="ck_question_edges_status"):
+        _edge(db, a.id, b.id, kind="refines", status="maybe")
+
+
+def test_question_edge_not_self(db):
+    a = _question(db, "a")
+    with pytest.raises(IntegrityError, match="ck_question_edges_not_self"):
+        _edge(db, a.id, a.id)
+
+
+def test_question_edge_logic_unique_without_post(db):
+    a, b = _question(db, "a"), _question(db, "b")
+    _edge(db, a.id, b.id, kind="implies")
+    _edge(db, b.id, a.id, kind="implies")  # other direction is another edge
+    _edge(db, a.id, b.id, kind="excludes")  # other kind is another edge
+    with pytest.raises(IntegrityError, match="uq_question_edges_logic"):
+        _edge(db, a.id, b.id, kind="implies")
+
+
+def test_question_edge_author_unique_per_post(db):
+    a, b = _question(db, "a"), _question(db, "b")
+    post = _post_in_db(db)
+    other = _post(db.get(Channel, post.channel_id), 2, "other")
+    db.add(other)
+    db.flush()
+    _edge(db, a.id, b.id, kind="condition", channel_id=post.channel_id, post_id=post.id)
+    # the same pair and kind from another post, and a logical edge of the pair, are allowed
+    _edge(db, a.id, b.id, kind="condition", channel_id=post.channel_id, post_id=other.id)
+    _edge(db, a.id, b.id, kind="condition")
+    with pytest.raises(IntegrityError, match="uq_question_edges_author"):
+        _edge(db, a.id, b.id, kind="condition", channel_id=post.channel_id, post_id=post.id)
+
+
+def test_question_edge_question_must_exist(db):
+    a = _question(db, "a")
+    with pytest.raises(IntegrityError):
+        _edge(db, a.id, 999999)
+
+
+def test_question_edge_indexes(db):
+    indexes = {i["name"]: i for i in inspect(db.get_bind()).get_indexes("question_edges")}
+    assert indexes["ix_question_edges_to_id"]["column_names"] == ["to_id"]
+    for name in ("uq_question_edges_author", "uq_question_edges_logic"):
+        assert indexes[name]["unique"]
+    definition = db.execute(
+        text("SELECT indexdef FROM pg_indexes WHERE indexname = 'uq_question_edges_logic'")
+    ).scalar()
+    assert "post_id IS NULL" in definition
+
+
+def test_forecast_condition_void_defaults_to_false(db):
+    extraction = _extraction(db, _post_in_db(db), _snapshot(db))
+    forecast = _forecast(db, extraction)
+    db.refresh(forecast)
+    assert forecast.condition_void is False
+
+
+def test_migration_0023_downgrades_to_0022_and_back():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "head")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            channel_id = conn.execute(
+                text("INSERT INTO channels (tg_id, username) VALUES (1, 'c') RETURNING id")
+            ).scalar()
+            post_id = conn.execute(
+                text(
+                    "INSERT INTO posts (channel_id, tg_msg_id, date, text) "
+                    "VALUES (:c, 1, now(), 't') RETURNING id"
+                ),
+                {"c": channel_id},
+            ).scalar()
+            conn.execute(text("INSERT INTO prompt_snapshots (hash, text) VALUES ('h', 'p')"))
+            extraction_id = conn.execute(
+                text(
+                    "INSERT INTO extractions (post_id, snapshot_hash, model, data) "
+                    "VALUES (:p, 'h', 'm', CAST('{}' AS jsonb)) RETURNING id"
+                ),
+                {"p": post_id},
+            ).scalar()
+            conn.execute(
+                text(
+                    "INSERT INTO forecasts (post_id, extraction_id, claim_local_id, text, "
+                    "condition_void) VALUES (:p, :e, 'c1', 'f', true)"
+                ),
+                {"p": post_id, "e": extraction_id},
+            )
+            ids = [
+                conn.execute(
+                    text("INSERT INTO questions (text) VALUES (:t) RETURNING id"), {"t": t}
+                ).scalar()
+                for t in ("a", "b")
+            ]
+            conn.execute(
+                text(
+                    "INSERT INTO question_edges (from_id, to_id, kind) VALUES (:a, :b, 'implies')"
+                ),
+                {"a": ids[0], "b": ids[1]},
+            )
+
+        command.downgrade(config, "0022")
+        inspector = inspect(engine)
+        assert "question_edges" not in inspector.get_table_names()
+        assert "condition_void" not in {c["name"] for c in inspector.get_columns("forecasts")}
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM forecasts")).scalar() == 1
+            assert conn.execute(text("SELECT count(*) FROM questions")).scalar() == 2
+
+        command.upgrade(config, "head")
+        inspector = inspect(engine)
+        assert "question_edges" in inspector.get_table_names()
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM question_edges")).scalar() == 0
+            void = conn.execute(text("SELECT condition_void FROM forecasts")).scalar()
+            assert void is False
+        engine.dispose()
+
+
+def test_prompt_kind_accepts_outcome_hint(db):
+    prompt = _prompt(db, kind="outcome_hint")
+    assert prompt.kind == "outcome_hint"
+    assert "outcome_hint" in PROMPT_KINDS
+
+
+def test_prompt_kind_rejects_unknown_kind(db):
+    with pytest.raises(IntegrityError, match="ck_prompts_kind"):
+        _prompt(db, kind="no_such_kind")
+
+
+def test_migration_0024_downgrades_to_0023_and_back():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "head")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO prompt_snapshots (hash, text) VALUES ('h', 'p')"))
+            prompt_id = conn.execute(
+                text(
+                    "INSERT INTO prompts (kind, version, text) VALUES ('outcome_hint', 1, 'p') "
+                    "RETURNING id"
+                )
+            ).scalar()
+            conn.execute(text("UPDATE prompt_snapshots SET prompt_id = :p"), {"p": prompt_id})
+            conn.execute(
+                text("INSERT INTO prompts (kind, version, text) VALUES ('forecast_link', 1, 'f')")
+            )
+
+        command.downgrade(config, "0023")
+        with engine.connect() as conn:
+            hint = conn.execute(text("SELECT count(*) FROM prompts WHERE kind = 'outcome_hint'"))
+            assert hint.scalar() == 0
+            link = conn.execute(text("SELECT count(*) FROM prompts WHERE kind = 'forecast_link'"))
+            assert link.scalar() == 1
+            # the snapshot keeps its text and loses the link
+            assert conn.execute(text("SELECT prompt_id FROM prompt_snapshots")).scalar() is None
+            assert conn.execute(text("SELECT text FROM prompt_snapshots")).scalar() == "p"
+        with pytest.raises(IntegrityError, match="ck_prompts_kind"), engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO prompts (kind, version, text) VALUES ('outcome_hint', 2, 'p')")
+            )
+
+        command.upgrade(config, "head")
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO prompts (kind, version, text) VALUES ('outcome_hint', 2, 'p')")
+            )
+        engine.dispose()

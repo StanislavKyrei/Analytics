@@ -1,4 +1,4 @@
-"""Recomputing a metric over channel history (`metric_runs`, P2.md section "Метрики").
+"""Recomputing a metric over channel history (`metric_runs`).
 
 `create_run` registers a request; `metric_runs_step` (called from the worker tick) works through
 `pending`/`running` runs in batches of `METRIC_ONLY_BATCH` posts with the `backfill` priority.

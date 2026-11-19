@@ -54,7 +54,7 @@ def test_real_prompts_dir_loads_extraction_v1(db):
         assert topic in text
     for kind in CLAIM_KINDS:
         assert kind in text
-    # Hedges of confidence levels 0-6 (P2.md, "Шкала уверенности").
+    # Hedges of confidence levels 0-6.
     for hedge in (
         "неизбежно",
         "почти наверняка",
@@ -75,7 +75,7 @@ def test_real_prompts_dir_loads_digest_v1(db):
     assert ("digest", 1) in inserted
     prompt = _prompt_version(db, "digest", 1)
     assert "JSON" in prompt.text and "stories" in prompt.text
-    # Story fields of P2.md, "Сводка", and the input blocks.
+    # Story fields and the input blocks.
     for name in (
         "key",
         "title",

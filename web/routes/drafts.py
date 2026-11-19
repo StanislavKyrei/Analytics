@@ -1,4 +1,4 @@
-"""Editorial section: drafts of channel posts made from digest stories (P2.md, "Черновики").
+"""Editorial section: drafts of channel posts made from digest stories.
 
 Making a draft is a paid synchronous call. Publishing happens only by the explicit POST of the
 "Опубликовать" button for an approved draft: there is no automatic publication. A draft stuck

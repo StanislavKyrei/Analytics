@@ -1,4 +1,4 @@
-"""Quote verification: is a model's quote a fragment of the post (P2.md, "Проверка цитат")."""
+"""Quote verification: is a model's quote a fragment of the post."""
 
 from __future__ import annotations
 

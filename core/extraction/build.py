@@ -1,4 +1,4 @@
-"""Prompt assembly for extraction (P2.md, section "Сборка промпта и снимки").
+"""Prompt assembly for extraction.
 
 The prefix (prompt text + schema description + metrics block) is sent as `system` and must be
 byte-for-byte identical for identical arguments: DeepSeek caches by prefix.

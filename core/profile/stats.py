@@ -1,4 +1,4 @@
-"""SQL statistics of a channel for its profile (P2.md, "Профиль канала").
+"""SQL statistics of a channel for its profile.
 
 `channel_stats` reads only current extractions (`is_current`) and returns a JSON-compatible dict
 (no Decimal/datetime values): it is stored in `channels.profile` and shown in the prompt.

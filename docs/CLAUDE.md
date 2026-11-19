@@ -1,25 +1,20 @@
-# docs — документация проекта: что где лежит и как её вести
+# docs — project documentation: layout and upkeep
 
-## Точки входа
-- `docs/architecture/` — как устроена система, по темам: оглавление `docs/architecture/README.md`, читать только нужную тему.
-- `docs/RECIPES.md` — чек-листы изменений, которые проходят через несколько модулей.
-- `docs/CHECKLIST.md` — шаги автора с ключами и проверки вживую; `docs/DEPLOY.md` — сервер и эксплуатация. Их читает человек.
-- `docs/requests/<ID>.md` — постановки; `docs/spec/` — продуктовые постановки высокого уровня.
-- `docs/tasks/STATUS.md` — таблица заданий; рядом — планы заданий, которые ещё выполняются.
+## Entry points
+- `docs/architecture/` topics (contents `docs/architecture/README.md`; read only needed); `docs/RECIPES.md` multi-module checklists.
+- For humans: `docs/CHECKLIST.md` (author steps, keys, live checks), `docs/DEPLOY.md` (server).
+- `docs/requests/<ID>.md` requests, `docs/spec/` product specs, `docs/tasks/STATUS.md` + plans in progress.
 
-## Инварианты
-- Порядок истины: код, затем `docs/architecture/`, затем постановка. Нашёл противоречие — остановись и спроси автора.
-- Документация — часть задачи: изменился контракт, инвариант, статус, команда или структура — правится `CLAUDE.md` папки и нужная тема `docs/architecture/` в той же правке.
-- Жизненный цикл задания: постановка → `/task` пишет план в `docs/tasks/` → `/auto` выполняет → файл плана удаляется (история — в git), шаги, оставшиеся за автором, уходят в `docs/CHECKLIST.md`, строка в `STATUS.md` остаётся.
-- Пишется текущее состояние, а не история: «было/стало», «больше не читает», «убрано» — это для git. Удалённую вещь упоминают, только если её след остался в базе или окружении.
-- Тексты на русском; имена из кода — в обратных кавычках и ровно как в коде; путь к файлу — от корня репозитория.
-- Числа, которые устаревают сами (сколько тестов, строк, файлов), не пишутся. Значения констант — пишутся, рядом с именем константы.
+## Language
+English: code, identifiers, comments, all CLAUDE.md, `.claude/*`, `docs/architecture/*`, `docs/RECIPES.md`. Russian: UI, `prompts/*.md` (not `prompts/CLAUDE.md`), `README.md`, `docs/README.md`, `docs/CHECKLIST.md`, `docs/DEPLOY.md`, `docs/spec/`, `docs/requests/`, `docs/tasks/` plans, commits.
+Russian strings code or tests compare: verbatim in backticks (grep `web/`, `core/`, `tests/` first).
 
-## Ловушки
-- Путь в обратных кавычках проверяет `tests/test_docs.py`: файл удалён или переименован — тест падает, пока документ не поправлен. Шаблоны (`<ID>`, `*`, `NNNN`) страж пропускает. Он же сверяет таблицу миграций в `docs/architecture/migrations.md`, таблицу «модуль → тесты» и оглавление `docs/architecture/README.md` (ссылка на каждый файл темы, каждая ссылка существует): добавил или переименовал тему — поправь оглавление.
-- Тест читает документы из образа: после правки `*.md` нужна пересборка, иначе проверяется старый текст.
-- Постановки в `docs/requests/` — снимок замысла на момент задачи; под новый код их не переписывают.
-- Темы `docs/architecture/` и `CLAUDE.md` папки не дублируют друг друга: общая картина и таблицы — в первом, правила правки кода папки — во втором, остальное ссылкой.
+## Invariants
+- Truth: code, then topics, then the request; conflict → stop, ask the author.
+- Lifecycle: request → `/task` plan in `docs/tasks/` → `/auto` → plan deleted (git), author steps → `docs/CHECKLIST.md`, `STATUS.md` row stays.
+- Current state only; a removed thing only if it left a DB or env trace. Requests are snapshots, not rewritten.
+- Code names in backticks as in code; paths from the root. No self-aging counts; constant values next to their name.
+- Topic = overview and tables, CLAUDE.md = editing rules; no duplication.
 
-## Как проверить
-- `docker compose exec -T web pytest -q tests/test_docs.py` после пересборки образа.
+## Guard
+`tests/test_docs.py`: backtick paths exist (templates skipped), `docs/architecture/migrations.md` table, latest migration in `core/db/migrations/CLAUDE.md`, the `tests/CLAUDE.md` table, contents links, a CLAUDE.md per code folder. Runs in `dev`, no rebuild.

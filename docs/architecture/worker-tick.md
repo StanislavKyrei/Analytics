@@ -1,31 +1,51 @@
-# Тик воркера
+# Worker tick
 
-При старте (до первого тика) `main()` зовёт `sync_prompts_at_startup`, затем `import_at_startup` (`core/env_import.py`): разовый импорт Telegram-переменных из `.env` в базу, ошибка логируется и не останавливает воркер; итог — одна строка `env import: …` (подписи без значений). Подробности — «Telegram: аккаунты, боты, цели».
+Collection internals (client, FloodWait, accounts, re-check): `docs/architecture/telegram.md`. What each step does on gateway errors: `docs/architecture/llm-gateway.md`. Status fields: `docs/architecture/system-state.md`.
 
-`tick()` в `worker/main.py` вызывается раз в `TICK_SECONDS` = 60 с (`python -m worker.main`); `--once` — один тик и выход, `--force-poll` — см. ниже. Исключение в тике логируется, цикл продолжается.
+## Startup and loop
+- Before the first tick `main()` calls `configure_logging`, `warn_if_fallback_key`, `sync_prompts_at_startup`, then `import_at_startup` (`core/env_import.py`).
+- `import_at_startup` is a one-time import of the Telegram variables of `.env` into the database; a failure is logged and doesn't stop the worker; the result is one line `env import: …` (labels without values).
+- `tick()` in `worker/main.py` runs every `TICK_SECONDS` = 60 s (`python -m worker.main`); `--once` — one tick and exit; `--force-poll` — see below. An exception in a tick is logged, the loop goes on.
+- `force_poll`: `run_tick` polls all `active` channels without waiting for `poll_interval_hours`. In loop mode the flag applies to every tick; compose runs the worker without it.
 
-Порядок:
-1. Сбор: `run_tick` (`core/collector/worker_tasks.py`) — на каждом тике читает **активный аккаунт** Telegram из `tg_accounts` (смена аккаунта в админке применяется со следующего тика; нет активного → `no_account`, статус не `authorized` → `not_authorized`, секреты не читаются → `secret_unreadable`, `settings.telegram_flood_until` в будущем → `flood_wait`, без подключения; подключение при `not_authorized` от сервера переводит аккаунт в `error`; успешное пишет `last_check_at` и `me`). Далее — разбор каналов `new` (в т. ч. `analyze_only`), по одной пачке истории у `backfill` (включая только что разобранные), опрос `active`, у которых `last_polled_at` старше `poll_interval_hours`, затем повторный обход `active`, у которых `last_recheck_at` пуст или старше `recheck_interval_hours` (`recheck_step`: посты с `date` не старше `recheck_window_days` и `deleted_at IS NULL` читаются через `fetch_by_ids`; найденным обновляются `views`, `forwards`, `reactions` и правка текста через `apply_text_change`, пропавшим ставится `deleted_at`, строка остаётся; `last_recheck_at = now`; канал, закончивший историю, получает `last_recheck_at = now`; `TickResult.rechecked` — число опрошенных постов; без LLM). Ошибка одного канала откатывается, остальные идут дальше. FloodWait Telegram до 30 с (`FLOOD_WAIT_INLINE_MAX`) `_request` пережидает внутри тика (сон `seconds + 5 с`, до 2 повторов); дольше — `FloodWaitTooLong` прерывает сбор тика (откат, `telegram_flood_until = now + seconds + 5 с`, код `flood_wait`), а следующие тики пропускают Telegram-часть до этого времени без подключения и запросов (правило 5: ждём указанное время). Шаги LLM, сводка и уведомления идут как обычно.
-2. Шаги LLM `LLM_STEPS` по порядку: `channel_quick` → `extraction` → `forecast_link` → `metric_runs` → `digest` → `theses` → `outcome_hint` → `profile` (каждый в своей сессии и своём `try`; платные шаги с флажком в `settings` — `forecast_link`, `theses`, `outcome_hint` — при снятом флажке возвращают 0 без чтения данных и без LLM).
-3. `record_status` — запись состояния системы.
-4. Срочные уведомления: `_send_alerts(status)` — `core/alerts.check_and_send` по только что записанному статусу, в своей сессии с `commit`; без статуса (запись не удалась) шаг пропускается; любое исключение логируется, тик не падает. В лог попадают только имена отправленных событий.
-5. Пинг внешнего монитора: `ping_healthcheck(settings, status)` — если задан `HEALTHCHECK_URL`, GET на него, а при `status is None`, `telegram != "ok"` или `deepseek != "ok"` — на `<url>/fail` (в т. ч. `flood_wait`); таймаут 5 с; любое исключение глотается, в лог — только имя класса (URL содержит токен). Без `HEALTHCHECK_URL` запросов нет.
+## Order
+1. Collection: `run_tick` (`core/collector/worker_tasks.py`).
+   - Reads the **active account** from `tg_accounts` on every tick: an account change in the admin applies from the next tick.
+   - Without connecting: no active account → `no_account`; status not `authorized` → `not_authorized`; secrets unreadable → `secret_unreadable`; `settings.telegram_flood_until` in the future → `flood_wait`.
+   - Then: resolve `new` channels (`analyze_only` too); one history batch per `backfill` channel (including those just resolved); poll `active` channels whose `last_polled_at` is older than `poll_interval_hours`.
+   - Then re-check `active` channels with empty `last_recheck_at` or older than `recheck_interval_hours` (`recheck_step`, no LLM; `TickResult.rechecked` = posts asked).
+   - One channel's error is rolled back, the others go on.
+   - FloodWait up to `FLOOD_WAIT_INLINE_MAX` (30 s) is waited out inside the tick; longer → `FloodWaitTooLong` aborts the tick's collection (rollback, `telegram_flood_until = now + seconds + 5 s`, code `flood_wait`).
+     Following ticks skip the Telegram part until then, with no connection and no requests (root Hard rules 5). LLM steps, digest and alerts run as usual.
+2. LLM steps `LLM_STEPS` in order: `channel_quick` → `extraction` → `forecast_link` → `metric_runs` → `digest` → `theses` → `outcome_hint` → `profile`, each in its own session and `try`.
+   Paid steps with a flag in `settings` (`forecast_link`, `theses`, `outcome_hint`) return 0 with the flag off, reading no data and calling no LLM.
+3. `record_status` — writes the system state.
+4. Urgent alerts: `_send_alerts(status)` — `core/alerts.check_and_send` on the status just written, own session with `commit`.
+   No status (writing failed) → skipped; any exception is logged, the tick doesn't fail. Only the names of sent events are logged.
+5. External monitor ping: `ping_healthcheck(settings, status)` — if `HEALTHCHECK_URL` is set, GET it; with `status is None`, `telegram != "ok"` or `deepseek != "ok"` (`flood_wait` too) — GET `<url>/fail`.
+   Timeout 5 s (`HEALTHCHECK_TIMEOUT`); any exception is swallowed, only the class name is logged (the URL holds a token). Without `HEALTHCHECK_URL` no requests.
 
-Пульс: `touch_heartbeat()` (`worker/main.py`) обновляет mtime файла `HEARTBEAT_PATH` (`/tmp/heartbeat`; ошибки глотаются) после сбора, после каждого шага LLM (внутри `run_llm_steps`, параметр `heartbeat`, в том числе после упавшего шага) и после `record_status`. Healthcheck контейнера `worker` (`docker-compose.yml`): `python -c` проверяет, что mtime `/tmp/heartbeat` не старше 30 мин (1800 с); файла нет или он старше — `unhealthy` (`interval` 60 с, `timeout` 10 с, `retries` 3, `start_period` 120 с). Сам Docker контейнер не перезапускает — это делает cron на сервере (`docs/DEPLOY.md`). Логи всех сервисов ротируются драйвером `json-file` (`max-size` 10m, `max-file` 5; якорь `x-logging` в compose).
+## Heartbeat and container health
+- `touch_heartbeat()` updates the mtime of `HEARTBEAT_PATH` (`/tmp/heartbeat`; errors swallowed) after collection, after every LLM step (inside `run_llm_steps`, parameter `heartbeat`, also after a failed step) and after `record_status`.
+- Healthcheck of the `worker` container (`docker-compose.yml`): `python -c` checks that the mtime of `/tmp/heartbeat` is under 30 min (1800 s); missing or older → `unhealthy` (`interval` 60 s, `timeout` 10 s, `retries` 3, `start_period` 120 s).
+- Docker itself doesn't restart the container — cron on the server does (`docs/DEPLOY.md`).
+- Logs of all services rotate with the `json-file` driver (`max-size` 10m, `max-file` 5; anchor `x-logging` in compose).
 
-Лимиты за тик:
-- `EXTRACTION_BATCHES_PER_TICK` = 10 пачек извлечения (в пачке до `BATCH_SIZE` = 8 постов; сначала поток (`is_backfill=false`), затем история).
-- `METRIC_RUN_BATCHES_PER_TICK` = 10 пачек пересчёта метрик (на все заявки вместе).
-- `quick_analysis_step` и `profile_step` — по 5 каналов (`max_channels`); `digest_step` — не более одной сводки; `theses_step` — одна сводка и один вызов LLM за тик; `forecast_link_step` — до `FORECAST_LINK_CALLS_PER_TICK` = 2 вызовов по `FORECAST_LINK_BATCH` = 15 прогнозов; `outcome_hint_step` — один вопрос за тик (не больше `outcome_hints_per_day` за скользящие 24 ч).
+## Limits per tick
+- `EXTRACTION_BATCHES_PER_TICK` = 10 extraction batches (up to `BATCH_SIZE` = 8 posts each; stream `is_backfill=false` first, then history).
+- `METRIC_RUN_BATCHES_PER_TICK` = 10 metric backfill batches (for all runs together).
+- `quick_analysis_step` and `profile_step` — 5 channels each (`max_channels`); `digest_step` — at most one digest; `theses_step` — one digest and one LLM call.
+- `forecast_link_step` — up to `FORECAST_LINK_CALLS_PER_TICK` = 2 calls of `FORECAST_LINK_BATCH` = 15 forecasts; `outcome_hint_step` — one question (at most `outcome_hints_per_day` in a sliding 24 h).
 
-`run_llm_steps(settings, session_factory, steps=None, heartbeat=touch_heartbeat)` возвращает `LLMStepsResult` (`results`, `auth_failed`, `last_error`):
-- Перед шагами в своей сессии проверяется модель каждого шага (`registry.model_ready`; маршрут шага — `STEP_ROUTES`: `channel_quick`, `extraction`, `forecast_link`, `metric_runs` → `metric_run`, `digest`, `theses`, `outcome_hint`, `profile`; нет своей модели — `default`). Модель не готова (нет ключа, выключена модель или провайдер) — пропускается только этот шаг, остальные идут; `log.warning` один раз за процесс на пару (шаг, причина) (`_warned`). Сбой самой проверки (нет базы) — `log.exception`, все шаги пропущены. `DEEPSEEK_API_KEY` годится только как запасной ключ провайдера `kind = deepseek` без ключа в базе.
-- `LLMAuthError` — предупреждение, `auth_failed=True`, оставшиеся шаги тика пропускаются; следующий тик пробует снова.
-- `BudgetExceeded` — предупреждение, шаг стоит до следующего тика; остальные шаги идут. `PeakHoursDeferred` — info, то же самое. Ни то, ни другое не пишется в `last_error`.
-- Любое другое исключение — `log.exception`, `last_error = (шаг, текст)`, следующие шаги идут.
-- Что делают сами шаги при ошибках шлюза — в таблице раздела «Шлюз LLM».
+## `run_llm_steps`
+`run_llm_steps(settings, session_factory, steps=None, heartbeat=touch_heartbeat)` returns `LLMStepsResult` (`results`, `auth_failed`, `last_error`).
+- Before the steps, in its own session, each step's model is checked (`registry.model_ready`). Route by `STEP_ROUTES`: `channel_quick`, `extraction`, `forecast_link`, `metric_runs` → `metric_run`, `digest`, `theses`, `outcome_hint`, `profile`; no own model — `default`.
+- Model not ready (no key, model or provider disabled) → only that step is skipped, the others run; `log.warning` once per process per (step, reason) pair (`_warned`).
+- The check itself failing (no database) → `log.exception`, all steps skipped. `DEEPSEEK_API_KEY` counts only as the fallback key of a `kind = deepseek` provider without a key in the database.
+- `LLMAuthError` — warning, `auth_failed=True`, the remaining steps of the tick are skipped; the next tick tries again.
+- `BudgetExceeded` — warning, the step waits for the next tick; other steps run. `PeakHoursDeferred` — info, the same. Neither goes into `last_error`.
+- Any other exception — `log.exception`, `last_error = (step, text)`, the next steps run.
 
-`force_poll`: `run_tick` опрашивает все `active` каналы, не дожидаясь `poll_interval_hours`. В режиме цикла флаг действует на каждый тик; compose запускает воркер без него.
-
-`record_status` (`worker/main.py`) в конце тика пишет `settings.worker_status` через `build_status`/`write_status` (`core/worker_status.py`); сбой записи логируется и не пробрасывается (возвращает записанный статус или `None`). Ошибка шага LLM приоритетнее ошибки сбора; без новой ошибки сохраняется прежняя. Поля — в разделе «Состояние системы».
-
+## `record_status`
+At the end of the tick writes `settings.worker_status` via `build_status` / `write_status` (`core/worker_status.py`).
+A write failure is logged and not raised (returns the written status or `None`). An LLM step error wins over a collection error; with no new error the previous one is kept.

@@ -102,3 +102,8 @@ Tick order and limits: `docs/architecture/worker-tick.md`; channel statuses and 
 - Called by the admin (`web/routes/channels.py`) and `core/collector/cli.py` (`add-channel` only queues).
 - `channels.py` never imports `core.collector.telegram`: web queues channels without Telethon.
 - `queue_channel` uses `session.begin_nested()` and catches `IntegrityError`: of two racing adds the loser hits the unique index, no duplicate.
+
+## Admin page `/dev` (`web/routes/dev.py`)
+- Accounts and login, bots, targets, notification routes, checks and test messages; Telegram is called only by these buttons. Secrets on the page — `docs/architecture/admin-security.md`.
+- Tables show at most 50 rows without paging; on overflow — the label `Показаны первые 50`.
+- `account_views` puts a label, not the status code, into `status`; `_dev_accounts.html` derives the code from `can_activate`, `can_disable`, `login_step` and only then takes the tone via `status_badge`. Changing account statuses → check the template.

@@ -40,6 +40,8 @@ Reactions of these steps to the other gateway exceptions: `docs/architecture/llm
 - Route `{story_key:path}` accepts any key of old digests.
 - Story (`Story`): `key`, `title`, `what_happened`, `positions` (`channel_id`, `post_ids`, `text`), `disagreement`, `new_vs_previous`, `continues`, `cross_side` (`digest_v4`: a fact channels of different sides agree on, or `null`). Old digests lack newer fields.
 - The digest page shows `cross_side` as the `Сходятся стороны` block with the link `Сюжет целиком` to `/stories/{story_id}`.
+- The digest page (`digest.html`) reads these fields, never computes them: `Первым написал` (`story.first`, by `first_post_id`), `Переслали` (`story.echo`), `Ждут следующей сводки: N` (`content["left_posts"]`, N > 0).
+  A key missing in an old digest or an empty value → no block. The feed (`_posts.html`) shows badges `удалён` (`deleted_at`) and `изменён` (`text_changed_at`).
 - `add_sources(session, stories)` after `clean_stories` in build and trial: returns new story dicts (input unchanged, same order) with `first_post_id` (earliest by `posts.date`, tie → smaller id; `None` without posts) and `echo`.
 - `echo` = `[{"channel_id", "post_id"}]`: reposts (`origin_post_id` among the story's posts) in channels other than the original's, one per channel (the earliest), ordered by `(date, id)`.
 - `add_sources` makes two batch reads for all stories, no writes. Computed at build time: a repost collected later is not in it; old digests lack both fields.
@@ -106,6 +108,8 @@ Reactions of these steps to the other gateway exceptions: `docs/architecture/llm
 - One row per level, plus the `без оговорок` row last (`confidence_level = PLAIN_LEVEL` (4) and an empty or whitespace-only `hedge`; a subset of the level 4 row). A row: closed count `n`, share come true, mean probability (over forecasts with one, else `None`).
 - A row is returned from `CALIBRATION_MIN` (5) closed forecasts. Shown on the `Калибровка` tab of `/forecasts` (`tab=calibration`, filter `channel_id`; table and ECharts: bars — share come true, line — mean probability, axis — level).
 - Also a table in the `Рейтинг точности` block of the channel page.
+- Pages: the table is `_calibration_table.html`, the chart `#calibration-chart` gets `calibration_chart` via `tojson`; the `rating` tab has the `Навык` column.
+  On the channel page (`#channel-rating`) `rating_context` passes `calibration_rows` and `calibration_min`.
 
 ## Questions: store (`core/questions/store.py`)
 A question (`questions`) is shared by forecasts of different channels; a forecast links to it via `forecasts.question_id` with `forecasts.polarity`.
@@ -230,6 +234,11 @@ Nothing is set automatically: question outcomes, consequences, condition voids a
 - `GET /questions/{id}/graph` (read-only): `neighborhood` in an ECharts `graph` (node size — channels with a position, edge colour by kind, `suggested` dashed) plus the edge table as the no-JS version; a merged question links to the target's graph.
 - The `Подсказка исхода` block (outcome, reason, post links). `POST /questions/{id}/hint/accept`: hint `yes`/`no` without `error`, question not merged and without an outcome (else 400); `set_question_outcome` with the hint outcome; the `hint` itself stays as a trace.
 - `unclear` and `error` hints have no accept button. `POST /questions/{id}/hint/reject`: `hint = None`, `hint_at` stays.
+- Page details: the path converter `{question_id:int}` keeps literal paths (`/questions/edges`) from being captured — register new literal `/questions/...` paths above it.
+- `#outcome-hint`: `hint_state` (`web/routes/questions.py`) — `ready` (`yes`/`no`), `unclear`, `error`; `hint.post_ids` become `posts.url` links in one query (no url — a label without a link); `reason` is model data, escaped. `#consequences` holds the `Следствия` block.
+- `/questions/edges` (`question_edges.html`, link `Предложенные связи`): `EDGES_PAGE_SIZE` (50), `id` descending; kinds shown as `влечёт` / `исключает` / `уточняет`; a hidden `page` field keeps the page in the redirect; an unknown edge → 404.
+- Graph (`question_graph.html`, link `Граф связей`): node size — channel count from `question_stats`; no edges → `Связей нет` and one node. `nodes`, `edges` are Python structures, one `var ... = {{ ...|tojson }};` line each;
+  question texts in the `formatter` go through `encodeHTML(String(p.data...))` (guard `test_question_graph_formatter_encodes_database_text`).
 
 ## Drafts (`core/drafts.py`)
 - `create_draft(session, digest, story_key)` — by a button in the admin, never the worker; `purpose=draft`. Input: the story, its positions and up to `MAX_POSTS` (20) posts, quotes only with `quote_ok`.

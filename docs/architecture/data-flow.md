@@ -1,31 +1,41 @@
-# Поток данных
+# Data flow
 
-Цепочка: Telegram → `posts` → извлечение → значения метрик и прогнозы → сводка → черновики → публикация после одобрения.
+Chain: Telegram → `posts` → extraction → metric values and forecasts → digest → drafts → publishing after approval.
 
-| Шаг | Модуль | Кто запускает | Таблицы |
+| Step | Module | Run by | Tables |
 |---|---|---|---|
-| Постановка канала в очередь | `core/collector/channels.py` (`queue_channel`) | админка: `POST /channels`; CLI `core/collector/cli.py` | `channels` |
-| Разбор канала, история, опрос новых | `core/collector/worker_tasks.py` (`run_tick`), Telethon в `core/collector/telegram.py`, запись `core/collector/store.py` (`save_posts`) | шаг воркера (сбор), первым в `tick()` | `channels`, `posts` |
-| Связывание повторов | `core/collector/origins.py` (`link_origins`), зовёт `save_posts` для новых и изменивших текст постов | шаг сбора (внутри `save_posts`, тот же коммит); миграция `0020` — для существующих постов | `posts.origin_post_id` |
-| Быстрый анализ канала (роль, темы, цель) | `core/profile/quick.py` (`quick_analysis_step`) | шаг воркера `channel_quick` | `channels.quick` |
-| Извлечение: итог, утверждения, прогнозы, цифры, события | `core/extraction/step.py` (`extraction_step`), `core/extraction/run.py` (`extract_posts`, `save_results`); повтор (`posts.origin_post_id` задан) получает копию извлечения оригинала без LLM — `core/extraction/reuse.py` (`reuse_extraction`) | шаг воркера `extraction` | `extractions`, `forecasts`, `prompt_snapshots`, `metric_values`, `posts.status` |
-| Привязка прогнозов к вопросам | `core/questions/link.py` (`forecast_link_step`, `build_link_input`, `parse_links`, `apply_links`), кандидаты и выборка — `core/questions/candidates.py`, запись — `core/questions/store.py` | шаг воркера `forecast_link` после `extraction`; до 2 вызовов за тик по 15 прогнозов (поток `daily`, затем история `backfill`); выключен, пока автор не включил `settings.forecast_link_enabled` | `questions`, `forecasts.question_id`, `forecasts.polarity`, `forecasts.link_attempts` |
-| Эталон и прогон по эталону | `core/extraction/gold.py` (`add_from_extraction`, `update_item`, `delete_item`, `score_item`, `score_set`, `run_gold`) | админка: `/gold` (список, правка JSON, удаление), `POST /posts/{post_id}/gold` — кнопка «В эталон» | `gold_items`, `gold_runs` |
-| Пересчёт метрики по истории | `core/metrics/runs.py` (`metric_runs_step`; запуск — `create_run`) | шаг воркера `metric_runs`; заявка — действие в админке | `metric_runs`, `metric_values` |
-| Сводка по сюжетам | `core/digest/schedule.py` (`digest_step`), `core/digest/build.py` (`build_digest`) | шаг воркера `digest` по слотам; вручную — `POST /digests/build` | `digests`, `posts.digest_id`, `stories`, `story_posts` |
-| Тезисы по сюжетам | `core/digest/theses.py` (`theses_step`) | шаг воркера `theses` после `digest`; выключен, пока автор не включил `settings.theses_enabled` | `theses`, `thesis_claims`, `digests.theses_at` |
-| Сюжеты в админке (чтение) | `core/digest/stories.py` (`story_list`, `story_detail`, `thesis_matrix`), `web/routes/stories.py` | админка: `GET /stories` (активные сюжеты по 50, `last_seen_at` убыв.: посты, каналы, стороны по `side_code`), `GET /stories/{id}` (лента по сводкам; матрица «канал × тезис» по сторонам: за / против / пусто, по каждой паре — последняя по `digest_id`, затем `id` позиция, ячейка ведёт на `posts.url`; неизвестный id — 404) | `stories`, `story_posts`, `theses`, `thesis_claims` |
-| Вопросы в админке | `core/questions/stats.py` (`question_rows`, `question_stats`), `core/questions/store.py` (`set_question_outcome`, `link_forecast`, `unlink_forecast`, `merge_questions`), `web/routes/questions.py` | админка: `GET /questions` (вопросы по 50, фильтр `open`/`due`/`resolved`, сортировка по сроку или «самые спорные»: консенсус, разброс, стороны по собственным постам), `GET /questions/{id}` (прогнозы по каналам и дате), `POST /questions/{id}/outcome` (исход вопроса ставит автор), `POST /questions/{id}/merge`, `POST /forecasts/{id}/question` и `.../unlink`, `POST /questions/{id}/hint/accept` и `/hint/reject` (подсказка исхода: принять или отклонить) | `questions`, `forecasts` |
-| Подсказка исхода вопроса | `core/questions/hints.py` (`outcome_hint_step`, `hint_evidence`, `build_hint_input`, `parse_hint`) | шаг воркера `outcome_hint` после `theses`; один вопрос за тик, не больше `settings.outcome_hints_per_day` за 24 ч; выключен, пока автор не включил `settings.outcome_hint_enabled`; исход шаг не ставит | `questions.hint`, `questions.hint_at` |
-| Уведомление автору о сводке | `core/telegram_setup.py` (`notify_target`, `send_via_target`) из `digest_step` | шаг воркера `digest` | `digests.sent_at` |
-| Настройка Telegram — `/dev` | `web/routes/dev.py`, `core/telegram_setup.py`, `core/collector/accounts.py`, `core/bot.py` | админка: раздел «Разработчик» (аккаунты и вход, боты, каналы публикации, чаты уведомлений, маршруты, проверки и тестовые сообщения) | `tg_accounts`, `tg_bots`, `tg_targets`, `settings.notify_routes` |
-| Профиль канала | `core/profile/profile.py` (`profile_step`) | шаг воркера `profile` | `channels.profile` |
-| Черновик поста по сюжету | `core/drafts.py` (`create_draft`) | админка: `POST /digests/{digest_id}/stories/{story_key}/draft` | `drafts` |
-| Одобрение и публикация | `core/drafts.py` (`approve`, `publish`), `core/bot.py` | админка: `POST /drafts/{draft_id}/approve`, `.../publish` | `drafts` |
+| Queue a channel | `core/collector/channels.py` (`queue_channel`) | admin: `POST /channels`; CLI `core/collector/cli.py` | `channels` |
+| Resolve a channel, history, poll new posts | `core/collector/worker_tasks.py` (`run_tick`), Telethon in `core/collector/telegram.py`, writes `core/collector/store.py` (`save_posts`) | worker collection, first in `tick()` | `channels`, `posts` |
+| Link reposts | `core/collector/origins.py` (`link_origins`), called by `save_posts` for new and text-changed posts | collection (inside `save_posts`, same commit); migration `0020` for existing posts | `posts.origin_post_id` |
+| Channel quick analysis (role, topics, purpose) | `core/profile/quick.py` (`quick_analysis_step`) | worker step `channel_quick` | `channels.quick` |
+| Extraction: summary, claims, forecasts, numbers, events | `core/extraction/step.py` (`extraction_step`), `run.py` (`extract_posts`, `save_results`); repost copy without LLM — `reuse.py` | worker step `extraction` | `extractions`, `forecasts`, `prompt_snapshots`, `metric_values`, `posts.status` |
+| Link forecasts to questions | `core/questions/link.py` (`forecast_link_step`), `candidates.py`, writes `store.py` | worker step `forecast_link` after `extraction`; off until `settings.forecast_link_enabled` | `questions`, `forecasts.question_id`, `forecasts.polarity`, `forecasts.link_attempts` |
+| Gold set and gold run | `core/extraction/gold.py` | admin: `/gold`, `POST /posts/{post_id}/gold`; run from the prompt page | `gold_items`, `gold_runs` |
+| Metric backfill | `core/metrics/runs.py` (`metric_runs_step`; run created by `create_run`) | worker step `metric_runs`; the run is an admin action | `metric_runs`, `metric_values` |
+| Digest by stories | `core/digest/schedule.py` (`digest_step`), `core/digest/build.py` (`build_digest`) | worker step `digest` by slots; by hand `POST /digests/build` | `digests`, `posts.digest_id`, `stories`, `story_posts` |
+| Story theses | `core/digest/theses.py` (`theses_step`) | worker step `theses` after `digest`; off until `settings.theses_enabled` | `theses`, `thesis_claims`, `digests.theses_at` |
+| Stories in the admin (read-only) | `core/digest/stories.py` (`story_list`, `story_detail`, `thesis_matrix`), `web/routes/stories.py` | admin: `GET /stories`, `GET /stories/{id}` | `stories`, `story_posts`, `theses`, `thesis_claims` |
+| Questions in the admin | `core/questions/stats.py`, `core/questions/store.py`, `web/routes/questions.py` | admin: `/questions` pages and author actions | `questions`, `forecasts` |
+| Question outcome hint | `core/questions/hints.py` (`outcome_hint_step`) | worker step `outcome_hint` after `theses`; off until `settings.outcome_hint_enabled` | `questions.hint`, `questions.hint_at` |
+| Digest notice to the author | `core/telegram_setup.py` (`notify_target`, `send_via_target`) from `digest_step` | worker step `digest` | `digests.sent_at` |
+| Telegram setup, `/dev` | `web/routes/dev.py`, `core/telegram_setup.py`, `core/collector/accounts.py`, `core/bot.py` | admin: section `Разработчик` | `tg_accounts`, `tg_bots`, `tg_targets`, `settings.notify_routes` |
+| Channel profile | `core/profile/profile.py` (`profile_step`) | worker step `profile` | `channels.profile` |
+| Story draft | `core/drafts.py` (`create_draft`) | admin: `POST /digests/{digest_id}/stories/{story_key}/draft` | `drafts` |
+| Approval and publishing | `core/drafts.py` (`approve`, `publish`), `core/bot.py` | admin: `POST /drafts/{draft_id}/approve`, `.../publish` | `drafts` |
 
-- Все вызовы LLM идут через `core/llm_gateway`; Telegram читается только коллектором. Исключения админки — только по нажатию в `/dev`: вход в аккаунт, который не активный коллектор; Bot API (`getMe`, `getChat` + `getChatMember`, тестовое сообщение); публикация одобренного черновика.
-- Публикация — только из статуса `approved`, действием человека; воркер ничего не публикует.
-- Исход прогноза без вопроса автор ставит в админке (`POST /forecasts/{forecast_id}/outcome`); исход прогноза с вопросом — вопросу (`POST /questions/{question_id}/outcome`), автоматически исход не ставится.
+## Rules
+- All LLM calls go through `core/llm_gateway`; Telegram is read only by the collector.
+- Admin exceptions, only on a button press in `/dev`: login of an account that is not the active collector; Bot API (`getMe`, `getChat` + `getChatMember`, test message); publishing an approved draft.
+- Publishing only from status `approved`, by a person; the worker publishes nothing.
+- A forecast without a question gets its outcome from the author in the admin (`POST /forecasts/{forecast_id}/outcome`); a forecast with a question — via the question (`POST /questions/{question_id}/outcome`). Outcomes are never set automatically.
+- Step details: forecast linking (up to 2 calls of 15 forecasts per tick, `daily` stream first, then `backfill` history), hints (one question per tick, at most `settings.outcome_hints_per_day` in 24 h; the step never sets the outcome),
+  theses, digests — `docs/architecture/digests-forecasts-drafts.md`; tick limits — `docs/architecture/worker-tick.md`.
+
+## Admin pages for stories and questions
+- `GET /stories`: active stories, 50 per page, `last_seen_at` descending; per row posts, channels, sides by `side_code`.
+- `GET /stories/{id}`: feed by digest; the matrix "channel × thesis" grouped by side: for / against / empty; per pair the position with the latest `digest_id`, then `id`, wins; a cell links to `posts.url`; unknown id → 404.
+- `GET /questions`: 50 per page, filter `open`/`due`/`resolved`, sort by deadline or `самые спорные` (consensus, spread, sides by own posts). `GET /questions/{id}`: forecasts by channel and date.
+- Author actions: `POST /questions/{id}/outcome`, `POST /questions/{id}/merge`, `POST /forecasts/{id}/question` and `.../unlink`, `POST /questions/{id}/hint/accept` and `/hint/reject`. Full list and errors: `docs/architecture/digests-forecasts-drafts.md`.
 
 ## Extraction details (`core/extraction/`)
 
@@ -90,3 +100,7 @@ Gold set (`gold.py`):
 - `GoldRun` model: name and id from the last `LLMResult` (`llm` is wrapped to remember them); with no answer at all — `resolve_model` by `model_id` of the `partial` (`trial_llm`) or by route `extraction_trial`.
 - Empty gold set → `ValueError("Эталон пуст")` without a call.
 
+- Pages (`web/routes/gold.py`, the route commits): `/gold` — the gold set, 50 per page, and the latest `RUNS_LIMIT` (50) runs; `/gold/{item_id}` — JSON form (`textarea.wide`) and a note, an edit error → 400 with the entered text; `POST /gold/{item_id}/delete`.
+- `POST /posts/{post_id}/gold` — the `В эталон` button in the `Извлечено` block (`_extraction.html`, which also shows a claim's `origin` and a forecast's condition); a post already in the set → `Пост уже в эталоне`, data unchanged.
+- Gold run from the `extraction` prompt version page: `gold_run` in `web/routes/prompts.py`, partial `_prompt_gold.html`, error answer `_prompt_gold_result.html`; success → `HX-Redirect: /gold` (303 without HTMX).
+  The price `estimate_cost(extraction_trial, gold posts)` is on a `.paid` button with `hx-confirm`; an empty set → a hint instead of the form. Failures (rollback, 400, no `gold_runs` row) — `docs/architecture/llm-gateway.md`.

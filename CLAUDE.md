@@ -37,7 +37,7 @@ No make or Python on host. Tests and lint run in `dev` (repo at `/app`, no rebui
 9. Admin on 127.0.0.1, no auth; mutating requests need an allowed `Origin`, `Host` from a list (`web/security.py`).
 10. No future-stage features; out-of-scope needs → report.
 11. pytest for any logic; Telegram and LLM mocked.
-12. English everywhere except Russian UI, prompts, commits, human docs (READMEs, CHECKLIST, DEPLOY, spec, requests, plans). Russian strings the code compares: verbatim in backticks.
+12. English everywhere except Russian UI, prompts, commits, human docs (full list: `docs/CLAUDE.md`). Russian strings the code compares: verbatim in backticks.
 13. Store UTC, show Asia/Tbilisi.
 
 ## Cross-cutting invariants

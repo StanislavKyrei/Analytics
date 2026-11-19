@@ -19,7 +19,7 @@ Batching, reuse, parsing, quotes, gold set: `docs/architecture/data-flow.md`; pr
 
 ## Traps
 - `ExtractionFailed` does not split: the whole part gets `error`. A batch with its halves counts once in `max_batches`.
-- `_AD_RE` is narrow: «реклама» inside a phrase is not skipped. `core/profile/stats.py` reuses `skip_reason`.
+- `_AD_RE` is narrow: `реклама` inside a phrase is not skipped. `core/profile/stats.py` reuses `skip_reason`.
 - `test_schema_description_hash_unchanged` fails on any schema text edit on purpose: hashes change (topic edits change them too).
 - `quote_ok` is a key in `extractions.data`, not a column. A fuzzy quote also needs equal negations and `numbers_in`.
 - `reused_from` is set after validation: schema models would drop it.

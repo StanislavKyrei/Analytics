@@ -93,12 +93,12 @@
 
 ## Пункт 3. web, mcp, prompts, tests, ops, worker, docs, остальная архитектура, RECIPES
 Результат: вся документация для агентов на английском. | Проверка пункта: test_docs, все тесты, линтер; `grep -rln "[А-Яа-я]" --include=CLAUDE.md .` пуст, кроме дословных строк в обратных кавычках.
-- [ ] 3.1 `web/CLAUDE.md` → `web/CLAUDE.md` (2) + новые `web/routes/CLAUDE.md` (2,2: правила роутов, частичные ответы HTMX, проверка Origin, приём платного действия: оценка цены до нажатия, тест отказа бюджета) + `web/templates/CLAUDE.md` (1,2: части `_*.html`, макросы `_ui.html`, `static/*.min.js` не читать) + `docs/architecture/admin-security.md`. Комментарии `web/routes/dev.py`, `web/routes/llm.py` — путь к новому файлу. Читать: `web/CLAUDE.md`, тема; grep `^def \|@router` в `web/routes/*.py`, `grep -n "macro" web/templates/_ui.html`.
-- [ ] 3.2 `mcp_server/CLAUDE.md` (2) + `prompts/CLAUDE.md` (2) + `docs/architecture/prompts.md`. Файлы промптов не трогать. Читать: три файла; `ls prompts`, grep имён `mcp_server/*.py`, `core/prompts.py`.
-- [ ] 3.3 `tests/CLAUDE.md` (2,8; таблица «модуль → тесты» с английской шапкой, образцы моков сохранить) + `ops/CLAUDE.md` (1) + `docs/CLAUDE.md` (1,2: полный перечень языковой политики из «Общих решений» (корень правило 12 — кратко, ссылкой сюда; бюджет файла можно до 1,6 КБ), страж test_docs без «пересборки образа» — dev-контейнер). Читать: три файла, `tests/test_docs.py`.
-- [ ] 3.4 `worker/CLAUDE.md` (1,2) + темы `data-flow.md`, `statuses.md`, `worker-tick.md` (переходы статусов — дословно по смыслу, таблицей). Читать: четыре файла; grep `_step` в `worker/main.py`, статусы в `core/db/models.py` (grep `STATUSES`).
-- [ ] 3.5 Темы `settings.md` (таблица ключей: ключ, умолчание, кто читает/пишет — ключи дословно), `system-state.md`, `alerts.md`. Читать: три файла; grep `get_setting(` по `core/ web/ worker/` для сверки ключей.
-- [ ] 3.6 `docs/RECIPES.md` на английский — те же 12 чек-листов, все пункты, ссылки на темы `docs/architecture/`. Проверить, что `.claude/*`, `docs/CLAUDE.md` ссылаются на актуальные пути и названия. Читать: `docs/RECIPES.md`, `docs/architecture/README.md`.
+- [x] 3.1 `web/CLAUDE.md` → `web/CLAUDE.md` (2) + новые `web/routes/CLAUDE.md` (2,2: правила роутов, частичные ответы HTMX, проверка Origin, приём платного действия: оценка цены до нажатия, тест отказа бюджета) + `web/templates/CLAUDE.md` (1,2: части `_*.html`, макросы `_ui.html`, `static/*.min.js` не читать) + `docs/architecture/admin-security.md`. Комментарии `web/routes/dev.py`, `web/routes/llm.py` — путь к новому файлу. Читать: `web/CLAUDE.md`, тема; grep `^def \|@router` в `web/routes/*.py`, `grep -n "macro" web/templates/_ui.html`.
+- [x] 3.2 `mcp_server/CLAUDE.md` (2) + `prompts/CLAUDE.md` (2) + `docs/architecture/prompts.md`. Файлы промптов не трогать. Читать: три файла; `ls prompts`, grep имён `mcp_server/*.py`, `core/prompts.py`.
+- [x] 3.3 `tests/CLAUDE.md` (2,8; таблица «модуль → тесты» с английской шапкой, образцы моков сохранить) + `ops/CLAUDE.md` (1) + `docs/CLAUDE.md` (1,2: полный перечень языковой политики из «Общих решений» (корень правило 12 — кратко, ссылкой сюда; бюджет файла можно до 1,6 КБ), страж test_docs без «пересборки образа» — dev-контейнер). Читать: три файла, `tests/test_docs.py`.
+- [x] 3.4 `worker/CLAUDE.md` (1,2) + темы `data-flow.md`, `statuses.md`, `worker-tick.md` (переходы статусов — дословно по смыслу, таблицей). Читать: четыре файла; grep `_step` в `worker/main.py`, статусы в `core/db/models.py` (grep `STATUSES`).
+- [x] 3.5 Темы `settings.md` (таблица ключей: ключ, умолчание, кто читает/пишет — ключи дословно), `system-state.md`, `alerts.md`. Читать: три файла; grep `get_setting(` по `core/ web/ worker/` для сверки ключей.
+- [x] 3.6 `docs/RECIPES.md` на английский — те же 12 чек-листов, все пункты, ссылки на темы `docs/architecture/`. Проверить, что `.claude/*`, `docs/CLAUDE.md` ссылаются на актуальные пути и названия. Читать: `docs/RECIPES.md`, `docs/architecture/README.md`.
   Для всех 3.x: Образец — 1.3; Готово, когда — как в пункте 2.
 
 ## Пункт 4. Страж и сверка покрытия
@@ -116,7 +116,7 @@
 
 | Файл (байт до) | Старый раздел | Решение |
 |---|---|---|
-| `CLAUDE.md` (18951) | 13 разделов | развёрнута ниже (→ 5624) |
+| `CLAUDE.md` (18951) | 13 разделов | развёрнута ниже (→ 5602) |
 | `core/metrics/` (8740) | Шапка; Точки входа; Инварианты; Ловушки; Как проверить; Связи | развёрнута ниже (→ 1815) |
 | `core/llm_gateway/` (14658) | Точки входа; Инварианты; Инварианты registry.py; Допустимый перерасход; Ловушки; Как проверить; Связи | развёрнута ниже (→ 2943) |
 | `core/` (5208) | Модули; Инварианты; Ловушки | развёрнута ниже (→ 1528) |
@@ -126,19 +126,19 @@
 | `core/extraction/` (19542) | Точки входа; Инварианты; Ловушки; Как проверить; Связи | развёрнута ниже (→ 2863) |
 | `core/questions/` (29181) | Точки входа; Инварианты; Ловушки; Как проверить; Связи | развёрнута ниже (→ 2826) |
 | `core/digest/` (16924) | Точки входа; Инварианты; Ловушки; Как проверить; Связи | развёрнута ниже (→ 2262) |
-| `web/` (32934) | Точки входа; Инварианты; Интерфейс; Ловушки; Как проверить; Связи | |
-| `mcp_server/` (9862) | Точки входа; Инварианты; Ловушки; Как проверить; Связи | |
-| `prompts/` (17518) | Точки входа; Инварианты; Ловушки; Как проверить; Связи | |
-| `tests/` (7516) | Точки входа (фикстуры, таблица модуль → тесты); Инварианты (образцы моков); Ловушки; Как проверить; Связи | |
-| `ops/` (2924) | Точки входа; Инварианты; Ловушки; Как проверить | |
-| `worker/` (3019) | Инварианты; Ловушки; Как проверить | |
-| `docs/` (3923) | Точки входа; Инварианты; Ловушки; Как проверить | |
+| `web/` (32934) | Точки входа; Инварианты; Интерфейс; Ловушки; Как проверить; Связи | развёрнута ниже (→ 1957; + новые `web/routes/` 0 → 2185, `web/templates/` 0 → 1198) |
+| `mcp_server/` (9862) | Точки входа; Инварианты; Ловушки; Как проверить; Связи | развёрнута ниже (→ 1928) |
+| `prompts/` (17518) | Точки входа; Инварианты; Ловушки; Как проверить; Связи | развёрнута ниже (→ 1813) |
+| `tests/` (7516) | Точки входа (фикстуры, таблица модуль → тесты); Инварианты (образцы моков); Ловушки; Как проверить; Связи | развёрнута ниже (→ 2865) |
+| `ops/` (2924) | Точки входа; Инварианты; Ловушки; Как проверить | развёрнута ниже (→ 990) |
+| `worker/` (3019) | Инварианты; Ловушки; Как проверить | развёрнута ниже (→ 1218) |
+| `docs/` (3923) | Точки входа; Инварианты; Ловушки; Как проверить | развёрнута ниже (→ 1634) |
 | `docs/ARCHITECTURE.md` (127780) | 13 разделов → 13 файлов `docs/architecture/` (1.1) | развёрнута ниже |
-| `docs/RECIPES.md` (10197) | Рецепты 1–12 | |
+| `docs/RECIPES.md` (10197) | Вступление; Рецепты 1–12 | развёрнута ниже (→ 7460) |
 
 Подзадача разворачивает строку своего файла в отдельную таблицу (раздел → решение; для крупных разделов — по пункту), заменяя эту строку.
 
-### `CLAUDE.md` (18951 → 5624)
+### `CLAUDE.md` (18951 → 5602)
 | Старый раздел / пункт | Решение |
 |---|---|
 | Что это | оставлен → What it is (2 строки); строка «интерфейс, промпты, документация — на русском» → Hard rules 12 |
@@ -165,7 +165,7 @@
 | Жёсткое правило 9 (127.0.0.1, Origin, Host) | оставлен → Hard rules 9; список разрешённых `Origin` — есть в `web/security.py` (`LOCAL_ORIGINS`) и `docs/architecture/admin-security.md` |
 | Жёсткое правило 10 (будущие этапы) | оставлен → Hard rules 10 |
 | Жёсткое правило 11 (тесты, моки) | оставлен → Hard rules 11 |
-| Жёсткое правило 12 (язык) | заменён языковой политикой «Общих решений» → Hard rules 12 (+ дословные русские строки в обратных кавычках) |
+| Жёсткое правило 12 (язык) | заменён языковой политикой «Общих решений» → Hard rules 12 (+ дословные русские строки в обратных кавычках); 3.3: перечень человеческих документов → ссылка «full list: `docs/CLAUDE.md`» (полный перечень — там, Language) |
 | Жёсткое правило 13 (UTC / Asia/Tbilisi) | оставлен → Hard rules 13 |
 | Инвариант: LLM до своих изменений, `llm_usage`, rollback | оставлен → Cross-cutting invariants 1 |
 | Инвариант: кто коммитит | оставлен → Cross-cutting invariants 2 |
@@ -512,22 +512,237 @@
 | Связи: `core/telegram_setup.py` (`notify_target`, `send_via_target`, нет маршрута — без уведомления); `core/drafts.py` | оставлен → See also; маршрут → тема, Digest: schedule and retries |
 | Связи: `docs/architecture/digests-forecasts-drafts.md`, `docs/architecture/worker-tick.md` | оставлен → ссылка на тему в шапке; `worker-tick.md` — убран: шаги и `LLM_STEPS` названы в теме |
 
+### `web/` (32934 → 1957), новые `web/routes/` (→ 2185) и `web/templates/` (→ 1198)
+«routes» = `web/routes/CLAUDE.md`, «templates» = `web/templates/CLAUDE.md`, «security» = `docs/architecture/admin-security.md`, «dfd» = `docs/architecture/digests-forecasts-drafts.md`.
+
+| Старый раздел / пункт | Решение |
+|---|---|
+| Шапка (ссылки на темы statuses, dfd, system-state, settings) | оставлен → строка-ссылка на routes, templates, security; «тема своего модуля» вместо перечня (темы — в root Map) |
+| Точки входа: `app.py`, `lifespan`, `sync_prompts_at_startup`, ошибка не останавливает | оставлен → Entry points |
+| Точки входа: `security.py` (`allowed_origins`, `allowed_hosts`, порядок middleware) | перенесён → security, Host, Origin, headers; имена функций — есть в grep |
+| Точки входа: `templating.py` (фильтры, глобалы, `MENU_GROUPS`, `STATUS_TONES`, `nav_counts`, `budget_meter`, `budget_banner`, `worker_banner`) | оставлен → Entry points («the only `templates`»), Traps (баннеры); перечень фильтров и глобалов — есть в grep `web/templating.py`; `STATUS_TONES` → templates |
+| Точки входа: `deps.py` (`*Dep`, что подменяют, `token=` в `publish`, Telethon при первом вызове) | оставлен → Entry points, Tests; функции модулей `core.bot`/`core.collector.telegram` — есть в grep `web/deps.py` |
+| Точки входа: `pages`, `/health`, заглушки | оставлен → routes, Traps (`IMPLEMENTED`); прочее — есть в grep `@router` |
+| Точки входа: `stories` (`/stories`, `/stories/{story_id}`, 404, тонкий роут) | убран: есть в dfd, Digest: persistent stories (`story_list`, `story_detail`, `thesis_matrix`); `page` — routes, Contracts; тонкий роут — routes, заголовок |
+| Точки входа: `questions` — список (колонки, `status`, `sort`, 400, `question_rows`) | убран: есть в dfd, Questions: stats и Questions: pages and author actions (колонки — есть в шаблоне `questions.html`) |
+| Точки входа: страница вопроса (`{question_id:int}`, литеральные пути выше) | оставлен → routes, Traps; полностью → dfd, Questions: pages (Page details) |
+| Точки входа: формы исхода, слияния, перепривязки, ошибки 400/404, `HX-Redirect`/303, слитый вопрос | убран: есть в dfd, Questions: pages and author actions; общие правила 400/404/HTMX → routes, Contracts |
+| Точки входа: «Подсказка исхода» (`#outcome-hint`, `hint_state`, ссылки постов одним запросом, `reason` экранируется, accept/reject, бейдж) | перенесён → dfd, Questions: pages (Page details); accept/reject и бейдж уже были там |
+| Точки входа: «Следствия» (`#consequences`, `Применить`, `Аннулировать`, пересчёт, 400) | перенесён → dfd, Questions: pages (`#consequences` добавлен; остальное уже было) |
+| Точки входа: `/questions/edges` (`EDGES_PAGE_SIZE`, порядок, подписи видов, скрытое `page`, 404, ручное ребро) | перенесён → dfd, Questions: pages (Page details); confirm/reject и ручное ребро уже были |
+| Точки входа: граф (`question_graph.html`, `Граф связей`, `neighborhood`, размер узла, `dashed`, `Связей нет`, `tojson`, `encodeHTML`, страж) | перенесён → dfd, Questions: pages (Page details); правило `encodeHTML`/`tojson` → templates, Contracts |
+| Точки входа: `llm` (`/llm`, `registry.py`) | перенесён → `docs/architecture/llm-gateway.md`, Admin page `/llm` |
+| Точки входа: `gold` (`/gold`, `RUNS_LIMIT`, форма JSON, 400, удаление, `В эталон`, `Пост уже в эталоне`) | перенесён → `docs/architecture/data-flow.md`, Extraction details (Gold set, Pages) |
+| Точки входа: `base.html`, `_*.html` — части HTMX; `web/static/` (`htmx.min.js`, `echarts.min.js`, `style.css`, `app.js`: меню, копирование, `gaChart`, вкладки, `defer`) | оставлен → templates (заголовок, Contracts: `app.js`, `DOMContentLoaded`); состав `app.js` — есть в grep `web/static/app.js` |
+| Инв.: только `web.templating.templates` | оставлен → templates, Contracts |
+| Инв.: миграции и `mcp_reader` — команда `web` в compose, не `app.py` | оставлен → Invariants |
+| Инв.: платное действие синхронно, `def`, только `LlmDep`; `estimate_cost`, `hx-confirm` | оставлен → routes, Contracts 1–2 |
+| Инв.: LLM до изменений; `BudgetExceeded`/`PeakHoursDeferred`/`LLMError` → rollback + 400; `base.html` подменяет 2xx/3xx и 400 | оставлен → routes, Contracts 2, 4; «LLM до изменений» — повтор root Cross-cutting invariants 1 |
+| Инв.: админка не ходит в Telegram, исключения `/dev`, публикация, `Добавить канал` → `new` | оставлен → Invariants; «аккаунт-коллектор ничего не отправляет» — повтор root Hard rules 5; `default_publish_target`, `tg_targets` → `tg_bots` — есть в dfd, Publishing |
+| Инв.: `/dev` — секреты не в шаблонах, `SecretUnreadable`, «Показаны первые 50» | перенесён → security, Secrets on pages; 50 строк и подпись → `docs/architecture/telegram.md`, Admin page `/dev`; «секрет не в шаблоне» — routes, Contracts 6 и root Cross-cutting invariants 5 |
+| Инв.: `/llm` — состояния ключа, `type="password"` без `value`, HTMX-часть/303/400, `LLMSetupError`/`IntegrityError` | перенесён → security, Secrets on pages (литералы `задан`, `нет`, `не читается — введите заново`, `из окружения` сверены с `_llm_providers.html`); ответы и цели HTMX → `docs/architecture/llm-gateway.md`, Admin page `/llm` |
+| Инв.: `/llm` — новый путь меню в `IMPLEMENTED`; тест 400 коммитит подготовку | оставлен → routes, Traps 1, Tests |
+| Инв.: выбор модели в пробных прогонах (`model_choices`, `model_id`, `trial_llm`, `Модель:`, оценка по назначенной) | оставлен → routes, Contracts 3; `resolve_model` и `partial` — есть в `docs/architecture/llm-gateway.md`, Trial runs |
+| Инв.: «Прогон по эталону» (`gold_run`, части, `HX-Redirect: /gold`, отказы, цена на `.paid`, пустой эталон) | перенесён → `docs/architecture/data-flow.md`, Gold set (Pages); отказы — уже в `llm-gateway.md`, Trial runs |
+| Инв.: поля P10/P11 на странице сводки (`Первым написал`, `Переслали`, `Ждут следующей сводки`, `Сходятся стороны`, `Сюжет целиком`), бейджи `удалён`/`изменён`, блок `Извлечено` | перенесён → dfd, Digest: build and cleaning (литералы сверены grep по `web/`, `tests/`); `Извлечено` → data-flow, Pages; «P10/P11» убрано: история |
+| Инв.: `/settings` (`SECTIONS`, `sides`, `steps`, `topics`, цены на `/llm`, `parse_prices` и др. не удалять, колонка модели) | перенесён → `docs/architecture/settings.md`, новый английский раздел Admin page `/settings` (остальной файл — русский до 3.5); «не удалять парсеры» → routes, Traps 3 |
+| Инв.: по 50 строк, `page` — `Query(ge=1, le=10_000)`, 422 | оставлен → routes, Contracts 5 |
+| Инв.: JS только локальный, `*.min.js` не читать | оставлен → templates, Contracts 3 |
+| Инв.: `app.js` — удобства, без запросов; класс `js` на `<html>` | оставлен → templates, Contracts 3; класс `js` — убран: есть в grep `app.js`/`style.css` |
+| Инв.: время `local_dt`, деньги `usd` | оставлен → Invariants (root Hard rules 13) |
+| Инв.: авторизации нет; `Origin`, `Sec-Fetch-Site`, `Host`, заголовки, `ADMIN_URL`, CSRF не нужен | перенесён → security, Host, Origin, headers; routes, Contracts 6 — ссылка |
+| Интерфейс: токены `:root`, тёмная тема | убран: перечень — есть в `web/static/style.css` («1. Tokens»); правило «только переменные, без `style="`» → templates, Contracts 2 |
+| Интерфейс: размер графика `.chart`/`data-height`, полоса бюджета SVG | убран: есть в комментариях `style.css` («Chart container», «Budget bar»); правило без `style="` — templates |
+| Интерфейс: компоненты CSS (кнопки, `.primary` одна, `.paid` + `span.price`, блоки, статусы, раскладки) | убран: перечень — есть в комментариях разделов `style.css`; `.paid` с ценой → routes, Contracts 2 |
+| Интерфейс: макросы `_ui.html`, импорт в каждой части, только глобалы и фильтры | оставлен → templates, Contracts 1; сигнатуры — есть в `grep -n macro web/templates/_ui.html` |
+| Интерфейс: глобалы, `STATUS_TONES`, `test_every_status_has_a_tone` | оставлен → templates, Contracts 2 (`STATUS_TONES`); имя стража — есть в `tests/test_web_ui.py` |
+| Интерфейс: `app.js` (`gaChart`, `DOMContentLoaded`, `defer`), всё работает без JS | оставлен → templates, Contracts 3 |
+| Ловушка: разметка для тестов (счётчиковые классы, голые `<tr>`/`<td>`, `section#sec-…`, ссылки `/digests/`, `hx-confirm` на `/dev`, цены, кнопка `Добавить`, id целей HTMX, `status_label` в `draft.html`) | оставлен → templates, Traps; список id целей HTMX — убран: тесты ловят переименование, id видны grep `hx-target` |
+| Ловушка: цвет в `option` строкой `"var(--accent)"`, `resolveVars` | оставлен → templates, Contracts 4; `resolveVars` — есть в grep `app.js` |
+| Ловушка: `formatter` через `encodeHTML`, данные через `tojson`, страж `test_chart_tooltip_formatters_encode_database_text` | оставлен → templates, Contracts 4; страж — есть в `tests/test_metric_aggregate.py`, графа — в dfd |
+| Ловушка: `account_views` отдаёт подпись | оставлен → routes, Traps 5; полностью → `docs/architecture/telegram.md`, Admin page `/dev` |
+| Ловушка: порт `127.0.0.1:8000:8000`, `0.0.0.0` внутри | перенесён → security, Listen address |
+| Ловушка: `_roles` минуя `get_setting` | оставлен → routes, Traps 4 (и уже в `docs/architecture/settings.md`) |
+| Ловушка: баннеры ходят в базу и глотают ошибки, `session_factory` в тестах | оставлен → Traps, Tests |
+| Ловушка: `HX-Redirect` / 303 по `HX-Request` | оставлен → routes, Contracts 4 |
+| Ловушка: блок «Связность прогнозов» на странице канала | убран: есть в dfd, Questions: graph (Author consistency, `Противоречий не найдено`) |
+| Ловушка: `/forecasts` калибровка, `Навык`, `#channel-rating` | перенесён → dfd, Forecasts: rating and calibration (Pages) |
+| Ловушка: большие файлы `channels.py`, `metrics.py`, `prompts.py` | убран: повтор root Workflow 4 |
+| Как проверить: файлы тестов, `test_web_security.py`, `test_web_ui.py` (что в нём), дымовой тест новой страницы | оставлен → Tests, routes Tests, templates; `test_web_security.py` → security, Tests; содержимое `test_web_ui.py` — есть в grep `def test_` (стражи `.table-wrap` и «←» ловит тест) |
+| Как проверить: `TestClient`, `dependency_overrides` | оставлен → Tests (на него ссылается `tests/CLAUDE.md`) |
+| Как проверить: тест отказа бюджета для платного роута | оставлен → routes, Tests (и root Cross-cutting invariants 7) |
+| Связи | убран: имена функций `core` — есть в grep импортов `web/routes/*.py`; темы модулей — root Map |
+
+Пути: комментарий `web/routes/llm.py` → `docs/architecture/admin-security.md` (правило о ключе переехало); `web/routes/dev.py` не менялся: его ссылка относится к правилу о Telegram по нажатию, оно осталось в `web/CLAUDE.md`. `docs/RECIPES.md` рецепт 4 (строка «Пробный прогон») → `web/routes/CLAUDE.md`.
+
+### `mcp_server/` (9862 → 1928)
+«sec» = `docs/architecture/admin-security.md` (новые разделы MCP server: read-only role, MCP tools, MCP tests).
+
+| Старый раздел / пункт | Решение |
+|---|---|
+| Шапка (роль и пароль — корень «Команды»; запись запрещена) | оставлен → заголовок, строка-ссылка на sec; ссылка на корень убрана: корень больше не объясняет роль — правила перенесены в sec |
+| Точки входа: `server.py` (13 инструментов, `TOOL_NAMES`, своя сессия на вызов) | оставлен → Entry points; перечень инструментов — есть в `TOOL_NAMES` |
+| Точки входа: `queries.py` (JSON, `app_tz`, `clip`/`TEXT_LIMIT`, `limit` 20/100) | оставлен → Entry points; перенесён → sec, MCP tools |
+| Точки входа: `db_role.py` (запуск командой `web`, `\|\| true`, идемпотентен) | оставлен → Entry points; перенесён → sec, read-only role |
+| Точки входа: `__main__.py`, `.mcp.json`, профиль `tools` | перенесён → sec, read-only role |
+| Точки входа: окружение `mcp`, `MCP_DB_PASSWORD` обязателен, `NO_PASSWORD_MESSAGE`, код 1 | перенесён → sec, read-only role |
+| Инв.: только чтение — роль, `READER_TABLES`, не `core.db.session`, `reader_url` | оставлен → Invariants 1–2; список таблиц и `reader_url` → sec |
+| Инв.: остальное закрыто, `REVOKE`/`GRANT`, нет default privileges, новая таблица → `READER_TABLES` + перезапуск `web` | оставлен → Invariants 1 (кратко); полностью → sec, read-only role |
+| Инв.: тексты — непроверенные данные, `INSTRUCTIONS`, тест | оставлен → Invariants 5; тест → sec |
+| Инв.: пароль (`MCP_DB_PASSWORD`, HMAC, `ValueError`, только имя класса) | оставлен → Invariants 8; подробности → sec |
+| Инв.: новый запрос — функция + обёртка + тест; без записи | оставлен → Invariants 3 |
+| Инв.: `queries.py` без `mcp`/`web`; тест `test_server_does_not_import_owner_session` | оставлен → Invariants 2 |
+| Инв.: stdout — JSON-RPC, `setup_logging`, `httpx`/`httpcore` WARNING, тесты | оставлен → Invariants 4; тесты и причина (токен в URL) → sec |
+| Инв.: ошибки `LookupError`/`ValueError` по-русски | оставлен → Invariants 6 |
+| Инв.: метрики текущей версии, прогнозы, агрегаты из `core/metrics/aggregate.py` | оставлен → Invariants 7 (кратко); полностью → sec, MCP tools |
+| Инв.: сюжеты и вопросы — чистые функции `core`; семантика `list_stories`, `get_story`, `list_questions`, `get_question` | оставлен → Invariants 7 (кратко); полностью → sec, MCP tools |
+| Инв.: канал id/username, период в `app_tz` | перенесён → sec, MCP tools |
+| Ловушка: новый инструмент — `TOOL_NAMES`, русский docstring, число в тесте | оставлен → Traps 1 |
+| Ловушка: `mcp` зависит только от `db`, сбой `db_role` всплывает здесь | перенесён → sec, read-only role |
+| Ловушка: пароль роли обновляется при старте `web` | перенесён → sec, read-only role |
+| Ловушка: код в образе, `--profile tools build mcp`, `-T` | оставлен → Traps 3 |
+| Ловушка: ключи ответов читает Claude | оставлен → Traps 2 |
+| Как проверить: три файла тестов, что в каждом | оставлен → Tests; содержимое → sec, MCP tests; «команды — в корне» убран: повтор root Commands |
+| Как проверить: тест нового запроса на `db`, пусто и «не найдено» | оставлен → Tests |
+| Связи | убран: имена функций `core` — в sec, MCP tools и grep импортов `mcp_server/queries.py`; поля `core/config.py` — есть в grep; права на новые таблицы — `core/db/CLAUDE.md` уже ссылается на `READER_TABLES` |
+
+Оглавление `docs/architecture/README.md`: строка admin-security дополнена «read-only MCP server»; заголовок темы → «Admin and MCP protection».
+
+### `prompts/` (17518 → 1813)
+«topic» = `docs/architecture/prompts.md` (новые разделы Text, request and answer; Files by kind).
+
+| Старый раздел / пункт | Решение |
+|---|---|
+| Шапка; «читай только старшую версию» | оставлен → заголовок и строки 3–4 |
+| Точки входа: имя файла, `_FILE_RE`, `_IGNORED_FILES`, пропуск с предупреждением | оставлен → Entry points; подробности → topic, Versions |
+| Точки входа: загрузка при старте, `COPY . .`, `docker compose up -d --build` | оставлен → Entry points, Tests («rebuild»); полностью → topic, Versions |
+| Точки входа: список kind, кто зовёт, какие версии есть, `_v2` = копия + правило данных, активация на рабочей и чистой базе | перенесён → topic, Files by kind; список версий — есть в `ls prompts` |
+| Точки входа: `extraction_v3`, `digest_v3`, `digest_v4`, `theses_v1`, `forecast_link_v1`, `forecast_link_v2`, `outcome_hint_v1` (вход, ответ, правила, проверки кодом, тесты примеров, выключенные шаги) | перенесён → topic, Files by kind (полностью; литералы разделов `Что в запросе`, `Происхождение (origin)`, `Условие прогноза`, `Связи нового вопроса`, `Пример (формат` — дословно) |
+| Точки входа: `active_prompt` — в LLM идёт база, не файл | оставлен → Entry points |
+| Инв.: файлы — стартовые тексты, не перезаписываются; после первого запуска правда — база | оставлен → Invariants 1; «старые не удаляются» — root Hard rules 7 |
+| Инв.: правка файла бессмысленна; новая редакция — новый файл или `create_version` | оставлен → Invariants 1 |
+| Инв.: новый файл не включается сам, `activate` | оставлен → Invariants 2; правило автоактивации → topic, Versions |
+| Инв.: слово «JSON», ссылка на «Ловушки» шлюза, «Верни только JSON» в `_v1` | оставлен → Invariants 3 (ссылка исправлена: `core/llm_gateway/CLAUDE.md`, Traps); `_v1` → topic, Files by kind |
+| Инв.: плейсхолдеров нет, `system` как есть, `user` отдельно | оставлен → Invariants 4; полностью → topic, Text, request and answer |
+| Инв.: тексты на русском, цитаты не переводятся | перенесён → topic, Text, request and answer |
+| Ловушка: ключи формата разбирает код (какой модуль какой ключ) | оставлен → Invariants 5; модули → topic, Text, request and answer |
+| Ловушка: формат запроса по kind, `USER_INSTRUCTION`, экранирование, `_v2` описывают формат явно, менять поля — с новой версией | оставлен → Invariants 6; полностью → topic, Text, request and answer |
+| Ловушка: префикс `extraction`/`metric_only`, хеш, кэш провайдера | оставлен → Traps 1; полностью → topic, Text, request and answer; ссылка `core/extraction/CLAUDE.md` → `docs/architecture/data-flow.md` (там кэш) |
+| Ловушка: длинный пример в `extraction_v1.md` | оставлен → Traps 1 («do not inflate examples»); полностью → topic |
+| Ловушка: `README.md` — для людей | оставлен → Entry points |
+| Как проверить: файлы тестов | оставлен → Tests; «команды — в корне» убран: повтор root Commands |
+| Как проверить: пример `extraction_v3` одной строкой | оставлен → Traps 2; полностью → topic, Files by kind |
+| Как проверить: новый файл → пересборка, `/prompts`, пробный прогон платный | оставлен → Tests |
+| Как проверить: `grep -c JSON` | оставлен → Invariants 3 |
+| Связи | убран: модели `Prompt`, `PromptSnapshot` — есть в topic (таблицы `prompts`, `prompt_snapshots`); модули сборки и разбора — topic; роуты `activate`, `create_version` — topic, Versions |
+
+### `tests/` (7516 → 2865)
+| Старый раздел / пункт | Решение |
+|---|---|
+| Шапка: много тестов, `grep -n "def test_"`, диапазон; свой модуль по ходу, весь набор в конце | убран: повтор root Workflow 4 (>400 строк → grep) и root Commands (тесты модуля, весь набор) |
+| Точки входа: `conftest.py` — `migrated_db_url` (session, `alembic upgrade head`, проверяет миграции), `db` (`create_savepoint`, `commit()` закрывает savepoint, откат) | оставлен → Entry points; «заодно проверяет миграции» убран: следует из `alembic upgrade head` на каждом прогоне |
+| Точки входа: `dbutil.py` — `temp_database()`, `alembic_config(url)`; зачем реальный PostgreSQL | оставлен → Entry points; «JSONB, tsvector, изоляция» убран: заголовок «real PostgreSQL» + Invariants (рабочая база не трогается) |
+| Таблица «модуль → тесты» | оставлен → таблица `Module \| Tests` (английская шапка; все шаблоны и имена файлов сохранены, строки слиты: llm_gateway+extraction, пакеты `core/` metrics/digest/profile/questions, `core/*.py`, web+mcp+docs); пояснения у `worker/` сжаты («digest-side steps»: сводка, тезисы, `forecast_link`, `outcome_hint` — есть в `docs/architecture/worker-tick.md`); описание стража → `docs/CLAUDE.md`, Guard. `tests/test_docs.py` не менялся: читает строки `\| ` без привязки к шапке |
+| Инв.: схема из миграций, не `create_all` | оставлен → Invariants |
+| Инв.: только моки, сети нет (правило 11) | оставлен → Invariants («No network»); моки — root Hard rules 11 |
+| Инв.: образцы LLM SDK, `FakeLLM`, Telethon, Bot API, `FakeSender` | оставлен → Mock samples (все тесты-образцы и имена фейков) |
+| Инв.: `/dev` — `FakeBotApi`, `FakeTgLogin`, `calls`, `assert_no_secrets` | оставлен → Mock samples (имена фейков, `calls`, `assert_no_secrets`); перечни методов и исключений фейков убраны: есть в `tests/test_web_dev.py` (grep `class FakeBotApi`, `class FakeTgLogin`) |
+| Инв.: тест не меняет рабочую базу | оставлен → Invariants |
+| Ловушка: своя сессия, `lambda: nullcontext(db)` | оставлен → Traps; второй пример `tests/test_llm_ping.py` убран: одного образца достаточно |
+| Ловушка: нет общей фикстуры веб-клиента | оставлен → Traps (сжато; состав `client` — копировать из соседнего файла) |
+| Ловушка: тесты миграций на `temp_database()` | оставлен → Traps |
+| Ловушка: роли PostgreSQL на весь кластер, `reader_role` | оставлен → Traps |
+| Ловушка: нужен `db` и `DATABASE_URL`, запускать в контейнере `web` | убран: повтор root Commands (тесты — в `dev`); «в `web`» устарело |
+| Как проверить | убран: повтор root Commands |
+| Связи: `core/db/CLAUDE.md` | убран: `core/db/CLAUDE.md` сам ссылается на фикстуры `tests/CLAUDE.md` |
+| Связи: `core/llm_gateway/CLAUDE.md`, `web/CLAUDE.md` (зависимости для `dependency_overrides`) | оставлен → See also (`web/CLAUDE.md` перечисляет `get_llm`, `get_sender`, `get_bot_api`, `get_tg_login`, `get_session` — сверено grep; они в `web/deps.py`) |
+
+### `ops/` (2924 → 990)
+| Старый раздел / пункт | Решение |
+|---|---|
+| Шапка: `docs/DEPLOY.md` разделы 5, 8, 9 | оставлен → строка 3 |
+| Точки входа: три скрипта и их шаги | оставлен → Entry points (сжато) |
+| Инв.: bash, `set -euo pipefail`, `.env` не читают, пароль базы у контейнера `db` | оставлен → Invariants 1; перечень переменных (`HC_BACKUP_URL`, `HC_RESTORE_URL`, `BACKUP_REMOTE`, `KEEP_*_DAYS`, `HEALTH_URL`) → «as in the script header»: есть в шапке-комментарии каждого скрипта и `docs/DEPLOY.md` |
+| Инв.: сообщения по-русски с префиксом; `HC_*` с токеном не печатать, `curl -fsS -o /dev/null` | оставлен → Invariants 2 |
+| Инв.: сбой → `/fail`, ненулевой код; `deploy.sh` без бэкапа не идёт | оставлен → Invariants 3 |
+| Ловушка: не запускать на рабочем ПК без автора | оставлен → Traps |
+| Ловушка: `backups/` вне git, не читать | убран: повтор root Hard rules 2 |
+| Ловушка: `MSYS_NO_PATHCONV=1` | оставлен → Invariants 4 |
+| Ловушка: сменили переменную/шаг/код → `docs/DEPLOY.md` | оставлен → Invariants 5; «по нему настроен cron» — строка 3 |
+| Как проверить: pytest не покрывает; `bash -n` в `web` после пересборки | оставлен → Tests: `bash -n` в `dev` без пересборки (проверено: три скрипта `ok`) |
+| Как проверить: настоящий прогон — автор по `docs/DEPLOY.md` | оставлен → Tests |
+
+### `worker/` (3019 → 1218)
+| Старый раздел / пункт | Решение |
+|---|---|
+| Шапка: ссылка на тему, «здесь — правила правки» | оставлен → строка 3 (ссылка); «правила правки» убран: назначение любого CLAUDE.md (`docs/CLAUDE.md`, Invariants 5) |
+| Инв.: `tick()` не бросает, каждый блок в своём `try` | оставлен → Invariants 1; «следующий тик как обычно» — тема, Startup and loop; повтор root Cross-cutting invariants 6 |
+| Инв.: порядок тика; уведомления и пинг — по только что записанному статусу | оставлен → Invariants 2 |
+| Инв.: шаг LLM в своей сессии и `try`; `LLMAuthError` пропускает остальные | оставлен → Invariants 3 |
+| Инв.: неготовая модель — пропуск до вызова, `_skipped_steps`, предупреждение раз за процесс | оставлен → Invariants 3 (`STEP_ROUTES`); `_skipped_steps` — есть в grep; подробности → тема, `run_llm_steps` |
+| Инв.: `touch_heartbeat` — когда; healthcheck контейнера | оставлен → Invariants 4 |
+| Инв.: `httpx`/`httpcore` WARNING; URL монитора — секрет, в лог только класс | оставлен → Invariants 5 |
+| Инв.: `SessionLocal` внутри `tick`/`main`, импорт не создаёт движок | оставлен → Invariants 6 («не создаёт движок» — следствие, сжато) |
+| Ловушка: новый шаг LLM — рецепт 4 | оставлен → Traps 1 |
+| Ловушка: `--once` ходит в Telegram и платит LLM | оставлен → Traps 2 |
+| Ловушка: код в образе, пересборка | оставлен → Traps 3 (команда — root Commands) |
+| Как проверить: файлы тестов | оставлен → Tests: ссылка на строку `worker/` таблицы `tests/CLAUDE.md` (там те же файлы) + `test_extraction_step.py` (в строке таблицы его нет) |
+| Как проверить: логи `docker compose logs worker` | убран: повтор root Commands (логи) |
+
+### `docs/` (3923 → 1634)
+| Старый раздел / пункт | Решение |
+|---|---|
+| Точки входа: `docs/architecture/`, оглавление, только нужная тема; RECIPES | оставлен → Entry points 1 |
+| Точки входа: CHECKLIST, DEPLOY — для людей | оставлен → Entry points 2 |
+| Точки входа: requests, spec, `STATUS.md` и планы | оставлен → Entry points 3 |
+| (новое) Языковая политика «Общих решений» | добавлен → Language (полный перечень + дословные русские строки, grep перед правкой); root Hard rules 12 ссылается сюда |
+| Инв.: порядок истины, противоречие → стоп | оставлен → Invariants 1 |
+| Инв.: документация — часть задачи | убран: повтор root Workflow 3 |
+| Инв.: жизненный цикл задания | оставлен → Invariants 2 |
+| Инв.: текущее состояние, удалённое — только со следом в базе/окружении | оставлен → Invariants 3 |
+| Инв.: тексты на русском; имена из кода в обратных кавычках; пути от корня | «на русском» → заменён Language; остальное оставлен → Invariants 4 |
+| Инв.: устаревающие числа не пишутся, константы — рядом с именем | оставлен → Invariants 4 |
+| Ловушка: что проверяет `tests/test_docs.py` (пути, шаблоны, миграции, таблица тестов, оглавление) | оставлен → Guard (+ `Latest migration` в `core/db/migrations/CLAUDE.md`, CLAUDE.md в каждой папке — сверено с тестом); «добавил тему — поправь оглавление» → «contents links» |
+| Ловушка: тест читает документы из образа, нужна пересборка | заменён → Guard: «runs in `dev`, no rebuild» (репозиторий примонтирован) |
+| Ловушка: постановки — снимок замысла, не переписываются | оставлен → Invariants 3 |
+| Ловушка: тема и CLAUDE.md не дублируют | оставлен → Invariants 5 |
+| Как проверить: команда в `web` после пересборки | убран: команда — root Commands (`dev`); «no rebuild» → Guard |
+
 ### `docs/ARCHITECTURE.md` (127780)
 1.1 — разрезание дословно (`## X` → `# X`, −1 байт на файл); столбец «Перевод» заполняет подзадача, переводящая тему.
 
 | Старый раздел (байт) | 1.1 | Перевод |
 |---|---|---|
-| Вступление (947) | перенесён → `docs/architecture/README.md`; заголовок английский, строка с `grep … docs/ARCHITECTURE.md` → «оглавление ниже», + `## Contents` | |
-| Поток данных (7747) | перенесён → `docs/architecture/data-flow.md` | |
-| Статусы каналов и постов (6580) | перенесён → `docs/architecture/statuses.md` | |
-| Тик воркера (9080) | перенесён → `docs/architecture/worker-tick.md` | |
+| Вступление (947) | перенесён → `docs/architecture/README.md`; заголовок английский, строка с `grep … docs/ARCHITECTURE.md` → «оглавление ниже», + `## Contents` | 3.6: переведён (2320 → 2078); «корневой `CLAUDE.md`, «Где что читать»» → root `CLAUDE.md` Map and Workflow; строки оглавления `data-flow.md`, `settings.md`, `migrations.md` дополнены по новым разделам тем (Extraction details/страницы, `/settings`, индексы и ключи) |
+| Поток данных (7747) | перенесён → `docs/architecture/data-flow.md` | 3.4: русская часть переведена и слита с английскими разделами 2.4/3.1 (файл 18528 → 16335); порядок: таблица шагов → Rules → Admin pages for stories and questions → Extraction details (без изменений). Таблица: перечни функций в ячейках (`build_link_input`, `parse_links`, `apply_links`, функции `gold.py`, `stats.py`, `store.py`) убраны: есть в grep; длинные ячейки страниц сюжетов и вопросов → раздел Admin pages (порядок `last_seen_at` убыв., матрица, 404, фильтры `open`/`due`/`resolved`, `самые спорные`), полный список действий — `docs/architecture/digests-forecasts-drafts.md`; лимиты `forecast_link`/`outcome_hint` → Rules (+ ссылка на тему тика); подробности эталона (кнопка `В эталон`) — уже в Extraction details. Русские литералы `Разработчик`, `самые спорные` сверены grep |
+| Статусы каналов и постов (6580) | перенесён → `docs/architecture/statuses.md` | 3.4: переведён (→ 4442); обе таблицы переходов сохранены построчно, значения статусов дословно (сверены с `CHANNEL_STATUSES`/`POST_STATUSES`), имена функций сверены grep; `Быстрый анализ` — литерал. Длинная ячейка `done` → `new` разбита: подробности версии текста — пункт под таблицей; + ссылка на `docs/architecture/telegram.md` (курсоры, условный `UPDATE`). Абзац о копии извлечения у повтора: условия выбора оставлены, состав копии — убран: повтор `docs/architecture/data-flow.md`, Reposts; «оригинал `skipped`/`error` — обычным путём» уточнено по коду `reuse.py`: «оригинал без текущего извлечения». Абзац о цитатах: правило «без `quote_ok` — ни в прогнозы, ни в сводку, ни в черновик» оставлено, пороги и отрицания — убраны: повтор data-flow, Quotes |
+| Тик воркера (9080) | перенесён → `docs/architecture/worker-tick.md` | 3.4: переведён (→ 6114), разбит на Startup and loop, Order, Heartbeat and container health, Limits per tick, `run_llm_steps`, `record_status`; длинные пункты разбиты (строки ≤ 300). Пункт 1 (сбор): порядок, коды без подключения, смена аккаунта со следующего тика, пачка истории у только что разобранных, FloodWait — оставлены; подробности повторного обхода (`recheck_window_days`, `fetch_by_ids`, `deleted_at`, `last_recheck_at` у дочитавшего канала), `not_authorized` от сервера → `error`, `last_check_at`/`me`, сон `seconds + 5 с` и 2 повтора — убраны: повтор `docs/architecture/telegram.md` (Collector client, Collection tick). «правило 5» → root Hard rules 5; «раздел «Шлюз LLM»» / «Состояние системы» / «Telegram: аккаунты…» → пути тем. Добавлено по коду: `configure_logging` и `warn_if_fallback_key` при старте, `HEALTHCHECK_TIMEOUT` |
 | Шлюз LLM (17321) | перенесён → `docs/architecture/llm-gateway.md` | 1.4: переведён целиком (→ 17291), разбит на Model choice, Trial runs and model comparison, `call_llm`, Output limit, Budget, Acceptable overspend, Recording and commit, Purposes, Exceptions (+ Reactions by caller), Registry, Cost estimate and statistics; таблица исключений разделена на «исключение → когда → `llm_usage`» и «исключение × вызывающий → реакция» (строки ≤ 300); «больше не читает» → «ключи остаются в `settings`, шлюз их не читает»; «`BASE_PURPOSE` и `fallback_cost` не менялись» → текущее состояние (нет записи, `FALLBACK_COST_EXTRACTION`); «см. «Тик воркера»» → `docs/architecture/worker-tick.md`; добавлены подробности из `core/llm_gateway/` (см. его таблицу); в `docs/CHECKLIST.md` имя раздела рядом с путём «Допустимый перерасход» → «Acceptable overspend» |
-| Промпты и снимки (4443) | перенесён → `docs/architecture/prompts.md` | |
+| Промпты и снимки (4443) | перенесён → `docs/architecture/prompts.md` | 3.2: переведён целиком (→ 11539), разбит на Versions, Snapshot and hash, Text, request and answer, Files by kind; длинный пункт о `build_prefix` разбит (строки ≤ 300); `worker/main.py` тоже зовёт `sync_prompts_at_startup` (сверено grep); добавлены подробности из `prompts/` (см. его таблицу) |
 | Метрики и версии (5854) | перенесён → `docs/architecture/metrics.md` | 1.3: переведён целиком (→ 6189), разбит на Versions, Scope, Where values come from, Backfill runs, Aggregates; ссылка «раздел «Шлюз LLM»» → `docs/architecture/llm-gateway.md`; добавлены подробности из `core/metrics/` (см. его таблицу) |
-| Настройки (таблица settings) (11695) | перенесён → `docs/architecture/settings.md` | |
+| Настройки (таблица settings) (11695) | перенесён → `docs/architecture/settings.md` | 3.5: переведён и слит с английским разделом Admin page `/settings` из 3.1 (файл 12956 → 10091); таблица ключей разделена на две: «ключ → смысл → умолчание» и «ключ → кто читает → кто пишет» (строки ≤ 300); длинные ячейки (`llm_routes` с `ROUTE_KEYS`, `confidence_scale` с `recompute_probabilities`, флаги платных шагов `get_setting(…, False) is True`, `topics` с `load_topics`/`parse_topics`/`TOPIC_CODE_RE`) → раздел Key details; подробности `STEP_TOGGLES`/`enabled`/`spent_by_purpose` у трёх флагов — убраны из таблицы: повтор раздела Admin page; «Шлюз LLM», «Состояние системы», «Сводки…», «Telegram…», «Срочные уведомления» → пути тем. Ключи и читатели сверены grep `get_setting(`/`set_setting(`/`_KEY =` по `core/ web/ worker/`: добавлены читатели `core/alerts.py` (`monthly_limit_usd`), `web/routes/dev.py` (`env_import`), `web/routes/settings.py` (`roles`, `schools`, `sides`, флаги, `topics`), писатель `save_routes` (`llm_routes`), функции `import_from_env`, `llm_routes`; `web/templating.py` у `reserve_usd` убран (не читает). Правила (группы через `apply`, новый ключ, нарушение `_roles`, нет секретов) — оставлены → Rules. Литералы `Такой стороны нет в настройках.`, `не задана`, `Стороны`, `Платные шаги` сверены grep |
 | Сводки, профиль, прогнозы, черновики (37862) | перенесён → `docs/architecture/digests-forecasts-drafts.md` | 2.7: русская часть переведена и слита с английскими разделами 2.1/2.5/2.6 (файл 69852 → 44049); порядок Digest → Channel quick analysis and profile → Forecasts → Forecasts: rating and calibration → Questions → Drafts → Publishing → Bot API. Вводная: «внутренности `core/digest/`, `core/profile/` — в их CLAUDE.md» → «подробности этих папок здесь, в CLAUDE.md — правила правки»; ссылка на `worker/CLAUDE.md` убрана (есть в root Map); «Остальные ошибки шлюза — раздел «Шлюз LLM»» → путь `docs/architecture/llm-gateway.md`. Абзац «Сводка» — убран: повтор разделов Digest (2.6) по каждому пункту; недостававшее добавлено: `Ждут следующей сводки: N` (Digest: input), блок `Сходятся стороны` и ссылка `Сюжет целиком` (Digest: build and cleaning), «связь только `posts.digest_id`», кнопка `Построить сейчас`. Профиль (строки 17–18) слит с Channel profile details в один раздел (выбор каналов шагами, поля `suggestion`, `no_sample`, `error`/`failed_at`, `Повторить анализ`, `Пересчитать`, `review` → `backfill`). Прогнозы — переведены полностью, рейтинг и калибровка — отдельный раздел (длинный пункт разбит, строки ≤ 300); пункты «Rating» и `carry_outcomes` из Questions: stats слиты туда (повтор). Абзац «Вопросы» — убран: повтор разделов Questions (2.5); недостававшее добавлено: вводная модели вопроса (Questions: store), `QUESTION_EDGE_KINDS`/`QUESTION_EDGE_STATUSES` и уникальность рёбер (Questions: graph), `prompts/forecast_link_v2.md` сам не активируется, `Противоречий не найдено`, `самые спорные`, `Платные шаги`; раздел author actions расширен до «pages and author actions» (`GET /questions`, страница вопроса, 404/303/`HX-Redirect`, `hx-confirm`, `/questions/edges`, ручное ребро, граф, `Следствия`, `Подсказка исхода`, `есть подсказка`). Черновики/публикация/Bot API — переведены полностью, разбиты на три раздела; «находка 6.3», «как раньше», «миграция 0015/0023» — убраны: история. Русские литералы оставлены в обратных кавычках (сверены grep по `web/`, `core/`, `tests/`). Строка оглавления `docs/architecture/README.md` не менялась (описание прежнее) |
 | Telegram: аккаунты, боты, цели (6631) | перенесён → `docs/architecture/telegram.md` | 2.3: переведён целиком (→ 16606 вместе с collector), разбит на Tables and rules, Encryption key and rekey, Import from `.env`, Account login; длинные пункты разбиты на несколько (строки ≤ 300); регулярка `BOT_TOKEN_RE` сверена с кодом (без `^…$`, `fullmatch`); «странице «Состояние системы»» → блок на `/settings`; добавлены разделы Collector client, Collection tick, Saving posts, Origins, Channel queue из `core/collector/` (см. его таблицу); строка темы в `docs/architecture/README.md` дополнена «collector» |
-| Состояние системы (5916) | перенесён → `docs/architecture/system-state.md` | |
-| Срочные уведомления (2937) | перенесён → `docs/architecture/alerts.md` | |
-| Защита админки (1181) | перенесён → `docs/architecture/admin-security.md` | |
+| Состояние системы (5916) | перенесён → `docs/architecture/system-state.md` | 3.5: переведён (→ 4465), разбит на Fields, Codes, Rules; длинные пункты (поля, `redact`, коды) разбиты (строки ≤ 300); «по таблицам P5», «`notify_chat` убран», «`no_credentials` и `no_session` убраны», «имя поля прежнее» → текущее состояние (история; «старый статус без полей показывает `не задан`» оставлен); «300 символов» → `ERROR_TEXT_LIMIT` (300), сверено с кодом. Все поля, правила `redact`/`known_secrets`/`_secret_values`, `last_error`, баннер `WORKER_STALE` — оставлены. Литералы `Ключ шифрования секретов`, `Посты без сводки за 7 дней`, `Диск`, `Размер базы`, `свободно N% (M ГБ)`, `задан`/`не задан`, `Воркер не работает`, `модель не готова (нет ключа или выключена)`, `Разработчик`, `Модели LLM` сверены grep |
+| Срочные уведомления (2937) | перенесён → `docs/architecture/alerts.md` | 3.5: переведён (→ 2347); длинный абзац о событиях → таблица Events (событие → когда плохо → `sig`/тексты), anti-spam и маршрут → Rules; «первые 100 символов» → `STEP_SIG_TEXT_LIMIT` (100), сверено с кодом; «подзадача 4.3» → убрана (история), коммитит вызывающий `worker/main.py`; «`alerts_state` только после успешной отправки» (из таблицы settings) — продублировано правилом. Тексты уведомлений — литералами, сверены grep по `core/alerts.py`, `tests/test_alerts.py` |
+| Защита админки (1181) | перенесён → `docs/architecture/admin-security.md` | 3.1: переведён целиком (→ 2406), разбит на Host, Origin, headers; Listen address; Secrets on pages; Tests; «правило 9» → root Hard rules 9; «по-прежнему» убрано (история); добавлены из `web/` (см. его таблицу): 403 текстом `FORBIDDEN_TEXT`, имена `LOCAL_HOSTS`/`SECURITY_HEADERS`, `ADMIN_URL` вместо обхода, порт `127.0.0.1:8000:8000` и `0.0.0.0` внутри, показ секретов `/dev` и `/llm`, поле ключа `type="password"`; 3.2: + разделы MCP server: read-only role, MCP tools, MCP tests из `mcp_server/` (см. его таблицу), заголовок → «Admin and MCP protection» |
 | Миграции (9586) | перенесён → `docs/architecture/migrations.md` | 2.2: переведён целиком (→ 11449); заголовок таблицы английский, длинные строки таблицы разбиты на строки-продолжения `\| \| \| …` (строки ≤ 300); «как писать новую миграцию» → `core/db/migrations/CLAUDE.md`; добавлены разделы Idempotency indexes и Foreign keys and checks из `core/db/` (см. его таблицу) |
+
+### `docs/RECIPES.md` (10197 → 7460)
+Все 12 рецептов переведены, нумерация сохранена (на номера ссылаются `core/CLAUDE.md` 8, `core/db/CLAUDE.md` 2, `worker/CLAUDE.md` 4). Имена из кода сверены grep по `core/ web/ worker/ mcp_server/ tests/`.
+
+| Старый раздел / пункт | Решение |
+|---|---|
+| Вступление: чек-листы, «подробности — в `CLAUDE.md` папки», `/task` раскладывает, исполнитель сверяется, без рецепта — не нужен | оставлен → вступление (+ «или тема») |
+| 1. Таблица или колонка: 5 пунктов (миграция + модель, тесты `test_models.py`, последняя миграция и строка темы migrations, `READER_TABLES`, секрет → 8) | оставлен → 1, все 5 пунктов |
+| 2. Новый статус: 4 пункта (`*_STATUSES` + `ck_*`, `downgrade`; `STATUS_TONES`/`STATUS_LABELS`; тема statuses; выборки и `nav_counts`) | оставлен → 2, все 4 пункта |
+| 3. Ключ `settings`: 4 пункта (`get_setting`/`set_setting`, миграция `ON CONFLICT`, строка темы settings, без секретов) | оставлен → 3, все 4; длинная строка 1 разбита на два предложения (≤ 300) |
+| 4. Задача LLM и шаг воркера: 8 пунктов (`MAX_TOKENS`, `ROUTE_KEYS`/`ROUTE_LABELS`, `BASE_PURPOSE` + `model_choices`/`trial_llm`, `fallback_cost`, «JSON» и сверка ссылок, порядок вызова/`MAX_ATTEMPTS`/отказ, `LLM_STEPS`/`STEP_ROUTES`, темы llm-gateway и worker-tick) | оставлен → 4, все 8 |
+| 5. Вид промпта: 4 пункта (`PROMPT_KINDS` + `ck_prompts_kind`, файл `_v1.md`, `KIND_LABELS`, вместе с 4) | оставлен → 5, все 4; + ссылка `docs/architecture/prompts.md` |
+| 6. Страница админки: 6 пунктов (роутер, меню и `IMPLEMENTED`, шаблон и `_ui.html`, страницы > 50 строк, тесты, без `app.js`) | оставлен → 6, все 6; + ссылки `web/routes/CLAUDE.md`, `web/templates/CLAUDE.md`, `docs/architecture/admin-security.md` (Origin) |
+| 7. Платное действие: 4 пункта (`def` и `LlmDep`, `estimate_cost` + `.paid`, исключения → rollback и 400, тест отказа бюджета) | оставлен → 7, все 4; + ссылки `web/routes/CLAUDE.md`, `docs/architecture/llm-gateway.md` |
+| 8. Новый секрет: 5 пунктов (окружение; база `*_enc`, `redact`, `_TARGETS`; шаблоны; исключения и логи; тест `assert_no_secrets`) | оставлен → 8; пункт «из базы» разбит на два (≤ 300), + ссылки `docs/architecture/telegram.md`, `docs/architecture/system-state.md`; «правило 2 корневого» → root Hard rules 2 |
+| 9. Инструмент MCP: 4 пункта (`queries.py` + обёртка с русским описанием, `TOOL_NAMES` и счётчик, `READER_TABLES` и перезапуск `web`, тест) | оставлен → 9, все 4; + ссылка `docs/architecture/admin-security.md` |
+| 10. Зависимость: 3 пункта (только с разрешения, `pyproject.toml` + `constraints.txt` и запись в CLAUDE.md/«Стек», пересборка) | оставлен → 10, все 3; «Стек» → root Stack, «правило 4» → root Hard rules 4; + «root Commands, also the `dev` profile» (пересборка `dev` — в root Commands) |
+| 11. Срочное уведомление: 4 пункта (`EVENTS`/`EVENT_PATH`/`evaluate`/`RECOVERY_TEXTS`, стабильный `sig`, текст 1–3 строки по-русски, тема alerts и тест) | оставлен → 11, все 4 |
+| 12. Переменная окружения: 3 пункта (`core/config.py` + `.env.example` + правило 2, `environment` сервиса `mcp`, секрет → 8 и CHECKLIST/DEPLOY) | оставлен → 12, все 3 |

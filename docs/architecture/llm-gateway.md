@@ -178,3 +178,8 @@ Providers and models in the database, no `openai` and no network.
 - `model_stats(session, now, days=30)` — per model with calls in the window: `calls`, `ok_share`, `cost`, `avg_post_cost` (`extraction` only, ok, `items > 0`),
   `avg_input` (`input_tokens + cached_tokens`) and `avg_output` over successful calls; models without calls are absent.
 - Other readers of `llm_usage`: `month_spent`, `spent_by_purpose`, `spent_by_day`, `version_stats`.
+
+## Admin page `/llm` (`web/routes/llm.py`)
+- Partials `_llm_providers.html`, `_llm_models.html`, `_llm_routes.html`; HTMX targets `#llm-providers`, `#llm-models`, `#llm-routes`.
+- HTMX answer — the partial (200 with a message; 400 — `p.status.fail`); a plain form — 303 to `/llm` or the full page with 400. `LLMSetupError`/`IntegrityError` → `session.rollback()` and 400.
+- Price and peak-hour forms live only in the model card here; the parsers come from `web/routes/settings.py`. How keys are shown — `docs/architecture/admin-security.md`.

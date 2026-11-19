@@ -1,7 +1,25 @@
-# Срочные уведомления
+# Urgent notifications
 
-`core/alerts.py`: `evaluate(session, status, now)` считает события (`telegram` — код `no_account` / `not_authorized` / `secret_unreadable`; `deepseek` — `rejected`, текст «Ключ LLM не принят: извлечение и сводки остановлены.», ссылка на `/llm`, «восстановлено» — «Восстановлено: ключ LLM снова принимается.» (код `no_key` не событие); `budget` — «Месячный бюджет LLM исчерпан…», «Восстановлено: месячный бюджет LLM больше не исчерпан» — `month_spent >= monthly_limit_usd`; `disk` — `disk_free_pct` из статуса — число и `< DISK_FREE_MIN_PCT` (15), `sig = "low"`, `None` или нет поля — не событие; текст «Мало места на диске сервера: свободно N% (M ГБ)…», ссылка на `/settings`, есть «восстановлено»; `step_error` — `last_error` из статуса, `sig` = шаг + первые 100 символов текста, где каждая группа цифр заменена на `#`, чтобы меняющиеся id, время и счётчики не давали новое сообщение; в сообщении текст исходный), `check_and_send(session, status, *, send, now)` сравнивает их с `settings.alerts_state` и шлёт сообщения.
-- Антиспам: `ok → bad` или другой `sig` — сообщение сразу; тот же `bad` — повтор не раньше чем через `ALERT_REPEAT` (6 ч) после `sent_at`; `bad → ok` — одно «восстановлено». `step_error`: одно сообщение на новый `sig`, без повторов и без «восстановлено» (когда ошибка пропала, состояние тихо становится `ok`). Возвращает список отправленного: `event` или `event:recovered`.
-- Маршрут — `notify_target(session, "urgent")`, отправка — `send_via_target` (токен бота цели). Нет маршрута, нечитаемый токен или `BotError` — warning в лог один раз за процесс, исключение не пробрасывается, `alerts_state` не меняется: сообщение уйдёт на следующем тике после исправления.
-- Тексты — 1–3 строки по-русски, без секретов, в конце ссылка `ADMIN_URL` + `/dev` (telegram), `/llm` (deepseek) или `/settings` (остальное); слова «DeepSeek» в текстах нет — «LLM». Коммитит вызывающий (воркер, подзадача 4.3).
+`core/alerts.py`: `evaluate(session, status, now)` computes the events; `check_and_send(session, status, *, send, now)` compares them with `settings.alerts_state` and sends messages.
+The caller commits (the worker, `worker/main.py`).
 
+## Events
+
+| Event | Bad when | `sig` / texts |
+|---|---|---|
+| `telegram` | code `no_account` / `not_authorized` / `secret_unreadable` | link to `/dev` |
+| `deepseek` | code `rejected` (`no_key` is not an event) | `Ключ LLM не принят: извлечение и сводки остановлены.`, link `/llm`; recovery `Восстановлено: ключ LLM снова принимается.` |
+| `budget` | `month_spent >= monthly_limit_usd` | `Месячный бюджет LLM исчерпан…`; recovery `Восстановлено: месячный бюджет LLM больше не исчерпан.` |
+| `disk` | `disk_free_pct` from the status is a number and `< DISK_FREE_MIN_PCT` (15); `None` or no field — no event | `sig = "low"`; `Мало места на диске сервера: свободно N% (M ГБ)…`, link `/settings`; has a recovery |
+| `step_error` | `last_error` in the status | `sig` = step + first `STEP_SIG_TEXT_LIMIT` (100) characters of the text with each digit group replaced by `#` |
+
+`step_error` `sig`: changing ids, times and counters must not produce a new message; the message itself has the original text.
+
+## Rules
+- Anti-spam: `ok → bad` or another `sig` — a message at once; the same `bad` — a repeat no sooner than `ALERT_REPEAT` (6 h) after `sent_at`; `bad → ok` — one recovery message.
+- `step_error`: one message per new `sig`, no repeats, no recovery (when the error is gone the state silently becomes `ok`).
+- Returns the list of what was sent: `event` or `event:recovered`.
+- Route: `notify_target(session, "urgent")`; sending: `send_via_target` (the target's bot token).
+  No route, an unreadable token or `BotError` — one warning in the log per process, no exception raised, `alerts_state` unchanged: the message goes out on the next tick after the fix.
+- `alerts_state` is written only after a successful send.
+- Texts: 1–3 lines in Russian, no secrets, ending with the link `ADMIN_URL` + `/dev` (telegram), `/llm` (deepseek) or `/settings` (the rest); no word `DeepSeek` in texts — `LLM`.

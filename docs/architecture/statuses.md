@@ -1,41 +1,43 @@
-# Статусы каналов и постов
+# Channel and post statuses
 
-`channels.status` (`CHANNEL_STATUSES` в `core/db/models.py`): `new`, `review`, `backfill`, `active`, `paused`, `rejected`.
-`posts.status` (`POST_STATUSES`): `new`, `skipped`, `done`, `error`. Оба значения защищены CHECK-ограничением.
+`channels.status` (`CHANNEL_STATUSES` in `core/db/models.py`): `new`, `review`, `backfill`, `active`, `paused`, `rejected`.
+`posts.status` (`POST_STATUSES`): `new`, `skipped`, `done`, `error`. Both are guarded by a CHECK constraint.
 
-Переходы канала:
+## Channel transitions
 
-| Из → в | Кто | Когда |
+| From → to | Who | When |
 |---|---|---|
-| — → `new` | `queue_channel` (`core/collector/channels.py`) через `channels_add` | канал добавлен; при «Быстром анализе» `analyze_only=true` |
-| `new` → `backfill` | `resolve_step` (`core/collector/worker_tasks.py`) | канал найден в Telegram (не `analyze_only`) |
-| `new` → `review` | `quick_fetch_step` (`worker_tasks.py`) | `analyze_only`: собраны счётчики и выборка текстов |
-| `new` → `rejected` | `_reject` в `_fetch_info` (`worker_tasks.py`) | канал не найден, это не канал, либо `tg_id` уже есть у живого канала; причина — в `channels.error` |
-| `review` → `backfill` | `approve_review` (`core/collector/channels.py`), `channel_approve` | автор выбрал период 1/3/6/12 месяцев |
-| `review` → `rejected` | `reject_review`, `channel_reject` | автор отклонил после быстрого анализа |
-| `backfill` → `active` | `backfill_step` (`worker_tasks.py`) | пустая пачка или самое старое сообщение старше `backfill_since`; ставятся `last_polled_at` и `last_recheck_at` |
-| `backfill`/`active` → `paused` | `channel_pause` (`web/routes/channels.py`) | пауза из админки |
-| `paused` → `active` / `backfill` | `channel_resume` | `active`, если история дочитана (`history_finished`: есть `last_polled_at`), иначе `backfill` |
+| — → `new` | `queue_channel` (`core/collector/channels.py`) via `channels_add` | channel added; `Быстрый анализ` sets `analyze_only=true` |
+| `new` → `backfill` | `resolve_step` (`core/collector/worker_tasks.py`) | channel found in Telegram (not `analyze_only`) |
+| `new` → `review` | `quick_fetch_step` (`worker_tasks.py`) | `analyze_only`: counters and a text sample collected |
+| `new` → `rejected` | `_reject` in `_fetch_info` (`worker_tasks.py`) | channel not found, not a channel, or its `tg_id` already belongs to a live channel; reason in `channels.error` |
+| `review` → `backfill` | `approve_review` (`core/collector/channels.py`), `channel_approve` | the author chose a period of 1/3/6/12 months |
+| `review` → `rejected` | `reject_review`, `channel_reject` | the author rejected it after the quick analysis |
+| `backfill` → `active` | `backfill_step` (`worker_tasks.py`) | empty batch or the oldest message is older than `backfill_since`; sets `last_polled_at` and `last_recheck_at` |
+| `backfill`/`active` → `paused` | `channel_pause` (`web/routes/channels.py`) | pause from the admin |
+| `paused` → `active` / `backfill` | `channel_resume` | `active` if the history is finished (`history_finished`: `last_polled_at` is set), else `backfill` |
 
-- Ошибка в `resolve_step`/`backfill_step`/`poll_step`/`recheck_step` (сеть, FloodWait) статус не меняет: канал повторяется на следующем тике.
-- `paused` не опрашивается и не догружается, но уже собранные посты продолжают извлекаться; `rejected` из извлечения исключён.
+- An error in `resolve_step` / `backfill_step` / `poll_step` / `recheck_step` (network, FloodWait) doesn't change the status: the channel is retried next tick.
+- `paused` is neither polled nor backfilled, but its collected posts are still extracted; `rejected` is excluded from extraction.
+- Collection details (cursors, conditional `UPDATE` to `active`, re-check): `docs/architecture/telegram.md`.
 
-Переходы поста:
+## Post transitions
 
-| Из → в | Кто | Когда |
+| From → to | Who | When |
 |---|---|---|
-| — → `new` / `skipped` | `save_posts` (`core/collector/store.py`) | пост с текстом / без текста |
-| `skipped` → `new` | `save_posts` (upsert) | у пропущенного поста появился текст; `error` при upsert не сбрасывается |
-| `done` → `new` | `save_posts` (`apply_text_change`, `core/collector/store.py`) | текст поста изменился (хеш нормализованного текста другой), а похожесть старого и нового ниже `TEXT_CHANGE_THRESHOLD` (95, `fuzz.ratio`); старый текст уходит в `post_versions`, `posts.text_changed_at` = момент правки. Небольшая правка (похожесть ≥ 95): версия и `text_changed_at` есть, статус `done` остаётся |
-| `new` → `skipped` | `_prefilter` (`core/extraction/step.py`); `save_results` (`core/extraction/run.py`) | предфильтр отбросил пост без вызова LLM; модель вернула `skip: true` |
-| `new`/`error` → `done` | `save_results` | извлечение сохранено, `posts.error` очищается |
-| `new` → `done` / `skipped` | `reuse_extraction` (`core/extraction/reuse.py`), зовёт `_take_batch` до предфильтра | повтор (`origin_post_id` задан), у оригинала есть текущее извлечение: пост получает его копию без LLM (`skipped`, если у оригинала `skip`, иначе `done`) |
-| `new` → `error` | `_mark_error` (`step.py`); `save_results` для `batch.failed` | API отклонило пост (`LLMRejected`); модель дважды ответила неверно; для поста нет результата после переспроса |
-| `error` → `new` | `retry_errors` (`step.py`), `channel_retry_errors` | кнопка «повторить» в админке; `posts.error` очищается |
+| — → `new` / `skipped` | `save_posts` (`core/collector/store.py`) | post with text / without text |
+| `skipped` → `new` | `save_posts` (upsert) | a skipped post got text; `error` is not reset by the upsert |
+| `done` → `new` | `save_posts` (`apply_text_change`, `core/collector/store.py`) | text changed (other hash of the normalized text) and similarity of old and new is below `TEXT_CHANGE_THRESHOLD` (95, `fuzz.ratio`) |
+| `new` → `skipped` | `_prefilter` (`core/extraction/step.py`); `save_results` (`core/extraction/run.py`) | the pre-filter dropped the post without an LLM call; the model returned `skip: true` |
+| `new`/`error` → `done` | `save_results` | extraction saved, `posts.error` cleared |
+| `new` → `done` / `skipped` | `reuse_extraction` (`core/extraction/reuse.py`), called by `_take_batch` before the pre-filter | repost (`origin_post_id` set) whose original has a current extraction: a copy without LLM (`skipped` if the original has `skip`, else `done`) |
+| `new` → `error` | `_mark_error` (`step.py`); `save_results` for `batch.failed` | the API rejected the post (`LLMRejected`); the model answered wrongly twice; no result for the post after the re-ask |
+| `error` → `new` | `retry_errors` (`step.py`), `channel_retry_errors` | the retry button in the admin; `posts.error` cleared |
 
-- `posts.error` ставят `_mark_error` (текст режется до `ERROR_MAX_LEN` = 1000) и `save_results` (причина из `batch.failed`); очищают `save_results` и `retry_errors`.
-- Пост в `error` воркер сам не берёт, пока человек не нажмёт «повторить».
-- Копия извлечения у повтора: `cost_usd = 0`, `snapshot_hash` и `model` оригинала, `data` — копия с `post_id` повтора, `quote_ok` пересчитан по тексту повтора, `data["reused_from"] = {"post_id", "extraction_id"}`; прогнозов нет; значения метрик копируются только для активных метрик, применимых к каналу повтора, и только текущей версии. Повтор, у оригинала которого статус `new` (канал оригинала не `rejected`), в выборку шага не попадает и ждёт разбора оригинала. Оригинал `skipped`, `error` или без текущего извлечения — повтор идёт обычным путём (предфильтр, LLM).
-- Цитата проверяется кодом, а не моделью (`annotate_quotes`, `core/extraction/quotes.py`; подробности и пороги — `core/extraction/CLAUDE.md`): `quote_ok` = цитата найдена в тексте поста нечётко (`QUOTE_THRESHOLD` = 90); при нечётком совпадении у цитаты и найденного фрагмента должны совпасть отрицания («не», «нет», «без», `not`, `no`) и числа (`numbers_in`), у цифры (`numbers[]`) в цитате должно быть её значение. Утверждение без `quote_ok` не идёт ни в прогнозы, ни в сводку, ни в черновик.
-- Отдельно `posts.digest_id` помечает посты, попавшие в сводку (`core/digest/build.py`); статус он не меняет.
-
+- Text change: the old text goes to `post_versions`, `posts.text_changed_at` = edit time. A small edit (similarity ≥ 95) also gets a version and `text_changed_at` but stays `done`.
+- `posts.error` is set by `_mark_error` (cut to `ERROR_MAX_LEN` = 1000) and `save_results` (reason from `batch.failed`); cleared by `save_results` and `retry_errors`.
+- The worker never takes an `error` post by itself until a person presses retry.
+- Reposts: a repost whose original is `new` (original channel not `rejected`) is not selected and waits for the original; an original without a current extraction → the repost takes the normal path (pre-filter, LLM).
+  What the copy holds (cost, hash, metric values): `docs/architecture/data-flow.md`.
+- The quote is checked by code, not the model (`annotate_quotes`; thresholds and rules: `docs/architecture/data-flow.md`). A claim without `quote_ok` goes into no forecast, digest or draft.
+- `posts.digest_id` marks posts used in a digest (`core/digest/build.py`); it doesn't change the status.

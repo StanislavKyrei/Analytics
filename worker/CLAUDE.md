@@ -1,21 +1,19 @@
-# worker — цикл воркера: один тик в минуту
+# worker — worker loop, one tick per minute
 
-Порядок тика, лимиты и реакции на ошибки шлюза — `docs/ARCHITECTURE.md`, «Тик воркера». Здесь — правила правки `worker/main.py`.
+Order, limits, error reactions: `docs/architecture/worker-tick.md`.
 
-## Инварианты
-- `tick()` никогда не бросает: сбор, шаги LLM, запись статуса, уведомления и пинг монитора — каждый в своём `try`; ошибка логируется, следующий тик идёт как обычно.
-- Порядок: `run_tick` (сбор) → `run_llm_steps` (`LLM_STEPS`) → `record_status` → `_send_alerts` → `ping_healthcheck`. Уведомления и пинг смотрят на только что записанный статус.
-- Каждый шаг LLM — в своей сессии и своём `try`: упавший шаг не останавливает следующие. Исключение — `LLMAuthError`: остальные шаги тика пропускаются.
-- Шаг с неготовой моделью пропускается до вызова (`_skipped_steps`, маршрут шага — `STEP_ROUTES`), предупреждение — один раз за процесс.
-- `touch_heartbeat` зовётся после сбора, после каждого шага (и упавшего) и после `record_status`: по нему работает healthcheck контейнера.
-- Логгеры `httpx` и `httpcore` — WARNING (`configure_logging`): их INFO-строки содержат URL Bot API с токеном. URL внешнего монитора тоже секрет: в лог — только имя класса исключения.
-- `SessionLocal` импортируется внутри `tick` и `main`: импорт модуля не создаёт движок, тесты передают свою фабрику сессий.
+## Invariants
+- `tick()` never raises: collection, LLM steps, status, alerts, ping — each in its own `try`.
+- Order: `run_tick` → `run_llm_steps` → `record_status` → `_send_alerts` → `ping_healthcheck`; the last two read the status just written.
+- Each step of `LLM_STEPS`: own session and `try`. `LLMAuthError` skips the rest; a model not ready → step skipped before the call (`STEP_ROUTES`), warned once per process.
+- `touch_heartbeat` after collection, each step (failed too), `record_status`: container healthcheck.
+- `configure_logging`: `httpx`/`httpcore` at WARNING (INFO lines hold the bot token). `HEALTHCHECK_URL` is secret: log only the class name.
+- `SessionLocal` is imported inside `tick`/`main`: tests pass their own session factory.
 
-## Ловушки
-- Новый шаг LLM — это не только строка в `LLM_STEPS`: `docs/RECIPES.md`, п. 4.
-- Настоящий тик (`python -m worker.main --once`) ходит в Telegram и делает платные вызовы LLM. Запускать только по просьбе автора.
-- Код запечён в образ: после правки — `docker compose up -d --build`, иначе работает старый воркер.
+## Traps
+- New LLM step: more than a line in `LLM_STEPS` — `docs/RECIPES.md` 4.
+- `python -m worker.main --once` hits Telegram and paid LLM: only on the author's request.
+- Code is baked into the image: rebuild after edits (root Commands).
 
-## Как проверить
-- `tests/test_worker_health.py` (пульс, пинг монитора), `tests/test_worker_status.py` (`record_status`), `tests/test_extraction_step.py` (`run_llm_steps`: пропуск шагов, ошибки шлюза), порядок шагов — `tests/test_profile_quick.py`, шаги сводки, тезисов, `forecast_link` и `outcome_hint` — `tests/test_digest_schedule.py`. Команды — корневой `CLAUDE.md`, «Команды».
-- Логи: `docker compose logs worker --since 10m`.
+## Tests
+`tests/CLAUDE.md` table, `worker/` row; `run_llm_steps` — `test_extraction_step.py`.

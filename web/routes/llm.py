@@ -2,7 +2,7 @@
 
 The page never shows an API key: only its state (set / none / unreadable / from the environment).
 The key goes in through `<input type="password">` without `value` and is not sent back, not even
-in the answer to an invalid form (see web/CLAUDE.md).
+in the answer to an invalid form (see docs/architecture/admin-security.md).
 """
 
 from datetime import UTC, datetime

@@ -1,13 +1,18 @@
 {
   "permissions": {
     "allow": [
+      "Bash(docker compose up -d)",
       "Bash(docker compose up -d --build)",
+      "Bash(docker compose --profile dev up -d dev)",
+      "Bash(docker compose --profile dev up -d --build dev)",
       "Bash(docker compose ps*)",
       "Bash(docker compose logs *)",
+      "Bash(docker compose exec -T dev pytest *)",
+      "Bash(docker compose exec -T dev ruff *)",
+      "Bash(docker compose exec -T dev sh -c \"ruff check . && ruff format --check .\")",
       "Bash(docker compose exec -T web pytest *)",
       "Bash(docker compose exec -T web ruff *)",
       "Bash(docker compose exec -T web sh -c \"ruff check . && ruff format --check .\")",
-      "Bash(docker compose cp web:/app/*)",
       "Bash(git status*)",
       "Bash(git diff*)",
       "Bash(git log*)",
@@ -23,7 +28,9 @@
       "Bash(git push *)",
       "Read(./web/static/*.min.js)",
       "Bash(docker compose down -v*)",
-      "Bash(docker compose down --volumes*)"
+      "Bash(docker compose down --volumes*)",
+      "Bash(bash ops/*)",
+      "Bash(* worker.main --once*)"
     ]
   }
 }

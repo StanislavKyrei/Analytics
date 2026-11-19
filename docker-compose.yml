@@ -82,6 +82,24 @@ services:
     logging: *default-logging
     restart: unless-stopped
 
+  # Tests and lint without rebuilding: the repository is bind-mounted over /app, so host edits
+  # are seen at once. Not started by a plain `docker compose up`:
+  # `docker compose --profile dev up -d dev`, then `docker compose exec -T dev pytest -q`.
+  dev:
+    build: .
+    profiles: ["dev"]
+    command: sleep infinity
+    env_file: .env
+    volumes:
+      - .:/app
+      # Anonymous volumes hide the host secrets/ and backups/ from the container.
+      - /app/secrets
+      - /app/backups
+    depends_on:
+      db:
+        condition: service_healthy
+    logging: *default-logging
+
   # MCP server for Claude (stdio, read-only DB role). Started on demand via .mcp.json:
   # `docker compose --profile tools run --rm -T mcp`. The server takes only host, port and database
   # from DATABASE_URL and always connects as mcp_reader (password: see mcp_server/db_role.py).

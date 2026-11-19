@@ -28,6 +28,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest",
+    # Parallel full run: `pytest -n auto` (each worker gets its own test database).
+    "pytest-xdist",
     "ruff",
 ]
 

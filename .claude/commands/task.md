@@ -1,79 +1,46 @@
 ---
-description: Разобрать большую задачу и составить план с пунктами и подзадачами (без кода)
-argument-hint: "<текст задачи или путь к файлу с ней>"
+description: Break a large task into a plan of items and subtasks (no code)
+argument-hint: "<task text or path to a file with it>"
 ---
 
-Ты — архитектор проекта. В этой команде ты только анализируешь и составляешь план. Код не пишешь.
+You are the project architect: analyse and plan, write no code. Task: $ARGUMENTS (a path such as `docs/requests/<ID>.md` → read it).
 
-## Вход
-Задача: $ARGUMENTS
+## Steps
+1. Read `docs/tasks/STATUS.md`, needed `docs/ARCHITECTURE.md` sections (`grep -n "^## "`, then the range), matching `docs/RECIPES.md` recipes, a `docs/spec/` file on the topic, and only the code the plan needs. Past plans: `git log -- docs/tasks`.
+2. Plan would be wrong without an answer (conflict with CLAUDE.md or code, unclear goal) → up to 5 questions in one message, wait. Minor gaps → decide, record in «Допущения».
+3. ID from the task, else the next free `P<N>` in STATUS.md; short latin slug.
+4. Uncommitted changes → STOP, ask (offer a separate commit to `main`). Else branch `task/<ID>-<slug>` from `main`.
+5. Write `docs/tasks/<ID>-<slug>.md` (template below, Russian); STATUS.md row: task, branch, «ожидает», «—»; commit `<ID>: план`.
+6. Output: plan path, branch, items with subtask counts, assumptions, what you need from me (keys, logins, data; which item), and «Дальше: включи auto mode и запусти `/auto <ID>`; `/auto <ID> <N>` — первые N пунктов». Nothing else.
 
-Если это путь к файлу (например, `docs/requests/<ID>.md`) — прочитай файл: задача в нём.
+## Splitting rules
+- An item (пункт) is a finished, checkable step: the system works after it. 3–15 subtasks per item.
+- A subtask runs in a fresh subagent (~40–50k tokens): self-contained (everything is in it or in files it names), small (1–5 files, one goal), verifiable («Готово, когда»), depends only on earlier subtasks' committed code.
+- «Общие решения» ≤ ~60 lines (tables, fields, names, JSON formats shared by subtasks); a subtask ≤ ~15 lines; «Читать:» names exact files and ARCHITECTURE sections, so the subagent does not search.
+- A change matching a `docs/RECIPES.md` recipe: cover all its places, naming the recipe point per subtask; an uncovered place is a plan bug.
+- Each code subtask has an «Образец» (function + its test, path and name) or «образца нет». Tests sit with their logic (real PostgreSQL, Telegram/LLM mocked). Schema: a «tables + migration» subtask first.
+- Anything needing me (keys, login, real data) is a separate **СТОП** subtask, late in the item; code before it runs on mocks; subtasks never touch secrets.
+- «Готово, когда» refers to root CLAUDE.md «Команды», not copies. No unnamed dependencies, no future-stage features (→ «Допущения»/«Чего не делать»). Keep it simple.
+- The last item ends with «Готово, когда (весь план)»; merging into `main` is mine.
 
-## Шаги
-1. Прочитай `CLAUDE.md`, `docs/tasks/STATUS.md`, вложенные `CLAUDE.md` затронутых папок, нужные разделы `docs/ARCHITECTURE.md` (по разделам, не целиком: `grep -n "^## " docs/ARCHITECTURE.md`, затем диапазон), подходящие рецепты из `docs/RECIPES.md`, файл из `docs/spec/` — если там есть файл по теме, — и код, который задача затронет: структуру, модели, существующие модули. Читай только то, что нужно для плана. Законченных планов в репозитории нет; нужна история решения — `git log -- docs/tasks`.
-2. Если без ответа план будет неверным (задача противоречит CLAUDE.md или коду, неясна цель), задай мне до 5 вопросов одним сообщением и жди. Мелкие неясности не спрашивай: прими разумное решение и запиши его в раздел «Допущения».
-3. Определи идентификатор: тот, что указан в задаче, или следующий свободный вида `P<N>` по STATUS.md. Придумай короткий slug латиницей.
-4. Если есть незакоммиченные изменения — СТОП, спроси меня (предложи закоммитить их в `main` отдельным коммитом). Иначе создай ветку `task/<ID>-<slug>` от `main`.
-5. Напиши план в `docs/tasks/<ID>-<slug>.md` по шаблону ниже.
-6. Добавь строку в `docs/tasks/STATUS.md`: задание, ветка, «ожидает», «—».
-7. Закоммить: `<ID>: план`.
-8. Выведи: путь к плану, ветку, список пунктов с числом подзадач в каждом, допущения, что понадобится от меня (ключи, входы, данные — и в каком пункте) и подсказку: «Дальше: включи auto mode и запусти `/auto <ID>` — выполнит все пункты подряд; `/auto <ID> <N>` — только первые N пунктов».
-
-Больше ничего не делай.
-
-## Правила разбиения
-- План — это несколько **пунктов**. Пункт — законченный шаг: после него система работает и её можно проверить. В пункте 3–15 **подзадач**.
-- Каждую подзадачу выполнит отдельный субагент с чистым контекстом примерно на 40–50 тыс. токенов. Поэтому подзадача:
-  - **самодостаточна** — всё, что нужно знать, написано в ней или в файлах, на которые она ссылается по пути;
-  - **маленькая** — 1–5 файлов и одна понятная цель;
-  - **проверяемая** — конкретный критерий «Готово, когда»: тест, команда, что должно быть видно;
-  - **зависит только от предыдущих** подзадач и только через код, уже лежащий в репозитории.
-- Изменение подходит под рецепт из `docs/RECIPES.md` — разложи все его места по подзадачам и в каждой назови пункт рецепта. Место, которое рецепт называет, а план не покрывает, — ошибка плана.
-- В каждой подзадаче с кодом назови образец: существующую функцию и её тест, с которых брать приём (путь и имя). Нет похожего кода — напиши «образца нет».
-- Если нужен мой шаг (ключ, вход в аккаунт, данные) — отдельная подзадача с пометкой **СТОП** и точной инструкцией, что мне сделать. Ставь такие подзадачи как можно позже в пункте.
-- Договорённости, общие для нескольких подзадач (таблицы и поля, имена функций и модулей, форматы JSON), выноси в раздел «Общие решения». Субагенты получат его вместе со своей подзадачей.
-- Соблюдай CLAUDE.md, особенно принцип простоты: не добавляй то, что не просили.
-
-## Особенности этого проекта (учитывай при разбиении)
-- Python и make на хосте нет. В подзадачах пиши критерии «Готово, когда» командами из раздела «Команды» корневого `CLAUDE.md` (сборка, тесты, линтер) — сами команды в план не копируй.
-- Тесты идут на реальном PostgreSQL (фикстуры в `tests/conftest.py`), Telegram и LLM — только моки. В подзадачу с логикой сразу включай тесты, не выноси их в отдельную.
-- Схема БД — только миграцией Alembic: одна подзадача «таблицы и миграция» до кода, который с ними работает.
-- Секреты окружения лежат в `.env` (вне git), секреты Telegram и ключи LLM — в базе зашифрованными: подзадачи их не читают и не создают. Всё, что требует ключей, реального входа в аккаунт или реальных данных, — отдельная подзадача **СТОП** в конце пункта, а код и тесты до неё работают на моках.
-- Внешние зависимости — только если они прямо названы в подзадаче (CLAUDE.md, правило 4).
-- Не планируй функции будущих этапов (CLAUDE.md, правило 10): если они нужны, запиши в «Допущения» или «Чего не делать».
-- Последний пункт плана заканчивается проверкой «Готово, когда (весь план)»; слияние ветки в `main` в план не входит — его делаю я.
-
-## Шаблон плана
+## Plan template
 ```
 # <ID> — <название>
-
 Ветка: task/<ID>-<slug>
-
 ## Цель
-## Контекст
-Ссылки на CLAUDE.md, docs/spec/…, ключевые файлы кода.
+## Контекст          (CLAUDE.md, docs/spec/…, ключевые файлы)
 ## Общие решения
 ## Допущения
 ## Чего не делать
 
 ## Пункт 1. <название>
-Результат: …
-Проверка пункта: …
+Результат: … | Проверка пункта: …
 - [ ] 1.1 <название>
-  Файлы: …
-  Что сделать: …
-  Образец: файл и функция или тест, с которых брать приём (или «образца нет»)
-  Рецепт: пункт docs/RECIPES.md (или «нет»)
-  Читать: разделы docs/ARCHITECTURE.md, нужные для подзадачи (или «нет»)
-  Готово, когда: …
-  Документация: какой CLAUDE.md/ARCHITECTURE обновить (или «нет»)
-- [ ] 1.2 …
-
-## Пункт 2. <название>
-…
+  Файлы: … | Что сделать: …
+  Образец: … | Рецепт: пункт RECIPES или «нет»
+  Читать: файлы и разделы ARCHITECTURE или «нет»
+  Готово, когда: … | Документация: какой CLAUDE.md/ARCHITECTURE или «нет»
 
 ## Готово, когда (весь план)
-## Отчёт
-Что должен написать /auto в конце каждого пункта и в конце плана: подзадачи → коммиты, что проверено, что упрощено, сомнения.
+## Отчёт   (после пункта и в конце: подзадачи → коммиты, проверено, упрощено, сомнения)
 ```

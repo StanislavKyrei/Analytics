@@ -12,7 +12,7 @@ PostgreSQL 16, tsvector search; no pgvector, TimescaleDB, Redis. Telethon only i
 
 ## Map
 - `core/` shared; `db`, `collector`, `llm_gateway`, `extraction`, `metrics`, `digest`, `questions`, `profile`
-- `web/` admin · `worker/` tick loop · `mcp_server/` read-only MCP · `prompts/` seed prompts · `tests/` · `ops/` server bash
+- `web/` admin · `worker/` tick loop · `mcp_server/` read-only MCP · `prompts/` seed prompts · `tests/` · `ops/` server bash, read-only `ops/db_inventory.py`
 - `docs/architecture/README.md` topics (read only needed) · `docs/RECIPES.md` multi-module checklists (before editing and before the report)
 - `docs/requests/`, `docs/spec/`, `docs/tasks/` (plans, `STATUS.md`): tasks
 

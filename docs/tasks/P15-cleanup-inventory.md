@@ -82,17 +82,17 @@
 
 ## Пункт 2. Инвентаризация базы (только чтение)
 Результат: `ops/db_inventory.py` с тестами, `docs/DB_INVENTORY.md` с цифрами рабочей базы и рекомендациями | Проверка пункта: тесты, ruff, скрипт отработал на рабочей базе, в базе ничего не изменилось.
-- [ ] 2.1 Скрипт: таблицы, размеры, даты
+- [x] 2.1 Скрипт: таблицы, размеры, даты
   Файлы: `ops/db_inventory.py`, `tests/test_db_inventory.py`, `tests/CLAUDE.md` (строка таблицы модулей: `ops/` → `test_db_inventory.py`), `ops/CLAUDE.md`, `CLAUDE.md` (карта: `ops/` server bash + read-only `db_inventory.py`) | Что сделать: `main`, `table_stats`, форматирование по «Общим решениям»; тесты на `db`: таблица `posts` с верным числом строк и min/max `date`, `settings` без даты → `None`, размер > 0.
   Образец: `core/secrets_rekey.py::main` (форма CLI); `core/questions/stats.py` + `tests/test_questions_stats.py` (запросы и фабрики строк) | Рецепт: нет
   Читать: `tests/CLAUDE.md`, `ops/CLAUDE.md`, `core/db/models.py` (только нужные классы)
   Готово, когда: `docker compose exec -T dev pytest -q tests/test_db_inventory.py tests/test_docs.py` и lint зелёные. Ловушка: `SET TRANSACTION READ ONLY` внутри фикстуры `db` упадёт — тесты зовут функции запросов, не `main` | Документация: `ops/CLAUDE.md`, `tests/CLAUDE.md`, корневой `CLAUDE.md`
-- [ ] 2.2 Скрипт: кандидаты на чистку
+- [x] 2.2 Скрипт: кандидаты на чистку
   Файлы: `ops/db_inventory.py`, `tests/test_db_inventory.py` | Что сделать: `cleanup_candidates` (5 групп «Общих решений»), вывод в `main`; тест: канал `rejected` с постом, два извлечения (текущее и нет), прогноз с исходом на нетекущем, `metric_value`, `metric_run`, `gold_run`, `llm_usage` нескольких `purpose`, неиспользуемый промпт — проверить каждое число.
   Образец: `ops/db_inventory.py::table_stats` (2.1); фабрики `tests/test_questions_stats.py::position` | Рецепт: нет
   Читать: `core/db/models.py` (`Extraction`, `Forecast`, `MetricValue`, `MetricRun`, `GoldItem`, `GoldRun`, `Prompt`, `PromptSnapshot`, `LlmUsage`, `Draft`, `Digest`, `PostVersion`)
   Готово, когда: `tests/test_db_inventory.py` и lint зелёные; `grep -n "INSERT\|UPDATE\|DELETE\|commit" ops/db_inventory.py` пуст | Документация: `ops/CLAUDE.md` (если меняется форма вывода)
-- [ ] 2.3 Запуск на рабочей базе и `docs/DB_INVENTORY.md`
+- [x] 2.3 Запуск на рабочей базе и `docs/DB_INVENTORY.md`
   Файлы: `docs/DB_INVENTORY.md`, `docs/README.md`, `docs/CLAUDE.md` (язык: Russian + `docs/DB_INVENTORY.md`) | Что сделать: `docker compose --profile dev up -d dev`, `docker compose exec -T dev python -m ops.db_inventory`; вывод — в документ (блок кода) и в отчёт; по-русски для автора: дата снимка, цифры по группам, рекомендация «оставить / можно удалить / удалить нельзя» с причиной: FK без каскада (`migrations.md`), рейтинг и калибровка берут прогнозы с исходом и нетекущих извлечений (`core/forecasts.py`), `llm_usage` — месячный бюджет и средняя цена (`month_spent`, `avg_cost_per_item`), старые версии промптов и снимки — жёсткое правило 7; порядок удаления, если автор решит чистить.
   Образец: нет | Рецепт: нет
   Читать: вывод скрипта, `docs/architecture/questions-forecasts.md` (рейтинг), `docs/architecture/llm-gateway.md` (бюджет, `estimate_cost`), `docs/architecture/prompts.md`, `docs/architecture/migrations.md` (FK)

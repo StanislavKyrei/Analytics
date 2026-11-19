@@ -84,19 +84,19 @@
 ## Пункт 2. Управление из списка `/channels`
 Результат: кнопки по статусу в строке (HTMX) и в карточке, вкладки со счётчиками, сообщение «канал в архиве». | Проверка пункта: тесты интерфейса зелёные; на живой базе канал проходит пауза → возобновление → архив → возврат.
 
-- [ ] 2.1 Роуты переходов и строка списка
+- [x] 2.1 Роуты переходов и строка списка
   Файлы: `web/routes/channels.py`, `web/templates/_channel_row.html`, `web/templates/_channel_actions.html`, `web/templates/channels.html`, `tests/test_web_channels.py` | Что сделать: `_list_item`; строка `<tr>` вынести в `_channel_row.html`, кнопки — в `_channel_actions.html` (по «Общим решениям», `hx-confirm` у «В архив»); роуты pause/resume переписать на core-функции, добавить archive/unarchive; HTMX → строка, форма → 303, недопустимый → 400. Тесты: каждый роут (HTMX: 200 и `<tr` в ответе, статус в базе; форма: 303 на `next`, небезопасный `next` → `/channels`), 400 и статус не изменён (setup с `db.commit()`), 404, кнопки по каждому статусу, текст подтверждения, POST с чужим `Origin` → отказ.
   Образец: `channel_card_save` + `_channel_card.html` и его тест; `test_pause_and_resume_restore_backfill_or_active`; Origin-тест в `tests/test_web_security.py` | Рецепт: 6 (изменяющее действие)
   Читать: `web/routes/CLAUDE.md`, `web/templates/CLAUDE.md`, `docs/architecture/admin-security.md`
   Готово, когда: `pytest -q tests/test_web_channels.py tests/test_web_security.py` зелёные | Документация: `web/routes/CLAUDE.md` (переходы каналов: HTMX-строка)
 
-- [ ] 2.2 Вкладки и счётчики
+- [x] 2.2 Вкладки и счётчики
   Файлы: `web/routes/channels.py`, `web/templates/channels.html`, `tests/test_web_channels.py`, `tests/test_web_ui.py` (если нужно) | Что сделать: `tab: Literal[...]` в `channels_page`; `_render_list` фильтрует по вкладке, считает счётчики одним `GROUP BY`; вкладки ссылками `?tab=` с числами (макрос `ui.tabs` из `_ui.html`, если подходит, иначе ссылки в том же классе); блок `stats` — по вкладке «В работе»; пустая вкладка — `ui.empty`. Тесты: каналы во вкладках по статусам, счётчики, `tab=x` → 422, бейдж `nav_counts["/channels"]` не считает archived.
   Образец: вкладки `/questions` (`web/routes/questions.py`, `_page_url`) | Рецепт: 6
   Читать: `web/templates/CLAUDE.md`, `web/templates/_ui.html` (макрос `tabs`)
   Готово, когда: `pytest -q tests/test_web_channels.py tests/test_web_ui.py` зелёные | Документация: нет
 
-- [ ] 2.3 Карточка канала и «канал в архиве» при добавлении
+- [x] 2.3 Карточка канала и «канал в архиве» при добавлении
   Файлы: `web/templates/channel.html`, `web/routes/channels.py`, `web/templates/channels.html`, `tests/test_web_channels.py` | Что сделать: в шапке `channel.html` вместо двух форм — `_channel_actions.html` (`htmx=false`, `next=/channels/{id}`); страницы канала и его постов открываются для archived. В `channels_add`: существующий канал `archived` → сообщение «Канал @x в архиве» со ссылкой на `/channels/{id}` (ссылка в шаблоне). Тесты: кнопки в карточке по статусам, страница archived открывается (200), повторное добавление архивного → сообщение со ссылкой, новой строки нет.
   Образец: `test_buttons_follow_status`; тест повторного добавления в `tests/test_web_channels.py` (`уже добавлен`) | Рецепт: 6
   Читать: `web/templates/CLAUDE.md`

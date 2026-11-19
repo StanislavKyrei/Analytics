@@ -17,10 +17,11 @@ Idle statuses (`CHANNEL_IDLE_STATUSES`): `paused`, `archived`, `rejected`. Uniqu
 | `backfill` → `active` | `backfill_step` (`worker_tasks.py`) | empty batch or the oldest message is older than `backfill_since`; sets `last_polled_at` and `last_recheck_at` |
 | `backfill`/`active` → `paused` | `pause_channel` (`core/collector/channels.py`), `channel_pause` | pause from the admin |
 | `paused` → `active` / `backfill` | `resume_channel`, `channel_resume` | `active` if the history is finished (`history_finished` in `core/collector/channels.py`: `last_polled_at` is set), else `backfill` |
-| `review`/`backfill`/`active`/`paused` → `archived` | `archive_channel` | the author archived it; data stays, the username stays taken; `new` can't be archived |
-| `archived` → `paused` / `review` | `unarchive_channel` | `review` if `analyze_only` (archived from `review`, no history period chosen), else `paused` |
+| `review`/`backfill`/`active`/`paused` → `archived` | `archive_channel`, `channel_archive` | the author archived it; data stays, the username stays taken; `new` can't be archived |
+| `archived` → `paused` / `review` | `unarchive_channel`, `channel_unarchive` | `review` if `analyze_only` (archived from `review`, no history period chosen), else `paused` |
 
 Admin transitions only `flush` and raise `ValueError` (Russian text) on a disallowed source status; the route commits.
+Routes of pause/resume/archive/unarchive (`web/routes/channels.py`): HTMX gets the list row `_channel_row.html`, a plain form a 303 to `next`; a disallowed transition → 400.
 
 - An error in `resolve_step` / `backfill_step` / `poll_step` / `recheck_step` (network, FloodWait) doesn't change the status: the channel is retried next tick.
 - Idle channels are neither resolved, backfilled, polled nor re-checked; posts of idle channels (`paused`, `archived`, `rejected`) are not extracted (`_live_posts`, `core/extraction/step.py`) and stay `new` while the channel is idle.

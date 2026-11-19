@@ -8,17 +8,7 @@
 {%- endset %}
 {% call ui.page_header(ch.title or ("@" ~ ch.username if ch.username else "(без названия)"), sub=sub_link, crumbs=[("Каналы", "/channels")]) %}
 {{ ui.status_badge(ch.status) }}
-{% if ch.status in ("backfill", "active") %}
-<form method="post" action="/channels/{{ ch.id }}/pause" class="inline">
-  <input type="hidden" name="next" value="/channels/{{ ch.id }}">
-  <button type="submit" class="ghost">Пауза</button>
-</form>
-{% elif ch.status == "paused" %}
-<form method="post" action="/channels/{{ ch.id }}/resume" class="inline">
-  <input type="hidden" name="next" value="/channels/{{ ch.id }}">
-  <button type="submit" class="ghost">Возобновить</button>
-</form>
-{% endif %}
+{% with htmx=false %}{% include "_channel_actions.html" %}{% endwith %}
 {% endcall %}
 
 {{ ui.tabs([("overview", "Обзор", "#overview", None), ("metrics", "Метрики и точность", "#metrics", None), ("feed", "Посты", "#feed", None)], "overview") }}

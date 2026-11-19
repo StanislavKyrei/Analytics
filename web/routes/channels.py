@@ -1,7 +1,7 @@
-"""Channels section: list with progress, add form, pause/resume, per-channel post feed."""
+"""Channels section: list with progress, add form, status transitions, per-channel post feed."""
 
 from datetime import UTC, date, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
@@ -13,9 +13,13 @@ from sqlalchemy.orm import Session
 from core.collector.channels import (
     CARD_TEXT_MAX,
     approve_review,
+    archive_channel,
     history_finished,
+    pause_channel,
     queue_channel,
     reject_review,
+    resume_channel,
+    unarchive_channel,
     update_card,
 )
 from core.config import get_settings
@@ -44,6 +48,14 @@ DEFAULT_ANALYZE_MONTHS = 12
 PURPOSE_MAX = 200
 # Upper bound of the purpose text typed in the add form and the channel card (characters).
 CHANNEL_PURPOSE_MAX = 1000
+# Tabs of the channel list (`?tab=`): statuses shown in each; "work" is the default.
+ChannelTab = Literal["work", "archive", "rejected"]
+TAB_STATUSES: dict[str, tuple[str, ...]] = {
+    "work": ("new", "review", "backfill", "active", "paused"),
+    "archive": ("archived",),
+    "rejected": ("rejected",),
+}
+TAB_LABELS = (("work", "В работе"), ("archive", "Архив"), ("rejected", "Отклонённые"))
 
 router = APIRouter()
 
@@ -111,6 +123,33 @@ def channel_costs(session: Session, now: datetime) -> dict[int, tuple[float, flo
     return {channel_id: (float(m), float(total or 0.0)) for channel_id, m, total in rows}
 
 
+def _list_item(
+    session: Session,
+    channel: Channel,
+    costs: dict[int, tuple[float, float]],
+    posts: int | None = None,
+) -> dict:
+    """Data of one list row (`_channel_row.html`), shared by the list and the HTMX row.
+
+    `costs` is `channel_costs`; `posts` is the channel's post count when the list already
+    counted it in one query, otherwise it is counted here.
+    """
+    if posts is None:
+        posts = session.scalar(select(func.count()).where(Post.channel_id == channel.id))
+    month, total = costs.get(channel.id, (0.0, 0.0))
+    return {
+        "ch": channel,
+        "posts": posts,
+        "progress": progress_percent(channel),
+        "cost_month": month,
+        "cost_total": total,
+    }
+
+
+def _tab_url(tab: ChannelTab) -> str:
+    return "/channels" if tab == "work" else "/channels?" + urlencode({"tab": tab})
+
+
 def _render_list(
     request: Request,
     session: Session,
@@ -118,38 +157,46 @@ def _render_list(
     form: dict | None = None,
     error: str | None = None,
     message: str | None = None,
+    tab: ChannelTab = "work",
+    existing: Channel | None = None,
 ):
+    """The list page: channels of one tab (`TAB_STATUSES`) and the counts of all tabs.
+
+    `existing`: an archived channel the author tried to add again (the template links to it).
+    """
+    by_status = dict(
+        session.execute(select(Channel.status, func.count()).group_by(Channel.status)).all()
+    )
     counts = select(Post.channel_id, func.count().label("n")).group_by(Post.channel_id).subquery()
     rows = session.execute(
         select(Channel, func.coalesce(counts.c.n, 0))
         .outerjoin(counts, counts.c.channel_id == Channel.id)
+        .where(Channel.status.in_(TAB_STATUSES[tab]))
         .order_by(Channel.id)
     ).all()
     costs = channel_costs(session, datetime.now(UTC))
     context = {
-        "items": [
-            {
-                "ch": ch,
-                "posts": n,
-                "progress": progress_percent(ch),
-                "cost_month": costs.get(ch.id, (0.0, 0.0))[0],
-                "cost_total": costs.get(ch.id, (0.0, 0.0))[1],
-            }
-            for ch, n in rows
+        "tab": tab,
+        "tab_items": [
+            (key, label, _tab_url(key), sum(by_status.get(s, 0) for s in TAB_STATUSES[key]))
+            for key, label in TAB_LABELS
         ],
+        "items": [_list_item(session, ch, costs, n) for ch, n in rows],
         "roles": _roles(session),
         "periods": PERIODS,
         "purpose_max": CHANNEL_PURPOSE_MAX,
         "form": form or {"username": "", "months": 12, "role": "", "purpose": ""},
         "error": error,
         "message": message,
+        "existing": existing,
     }
     return templates.TemplateResponse(request, "channels.html", context, status_code=status_code)
 
 
 @router.get("/channels", response_class=HTMLResponse)
-def channels_page(request: Request, session: SessionDep):
-    return _render_list(request, session)
+def channels_page(request: Request, session: SessionDep, tab: ChannelTab = "work"):
+    """The channel list by tab; an unknown `tab` → 422."""
+    return _render_list(request, session, tab=tab)
 
 
 @router.post("/channels", response_class=HTMLResponse)
@@ -192,6 +239,8 @@ def channels_add(
     session.commit()
 
     ch = result.channel
+    if not result.created and ch.status == "archived":
+        return _render_list(request, session, tab="archive", existing=ch)
     if not result.created:
         label = f"@{ch.username}" if ch.username else f"№{ch.id}"
         return _render_list(
@@ -214,23 +263,71 @@ def _get_channel(session: Session, channel_id: int) -> Channel:
     return channel
 
 
-@router.post("/channels/{channel_id}/pause")
-def channel_pause(channel_id: int, session: SessionDep, next: str = Form("/channels")):
+def _render_row(
+    request: Request,
+    session: Session,
+    channel: Channel,
+    error: str | None = None,
+    status_code: int = 200,
+):
+    item = _list_item(session, channel, channel_costs(session, datetime.now(UTC)))
+    context = {"item": item, "row_error": error}
+    return templates.TemplateResponse(
+        request, "_channel_row.html", context, status_code=status_code
+    )
+
+
+def _transition(request: Request, session: Session, channel_id: int, change, next: str):
+    """Apply a status transition of `core.collector.channels` and answer.
+
+    HTMX (`HX-Request`) gets the list row `_channel_row.html`; a plain form is redirected
+    (303) to the safe `next`. An invalid transition → rollback and 400: the same row with
+    the error for HTMX, the list page with the error for a form.
+    """
     channel = _get_channel(session, channel_id)
-    if channel.status in ("backfill", "active"):
-        channel.status = "paused"
-        session.commit()
+    htmx = request.headers.get("hx-request") == "true"
+    try:
+        change(session, channel)
+    except ValueError as e:
+        session.rollback()
+        if htmx:
+            return _render_row(request, session, channel, error=str(e), status_code=400)
+        return _render_list(request, session, 400, error=str(e))
+    session.commit()
+    if htmx:
+        return _render_row(request, session, channel)
     return RedirectResponse(_safe_next(next), status_code=303)
 
 
-@router.post("/channels/{channel_id}/resume")
-def channel_resume(channel_id: int, session: SessionDep, next: str = Form("/channels")):
-    channel = _get_channel(session, channel_id)
-    if channel.status == "paused":
-        # A channel that never finished its history goes back to the backfill.
-        channel.status = "active" if history_finished(channel) else "backfill"
-        session.commit()
-    return RedirectResponse(_safe_next(next), status_code=303)
+@router.post("/channels/{channel_id}/pause", response_class=HTMLResponse)
+def channel_pause(
+    request: Request, channel_id: int, session: SessionDep, next: str = Form("/channels")
+):
+    return _transition(request, session, channel_id, pause_channel, next)
+
+
+@router.post("/channels/{channel_id}/resume", response_class=HTMLResponse)
+def channel_resume(
+    request: Request, channel_id: int, session: SessionDep, next: str = Form("/channels")
+):
+    """A channel that never finished its history goes back to the backfill."""
+    return _transition(request, session, channel_id, resume_channel, next)
+
+
+@router.post("/channels/{channel_id}/archive", response_class=HTMLResponse)
+def channel_archive(
+    request: Request, channel_id: int, session: SessionDep, next: str = Form("/channels")
+):
+    """The channel is neither collected nor analysed; its data stays."""
+    return _transition(request, session, channel_id, archive_channel, next)
+
+
+@router.post("/channels/{channel_id}/unarchive", response_class=HTMLResponse)
+def channel_unarchive(
+    request: Request, channel_id: int, session: SessionDep, next: str = Form("/channels")
+):
+    """Back from the archive: paused, or review for a quick-analysis channel."""
+    return _transition(request, session, channel_id, unarchive_channel, next)
 
 
 def _parse_date(value: str) -> date | None:

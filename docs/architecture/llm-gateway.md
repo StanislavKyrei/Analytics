@@ -39,6 +39,7 @@ Rules for editing the gateway code, retries and the fake `client` in tests — `
 - JSON mode: `response_format` is sent only if the caller asks for JSON (`json_mode=True`) and the model has `json_mode`.
   The answer is parsed after stripping a ```` ```json … ``` ```` fence (`_strip_fence`); invalid — `LLMBadResponse`. `LLMResult.text` is the raw text.
 - JSON mode needs the word "JSON" in the prompt text; the gateway does not check it. A new prompt without it may be rejected by the API.
+  Both `USER_INSTRUCTION`s (`core/extraction/build.py`, `core/metrics/only.py`) contain it; `tests/test_extraction_build.py` checks it.
 - Input cache (`parse_usage`): `prompt_tokens_details.prompt_cache_hit_tokens` (DeepSeek), else `usage.prompt_cache_hit_tokens`,
   else `prompt_tokens_details.cached_tokens` (OpenAI). `llm_usage.input_tokens` is input without cache hits; the cache is priced at `input_cached`.
   Reasoning tokens are only in `usage` and a log warning; they are not priced separately.

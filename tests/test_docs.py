@@ -28,16 +28,45 @@ MIGRATION_RE = re.compile(r"`(\d{4}_\w+\.py)`")
 TEST_FILE_RE = re.compile(r"`(test_[\w*]+\.py)`")
 ARCH_DIR = "docs/architecture"
 
+# Size and form budgets of the agent documentation.
+CLAUDE_MD_MAX_BYTES = 6144
+CLAUDE_MD_TOTAL_MAX_BYTES = 46080
+DOC_LINE_MAX_CHARS = 300
+
+# Top-level folders never searched for CLAUDE.md: secrets and backups are not read at all.
+SKIPPED_TOP_DIRS = {"secrets", "backups"}
+
+CYRILLIC_RE = re.compile(r"[Ѐ-ӿ]")
+
 
 def read(relative: str) -> str:
     return (ROOT / relative).read_text(encoding="utf-8")
 
 
 def claude_files() -> list[Path]:
+    """Root CLAUDE.md and every CLAUDE.md below a visible top-level folder."""
     files = [ROOT / "CLAUDE.md"]
-    for folder in PATH_ROOTS:
-        files.extend(sorted((ROOT / folder).rglob("CLAUDE.md")))
+    for folder in sorted(ROOT.iterdir()):
+        if not folder.is_dir() or folder.name.startswith(".") or folder.name in SKIPPED_TOP_DIRS:
+            continue
+        files.extend(sorted(folder.rglob("CLAUDE.md")))
     return files
+
+
+def headings(text: str) -> list[tuple[int, str]]:
+    """Markdown heading lines (1-based number, text), skipping fenced code blocks."""
+    found = []
+    in_fence = False
+    for number, line in enumerate(text.splitlines(), start=1):
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+        elif not in_fence and line.startswith("#"):
+            found.append((number, line))
+    return found
+
+
+def rel(path: Path) -> str:
+    return path.relative_to(ROOT).as_posix()
 
 
 def checked_documents() -> list[Path]:
@@ -137,3 +166,55 @@ def test_architecture_contents_links_every_topic():
     assert topics
     assert [path for path in topics if path not in linked] == []
     assert [path for path in linked if not (ROOT / path).is_file()] == []
+
+
+def test_headings_skip_fenced_code():
+    text = "# Title\ntext\n```\n# comment in code\n```\n## Section\n #not a heading"
+    assert headings(text) == [(1, "# Title"), (6, "## Section")]
+
+
+def test_checked_documents_cover_every_claude_md():
+    checked = {rel(path) for path in checked_documents()}
+    for name in (
+        "CLAUDE.md",
+        "core/db/migrations/CLAUDE.md",
+        "web/routes/CLAUDE.md",
+        "web/templates/CLAUDE.md",
+        f"{ARCH_DIR}/README.md",
+        "docs/RECIPES.md",
+    ):
+        assert name in checked
+    assert not any(name.split("/")[0] in SKIPPED_TOP_DIRS for name in checked)
+
+
+def test_each_claude_md_fits_its_budget():
+    files = claude_files()
+    sizes = {rel(path): path.stat().st_size for path in files}
+    too_big = [f"{name}: {size} B" for name, size in sizes.items() if size > CLAUDE_MD_MAX_BYTES]
+    assert too_big == []
+    assert sum(sizes.values()) <= CLAUDE_MD_TOTAL_MAX_BYTES, sorted(
+        sizes.items(), key=lambda item: -item[1]
+    )
+
+
+def test_doc_lines_are_short():
+    documents = claude_files() + sorted((ROOT / ARCH_DIR).glob("*.md"))
+    long_lines = [
+        f"{rel(document)}:{number}: {len(line)} chars"
+        for document in documents
+        for number, line in enumerate(document.read_text(encoding="utf-8").splitlines(), 1)
+        if len(line) > DOC_LINE_MAX_CHARS
+    ]
+    assert long_lines == []
+
+
+def test_doc_headings_are_english():
+    documents = claude_files() + sorted((ROOT / ARCH_DIR).glob("*.md"))
+    documents.append(ROOT / "docs/RECIPES.md")
+    cyrillic = [
+        f"{rel(document)}:{number}: {line}"
+        for document in documents
+        for number, line in headings(document.read_text(encoding="utf-8"))
+        if CYRILLIC_RE.search(line)
+    ]
+    assert cyrillic == []

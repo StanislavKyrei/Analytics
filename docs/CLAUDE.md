@@ -17,4 +17,4 @@ Russian strings code or tests compare: verbatim in backticks (grep `web/`, `core
 - Topic = overview and tables, CLAUDE.md = editing rules; no duplication.
 
 ## Guard
-`tests/test_docs.py`: backtick paths exist (templates skipped), `docs/architecture/migrations.md` table, latest migration in `core/db/migrations/CLAUDE.md`, the `tests/CLAUDE.md` table, contents links, a CLAUDE.md per code folder. Runs in `dev`, no rebuild.
+`tests/test_docs.py`: backtick paths exist, migration lists (`docs/RECIPES.md`), `tests/CLAUDE.md` table, contents links, a CLAUDE.md per code folder; CLAUDE.md size (each, total), line length, no Cyrillic in headings (budgets: constants there). Runs in `dev`.

@@ -14,9 +14,12 @@ Function and status names come from the code; on a mismatch the code is right.
 - `docs/architecture/prompts.md` — prompt versions, active version, snapshots and hashes
 - `docs/architecture/metrics.md` — metrics: versions, `applies_to`, where values come from, recompute
 - `docs/architecture/settings.md` — keys of the `settings` table: meaning, default, readers and writers; the `/settings` page
-- `docs/architecture/digests-forecasts-drafts.md` — digests, stories, channel profile, forecasts, questions, drafts and publishing
+- `docs/architecture/digests.md` — digest schedule, input, build, persistent stories, theses
+- `docs/architecture/channel-profile.md` — channel quick analysis and profile
+- `docs/architecture/questions-forecasts.md` — forecasts, rating and calibration; questions: store, linking, graph, stats, outcome hints, pages
+- `docs/architecture/drafts-publishing.md` — drafts, publishing, Bot API
 - `docs/architecture/telegram.md` — Telegram accounts, bots, targets, notification routes, secret encryption, collector (client, FloodWait, tick, posts, origins)
 - `docs/architecture/system-state.md` — `settings.worker_status` fields and the system state page
 - `docs/architecture/alerts.md` — urgent notifications and anti-spam
 - `docs/architecture/admin-security.md` — admin protection (listen address, `Origin` and `Host` checks) and the read-only MCP server (role `mcp_reader`, tools)
-- `docs/architecture/migrations.md` — table of Alembic migrations, idempotency indexes, foreign keys and checks
+- `docs/architecture/migrations.md` — Alembic migration chain and table of the 3 latest, idempotency indexes, foreign keys and checks

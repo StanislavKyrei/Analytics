@@ -11,6 +11,7 @@
 | `core/collector/` | `test_telegram.py`, `test_channels.py`, `test_store.py`, `test_origins.py`, `test_login.py`, `test_accounts_login.py`, `test_worker_tasks.py`, `test_env_import.py` |
 | `core/` packages | `test_metric_*.py`, `test_digest_*.py`, `test_profile*.py`, `test_questions_*.py` |
 | `core/*.py` | `test_prompts.py`, `test_config.py`, `test_bot.py`, `test_topics.py`, `test_drafts.py`, `test_forecasts.py`, `test_worker_status.py`, `test_secrets_box.py`, `test_secrets_rekey.py`, `test_telegram_setup.py`, `test_alerts.py` |
+| `ops/` | `test_db_inventory.py` |
 | `worker/` | `test_worker_health.py`, `test_worker_status.py`; step order `test_profile_quick.py`; digest-side steps `test_digest_schedule.py` |
 | `web/`, `mcp_server/`, docs | `test_web_*.py`, `test_health.py`; `test_mcp_*.py`; `test_docs.py` (`docs/CLAUDE.md`) |
 

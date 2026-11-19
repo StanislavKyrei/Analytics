@@ -6,7 +6,8 @@ Subfolders have their own `CLAUDE.md`. Tests: `tests/test_<module>.py`.
 | Modules | Topic in `docs/architecture/` |
 |---|---|
 | `secrets_box.py`, `secrets_rekey.py`, `telegram_setup.py`, `env_import.py` | `telegram.md` |
-| `bot.py`, `drafts.py`, `forecasts.py` | `digests-forecasts-drafts.md` |
+| `bot.py`, `drafts.py` | `drafts-publishing.md` |
+| `forecasts.py` | `questions-forecasts.md` |
 | `prompts.py`, `topics.py` | `prompts.md` |
 | `worker_status.py` | `system-state.md` |
 | `alerts.py` | `alerts.md` |

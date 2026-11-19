@@ -5,7 +5,7 @@ Checklists for changes that cross several modules. Each point is a place that is
 ## 1. Table or column
 - Migration `core/db/migrations/versions/NNNN_<what>.py` with `downgrade` (`core/db/migrations/CLAUDE.md`); the model in `core/db/models.py` in the same change (`core/db/CLAUDE.md`).
 - Tests in `tests/test_models.py`: defaults, each `CHECK` and unique index, migration downgrade.
-- `core/db/migrations/CLAUDE.md`: name of the latest migration. `docs/architecture/migrations.md`: a table row, and the index if idempotency rests on it. `tests/test_docs.py` checks both.
+- `core/db/migrations/CLAUDE.md`: name of the latest migration. `docs/architecture/migrations.md`: a table row (the table keeps the 3 latest: drop the oldest), and the index if idempotency rests on it. `tests/test_docs.py` checks both.
 - MCP reads the table → add it to `READER_TABLES` (`mcp_server/db_role.py`). Never add tables with secrets.
 - The column holds a secret → recipe 8.
 

@@ -6,7 +6,8 @@
 - `docs/requests/<ID>.md` requests, `docs/spec/` product specs, `docs/tasks/STATUS.md` + plans in progress.
 
 ## Language
-English: code, identifiers, comments, all CLAUDE.md, `.claude/*`, `docs/architecture/*`, `docs/RECIPES.md`. Russian: UI, `prompts/*.md` (not `prompts/CLAUDE.md`), `README.md`, `docs/README.md`, `docs/CHECKLIST.md`, `docs/DEPLOY.md`, `docs/spec/`, `docs/requests/`, `docs/tasks/` plans, commits.
+English: code, identifiers, comments, all CLAUDE.md, `.claude/*`, `docs/architecture/*`, `docs/RECIPES.md`.
+Russian: UI, `prompts/*.md` (not `prompts/CLAUDE.md`), `README.md`, `docs/README.md`, `docs/CHECKLIST.md`, `docs/DEPLOY.md`, `docs/spec/`, `docs/requests/`, `docs/tasks/` plans, `docs/DB_INVENTORY.md` (dated DB snapshot), commits.
 Russian strings code or tests compare: verbatim in backticks (grep `web/`, `core/`, `tests/` first).
 
 ## Invariants

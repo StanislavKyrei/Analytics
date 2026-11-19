@@ -1,6 +1,6 @@
 # core/digest — digest by stories: schedule, selection, build, answer cleaning, theses
 
-Details: `docs/architecture/digests-forecasts-drafts.md` (Digest sections).
+Details: `docs/architecture/digests.md`.
 
 ## Entry points
 - `schedule.py`: step `digest_step`, pure `due_slot`, `last_digest_error`. `input.py`: `collect_input`, `expired_without_digest`.

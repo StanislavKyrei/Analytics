@@ -29,13 +29,13 @@ Chain: Telegram → `posts` → extraction → metric values and forecasts → d
 - Publishing only from status `approved`, by a person; the worker publishes nothing.
 - A forecast without a question gets its outcome from the author in the admin (`POST /forecasts/{forecast_id}/outcome`); a forecast with a question — via the question (`POST /questions/{question_id}/outcome`). Outcomes are never set automatically.
 - Step details: forecast linking (up to 2 calls of 15 forecasts per tick, `daily` stream first, then `backfill` history), hints (one question per tick, at most `settings.outcome_hints_per_day` in 24 h; the step never sets the outcome),
-  theses, digests — `docs/architecture/digests-forecasts-drafts.md`; tick limits — `docs/architecture/worker-tick.md`.
+  theses, digests — `docs/architecture/digests.md`; tick limits — `docs/architecture/worker-tick.md`.
 
 ## Admin pages for stories and questions
 - `GET /stories`: active stories, 50 per page, `last_seen_at` descending; per row posts, channels, sides by `side_code`.
 - `GET /stories/{id}`: feed by digest; the matrix "channel × thesis" grouped by side: for / against / empty; per pair the position with the latest `digest_id`, then `id`, wins; a cell links to `posts.url`; unknown id → 404.
 - `GET /questions`: 50 per page, filter `open`/`due`/`resolved`, sort by deadline or `самые спорные` (consensus, spread, sides by own posts). `GET /questions/{id}`: forecasts by channel and date.
-- Author actions: `POST /questions/{id}/outcome`, `POST /questions/{id}/merge`, `POST /forecasts/{id}/question` and `.../unlink`, `POST /questions/{id}/hint/accept` and `/hint/reject`. Full list and errors: `docs/architecture/digests-forecasts-drafts.md`.
+- Author actions: `POST /questions/{id}/outcome`, `POST /questions/{id}/merge`, `POST /forecasts/{id}/question` and `.../unlink`, `POST /questions/{id}/hint/accept` and `/hint/reject`. Full list and errors: `docs/architecture/questions-forecasts.md`.
 
 ## Extraction details (`core/extraction/`)
 

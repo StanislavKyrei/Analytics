@@ -55,7 +55,7 @@ Writes `save_*` are `/settings` sections in `web/routes/settings.py` (Admin page
 | `request_pause_seconds` | `request_pause` (`core/collector/channels.py`) | — |
 | `telegram_flood_until` | `flood_until` (`core/collector/worker_tasks.py`, `FLOOD_UNTIL_KEY`) | `run_tick` (same file): `now + seconds + 5 s` |
 | `worker_status` | `build_status` (keeps the previous `last_error`), `system_state` (`web/routes/settings.py`), `worker_banner` (`web/templating.py`) | `write_status` (`core/worker_status.py`, `SETTING_KEY`) from `record_status` (`worker/main.py`) |
-| `digest_attempts` | `_slot_attempts` (`core/digest/schedule.py`) | `digest_step` writes and resets it; `docs/architecture/digests-forecasts-drafts.md` |
+| `digest_attempts` | `_slot_attempts` (`core/digest/schedule.py`) | `digest_step` writes and resets it; `docs/architecture/digests.md` |
 | `env_import` | `import_from_env` (`core/env_import.py`, at worker start), `web/routes/dev.py` | `import_from_env`; `docs/architecture/telegram.md` |
 | `notify_routes` | `notify_routes`, `notify_target` (`core/telegram_setup.py`) | `set_notify_route`; `docs/architecture/telegram.md` |
 | `alerts_state` | `check_and_send` (`core/alerts.py`, `ALERTS_STATE_KEY`) | `check_and_send`, only after a successful send; `docs/architecture/alerts.md` |

@@ -53,7 +53,8 @@ Only `flush`, the caller commits; errors for the author are Russian `ValueError`
 Candidates (read-only):
 - `question_candidates(session, text, deadline, now, exclude=())`: up to `CANDIDATE_LIMIT` (5) questions by descending `similarity(questions.text, text)`, at least `CANDIDATE_MIN_SIMILARITY` (0.15); not merged; no outcome or `resolved_at` within `CANDIDATE_RESOLVED_DAYS` (30).
 - Deadline: the question's deadline is NULL or within `CANDIDATE_DEADLINE_DAYS` (45) of `deadline`; a forecast without a deadline skips this check. Ids in `exclude` are not taken.
-- `pending_forecasts(session, limit, backfill)`: forecasts of the current extraction (`extractions.is_current`), `question_id IS NULL`, `link_attempts < MAX_LINK_ATTEMPTS` (2), post channel not `rejected`, `posts.is_backfill = backfill`; order `posts.date desc, forecasts.id desc`.
+- `pending_forecasts(session, limit, backfill)`: forecasts of the current extraction (`extractions.is_current`), `question_id IS NULL`, `link_attempts < MAX_LINK_ATTEMPTS` (2), `posts.is_backfill = backfill`; order `posts.date desc, forecasts.id desc`.
+  Post channel not idle (`CHANNEL_IDLE_STATUSES`: `paused`, `archived`, `rejected`): forecasts of a sleeping channel wait for it to resume.
 
 Step `forecast_link` (paid, `purpose=forecast_link`; in `LLM_STEPS` of `worker/main.py` after `extraction`; toggle — `STEP_TOGGLES` on `/settings`):
 - `forecast_link_step(session, llm=call_llm, now=None)` returns the number of linked forecasts. First line: `get_setting(session, "forecast_link_enabled", False) is True`, else `0` without reading data or calling the LLM.

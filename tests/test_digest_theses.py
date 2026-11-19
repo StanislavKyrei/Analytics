@@ -290,6 +290,31 @@ def test_input_shape_claims_and_existing_theses(db, world):
     assert {t["thesis_id"] for t in item["theses"]} == set(ids[-10:])
 
 
+@pytest.mark.parametrize("status", ["paused", "archived", "rejected"])
+def test_claims_of_idle_channels_do_not_go_to_theses(db, world, status):
+    ch_c = _channel(db, "c")
+    p_c = _post(db, ch_c, [("1", "Квоты отменят", True)])
+    content = dict(world["digest"].content)
+    story = dict(content["stories"][0])
+    story["positions"] = [
+        *story["positions"],
+        {"channel_id": ch_c.id, "post_ids": [p_c.id], "text": "т"},
+    ]
+    content["stories"] = [story]
+    world["digest"].content = content
+    ch_c.status = status
+    db.flush()
+
+    (item,) = build_theses_input(db, world["digest"])["stories"]
+
+    assert {c["channel_id"] for c in item["claims"]} == {world["ch_a"].id, world["ch_b"].id}
+
+    # With one of the two remaining channels idle too, the story has claims of one channel.
+    world["ch_b"].status = status
+    db.flush()
+    assert build_theses_input(db, world["digest"])["stories"] == []
+
+
 def test_input_limits_claims_per_story_and_stories_per_digest(db):
     ch_a, ch_b = _channel(db), _channel(db)
     many = [(str(i), f"Утверждение {i}", True) for i in range(THESES_MAX_CLAIMS + 10)]

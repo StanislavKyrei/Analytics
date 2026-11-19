@@ -21,7 +21,7 @@ from collections.abc import Callable
 from sqlalchemy import exists, select, update
 from sqlalchemy.orm import Session, aliased
 
-from core.db.models import Channel, Post
+from core.db.models import CHANNEL_IDLE_STATUSES, Channel, Post
 from core.extraction.prefilter import skip_reason
 from core.extraction.reuse import reuse_extraction
 from core.extraction.run import ExtractionBatch, ExtractionFailed, extract_posts, save_results
@@ -45,11 +45,11 @@ _NEWEST_FIRST = (Post.date.desc(), Post.id.desc())
 
 
 def _live_posts(is_backfill: bool, *columns):
-    """Posts waiting for extraction in channels that were not rejected.
+    """Posts waiting for extraction in channels that are not idle (`CHANNEL_IDLE_STATUSES`).
 
     A repost whose original is still `new` waits for it (otherwise it would reach the LLM
-    before the original, whose extraction it can copy). An original in a rejected channel is not
-    waited for: it will never be processed.
+    before the original, whose extraction it can copy). An original in an idle channel (paused,
+    archived, rejected) is not waited for: it is not processed while the channel sleeps.
     """
     root = aliased(Post)
     root_channel = aliased(Channel)
@@ -57,7 +57,7 @@ def _live_posts(is_backfill: bool, *columns):
         root.id == Post.origin_post_id,
         root.status == "new",
         root_channel.id == root.channel_id,
-        root_channel.status != "rejected",
+        root_channel.status.notin_(CHANNEL_IDLE_STATUSES),
     )
     return (
         select(*(columns or (Post,)))
@@ -66,7 +66,7 @@ def _live_posts(is_backfill: bool, *columns):
         .where(
             Post.status == "new",
             Post.is_backfill == is_backfill,
-            Channel.status != "rejected",
+            Channel.status.notin_(CHANNEL_IDLE_STATUSES),
             ~root_waits,
         )
     )

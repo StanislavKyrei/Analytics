@@ -20,3 +20,4 @@
 | P13 | task/P13-dev-loop | выполнено | c713cd3 |
 | P14 | task/P14-docs-en | выполнено | 1156b85 |
 | P15 | task/P15-cleanup-inventory | выполнено | 625b4ec |
+| P17 | task/P17-channel-archive | в работе | — |

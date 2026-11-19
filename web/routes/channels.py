@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from core.collector.channels import (
     CARD_TEXT_MAX,
     approve_review,
+    history_finished,
     queue_channel,
     reject_review,
     update_card,
@@ -45,13 +46,6 @@ PURPOSE_MAX = 200
 CHANNEL_PURPOSE_MAX = 1000
 
 router = APIRouter()
-
-
-def history_finished(channel: Channel) -> bool:
-    """The history backfill is over: the worker sets last_polled_at only when it finishes it."""
-    return channel.status == "active" or (
-        channel.status == "paused" and channel.last_polled_at is not None
-    )
 
 
 def progress_percent(channel: Channel) -> int | None:

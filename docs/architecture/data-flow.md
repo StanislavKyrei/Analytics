@@ -56,7 +56,8 @@ Reposts (`reuse.py`, `reuse_extraction(session, post) -> Extraction | None`, onl
 - `data["reused_from"] = {"post_id", "extraction_id"}` is set after validation: schema models with `extra="ignore"` would drop it silently.
 - Metric values of the original (with its `extraction_id`) are copied via `save_values` only for `active_metrics_for(repost channel)` and the version equal to the metric's current version.
 - The post becomes `skipped` if the original has `skip`, else `done`. Root without an extraction → `None`, normal path. A retry with a ready copy of the same extraction makes no new copy.
-- Copies take no place in `BATCH_SIZE` and count among the step's posts together with pre-filtered ones. `_live_posts` skips a repost whose root is `new` (root channel not `rejected`): it waits for the original.
+- Copies take no place in `BATCH_SIZE` and count among the step's posts together with pre-filtered ones.
+- `_live_posts` takes only posts of channels not in `CHANNEL_IDLE_STATUSES` (`paused`, `archived`, `rejected`) and skips a repost whose root is `new` (root channel not idle): it waits for the original.
 
 Prompt input (`build.py`):
 - `user` = `USER_INSTRUCTION` + `\n\n` + `json.dumps({"posts": [{"id", "date", "text"}]}, ensure_ascii=False)`; post text is only a JSON string value, not request markup (no structure forgery). Same in `core/metrics/only.py`.

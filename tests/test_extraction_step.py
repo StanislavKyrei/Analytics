@@ -340,6 +340,19 @@ def test_rejected_channels_and_done_posts_are_left_alone(db):
     assert _statuses(db, skipped_by_status) == ["new", "done"]
 
 
+@pytest.mark.parametrize("status", ["paused", "archived"])
+def test_idle_channel_posts_are_not_extracted(db, status):
+    _prompt(db)
+    idle = _channel(db, 9903, status=status)
+    posts = [_post(db, idle, 1), _post(db, idle, 2, backfill=True)]
+    llm = FakeLLM()
+
+    assert extraction_step(db, llm=llm) == 0
+
+    assert llm.calls == []
+    assert _statuses(db, posts) == ["new", "new"]
+
+
 # --- worker: LLM steps -----------------------------------------------------------------------
 
 
@@ -614,10 +627,11 @@ def test_repost_of_original_without_extraction_goes_the_ordinary_way(db):
     assert db.scalar(select(Extraction).where(Extraction.post_id == repost.id)).cost_usd == 0.01
 
 
-def test_repost_of_original_in_rejected_channel_does_not_wait(db):
+@pytest.mark.parametrize("status", ["rejected", "paused", "archived"])
+def test_repost_of_original_in_idle_channel_does_not_wait(db, status):
     _prompt(db)
-    a, b = _channel(db, 9751, status="rejected"), _channel(db, 9752)
-    root = _post(db, a, 1)  # `new` forever: its channel is rejected
+    a, b = _channel(db, 9751, status=status), _channel(db, 9752)
+    root = _post(db, a, 1)  # stays `new`: its channel is idle
     repost = _repost(db, b, 2, root)
     llm = FakeLLM()
 

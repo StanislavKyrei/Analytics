@@ -401,6 +401,17 @@ def test_step_selects_only_active_channels_without_profile_and_new_posts(ready):
     assert len(llm.calls) == 1
 
 
+@pytest.mark.parametrize("status", ["paused", "archived", "rejected"])
+def test_step_skips_idle_channels_without_calling_the_model(ready, status):
+    idle = _ready_channel(ready, status=status)
+    llm = FakeLLM()
+
+    assert profile_step(ready, llm=llm) == 0
+
+    ready.refresh(idle)
+    assert idle.profile is None and llm.calls == []
+
+
 def test_step_repeat_does_nothing_and_empty_channel_not_repeated(ready):
     _ready_channel(ready)
     _channel(ready)  # no posts: a profile with statistics only

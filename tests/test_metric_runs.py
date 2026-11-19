@@ -146,6 +146,39 @@ def test_create_run_empty_channels_means_all_not_rejected(db):
     assert create_run(db, metric, [b.id, b.id], None).channel_ids == [b.id]
 
 
+@pytest.mark.parametrize("status", ["paused", "archived"])
+def test_create_run_skips_idle_channels_even_when_chosen(db, status):
+    metric = _metric(db)
+    live = _channel(db, 1)
+    idle = _channel(db, 2, status=status)
+    _posts(db, live, 2)
+    _posts(db, idle, 3)
+
+    assert create_run(db, metric, [], None).total == 2
+    assert count_pending(db, metric, [idle.id], None) == 0
+    assert create_run(db, metric, [live.id, idle.id], None).total == 2
+
+
+@pytest.mark.parametrize("status", ["paused", "archived"])
+def test_run_skips_channel_idled_after_it_was_created(db, status):
+    metric = _metric(db)
+    live = _channel(db, 1)
+    later = _channel(db, 2)
+    live_posts = _posts(db, live, 2)
+    _posts(db, later, 3, start=10)
+    run = create_run(db, metric, [], None)
+    assert run.total == 5
+    later.status = status
+    db.commit()
+    llm = FakeLLM()
+
+    assert metric_runs_step(db, 10, llm=llm) == 2
+
+    assert {i for call in llm.calls for i in call["ids"]} == {p.id for p in live_posts}
+    db.refresh(run)
+    assert (run.status, run.done) == ("done", 2)
+
+
 def test_create_run_validation(db):
     ch = _channel(db, 1)
     with pytest.raises(ValueError, match="включённую"):
@@ -536,10 +569,13 @@ def test_applicable_channel_ids(db):
     rejected = _channel_with_role(db, 3, "news", status="rejected")
     extra = _channel(db, 4)
     extra.role_extra = "news"
+    paused = _channel_with_role(db, 5, "news", status="paused")
+    archived = _channel_with_role(db, 6, "news", status="archived")
     db.flush()
+    idle = [rejected.id, paused.id, archived.id]
 
-    assert applicable_channel_ids(db, metric, []) == [news.id, other.id, extra.id]  # all
-    assert applicable_channel_ids(db, metric, [other.id, rejected.id]) == [other.id, rejected.id]
+    assert applicable_channel_ids(db, metric, []) == [news.id, other.id, extra.id]  # all live
+    assert applicable_channel_ids(db, metric, [other.id, *idle]) == [other.id]  # idle: never
 
     update_metric(db, metric, applies_to={"roles": ["news"]})
     assert applicable_channel_ids(db, metric, []) == [news.id, extra.id]  # role_main or extra

@@ -1,5 +1,7 @@
 from datetime import UTC, date, datetime, timedelta
 
+import pytest
+
 from core.db.models import Channel, Extraction, Post, Question
 from core.questions.candidates import (
     CANDIDATE_LIMIT,
@@ -129,6 +131,19 @@ def test_pending_skips_rejected_channels(db):
     keep = post_forecast(db, channel, 1, 1)
     post_forecast(db, rejected, 1, 1)
     assert ids(pending_forecasts(db, 10, False)) == [keep.id]
+
+
+@pytest.mark.parametrize("status", ["paused", "archived"])
+def test_pending_skips_paused_and_archived_channels(db, status):
+    channel = make_channel(db, 5013)
+    idle = make_channel(db, 5014)
+    idle.status = status
+    db.flush()
+    keep = post_forecast(db, channel, 1, 1)
+    post_forecast(db, idle, 1, 1)
+    post_forecast(db, idle, 2, 1, backfill=True)
+    assert ids(pending_forecasts(db, 10, False)) == [keep.id]
+    assert ids(pending_forecasts(db, 10, True)) == []
 
 
 def test_pending_flow_and_history_are_separate(db):

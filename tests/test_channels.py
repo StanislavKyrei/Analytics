@@ -7,11 +7,16 @@ from sqlalchemy.orm import Session
 
 from core.collector.channels import (
     approve_review,
+    archive_channel,
+    history_finished,
     normalize_username,
+    pause_channel,
     queue_channel,
     reject_review,
     request_pause,
+    resume_channel,
     subtract_months,
+    unarchive_channel,
     update_card,
 )
 from core.collector.cli import main
@@ -208,6 +213,101 @@ def test_reject_review(db: Session):
     assert reject_review(db, ch) is ch
     assert (ch.status, ch.error) == ("rejected", "Отклонён после быстрого анализа")
     assert queue_channel(db, "chan", 1).created is True  # a rejected one does not block
+
+
+# --- pause / resume / archive / unarchive -------------------------------------------------
+
+
+def status_channel(db: Session, status: str, **kw) -> Channel:
+    ch = queue_channel(db, "chan", 1).channel
+    ch.status = status
+    for key, value in kw.items():
+        setattr(ch, key, value)
+    db.flush()
+    return ch
+
+
+@pytest.mark.parametrize("status", ["backfill", "active"])
+def test_pause_channel(db: Session, status):
+    ch = status_channel(db, status)
+    assert pause_channel(db, ch) is ch
+    assert ch.status == "paused"
+
+
+@pytest.mark.parametrize("status", ["new", "review", "paused", "archived", "rejected"])
+def test_pause_channel_other_statuses(db: Session, status):
+    ch = status_channel(db, status)
+    with pytest.raises(ValueError, match="на паузу"):
+        pause_channel(db, ch)
+    assert ch.status == status
+
+
+@pytest.mark.parametrize(("last_polled_at", "expected"), [(NOW, "active"), (None, "backfill")])
+def test_resume_channel_active_or_backfill(db: Session, last_polled_at, expected):
+    ch = status_channel(db, "paused", last_polled_at=last_polled_at)
+    assert resume_channel(db, ch) is ch
+    assert ch.status == expected
+
+
+@pytest.mark.parametrize("status", ["new", "review", "backfill", "active", "archived", "rejected"])
+def test_resume_channel_other_statuses(db: Session, status):
+    ch = status_channel(db, status)
+    with pytest.raises(ValueError, match="Возобновить"):
+        resume_channel(db, ch)
+    assert ch.status == status
+
+
+@pytest.mark.parametrize("status", ["review", "backfill", "active", "paused"])
+def test_archive_channel(db: Session, status):
+    ch = status_channel(db, status)
+    assert archive_channel(db, ch) is ch
+    assert ch.status == "archived"
+
+
+@pytest.mark.parametrize("status", ["new", "archived", "rejected"])
+def test_archive_channel_other_statuses(db: Session, status):
+    ch = status_channel(db, status)
+    with pytest.raises(ValueError, match="В архив"):
+        archive_channel(db, ch)
+    assert ch.status == status
+
+
+def test_unarchive_channel_to_paused(db: Session):
+    ch = status_channel(db, "archived", last_polled_at=NOW)
+    assert unarchive_channel(db, ch) is ch
+    assert ch.status == "paused"
+    resume_channel(db, ch)
+    assert ch.status == "active"  # the finished history is kept
+
+
+def test_unarchive_analyze_only_channel_to_review(db: Session):
+    ch = review_channel(db)
+    archive_channel(db, ch)
+    assert unarchive_channel(db, ch) is ch
+    assert ch.status == "review"
+
+
+@pytest.mark.parametrize("status", ["new", "review", "backfill", "active", "paused", "rejected"])
+def test_unarchive_channel_other_statuses(db: Session, status):
+    ch = status_channel(db, status)
+    with pytest.raises(ValueError, match="не в архиве"):
+        unarchive_channel(db, ch)
+    assert ch.status == status
+
+
+def test_history_finished():
+    assert history_finished(Channel(status="active"))
+    assert history_finished(Channel(status="paused", last_polled_at=NOW))
+    assert not history_finished(Channel(status="paused"))
+    assert not history_finished(Channel(status="backfill", last_polled_at=NOW))
+
+
+def test_queue_channel_returns_archived_channel(db: Session):
+    ch = status_channel(db, "archived")
+    again = queue_channel(db, "@Chan", 6)
+    assert again.created is False
+    assert again.channel.id == ch.id and again.channel.status == "archived"
+    assert db.scalar(select(func.count()).select_from(Channel)) == 1
 
 
 # ---- update_card ----

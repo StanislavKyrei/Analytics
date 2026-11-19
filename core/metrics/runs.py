@@ -6,7 +6,8 @@ All state lives in the database, so a restarted worker simply continues: the set
 do is "posts of the run without a value of this metric version".
 
 Posts for a run: posts of the run's channels that the metric applies to (`applicable_channel_ids`;
-empty `channel_ids` = all channels that are not rejected), `status = 'done'`, with a current
+empty `channel_ids` = all channels that are not idle; idle ones, `CHANNEL_IDLE_STATUSES`, are
+skipped even when chosen or idled after the run was created), `status = 'done'`, with a current
 extraction, dated not earlier than `since` (`None` = the whole history), without a value of this
 metric version, newest first: order `(Post.date desc, Post.id desc)`.
 
@@ -26,7 +27,15 @@ from datetime import UTC, date, datetime, time
 from sqlalchemy import exists, func, select, tuple_
 from sqlalchemy.orm import Session
 
-from core.db.models import Channel, Extraction, Metric, MetricRun, MetricValue, Post
+from core.db.models import (
+    CHANNEL_IDLE_STATUSES,
+    Channel,
+    Extraction,
+    Metric,
+    MetricRun,
+    MetricValue,
+    Post,
+)
 from core.llm_gateway import (
     BudgetExceeded,
     LLMAuthError,
@@ -51,20 +60,24 @@ def applicable_channel_ids(
 ) -> list[int]:
     """Channels of a run that the metric applies to (`core.metrics.types.applies`), sorted by id.
 
-    `channel_ids` empty = all channels that are not rejected.
+    `channel_ids` empty = all channels that are not idle; idle channels (`CHANNEL_IDLE_STATUSES`:
+    `paused`, `archived`, `rejected`) are left out even when chosen explicitly.
     """
-    stmt = select(Channel).order_by(Channel.id)
+    stmt = select(Channel).where(Channel.status.notin_(CHANNEL_IDLE_STATUSES)).order_by(Channel.id)
     if channel_ids:
         stmt = stmt.where(Channel.id.in_([int(i) for i in channel_ids]))
-    else:
-        stmt = stmt.where(Channel.status != "rejected")
     return [ch.id for ch in session.scalars(stmt) if applies(metric, ch)]
 
 
 def _remaining_posts(metric_id: int, version: int, channel_ids: Sequence[int], since: date | None):
-    """Select of posts of the given channels that still need a value of (metric, version)."""
+    """Select of posts of the given channels that still need a value of (metric, version).
+
+    Posts of idle channels are left out too: a run created earlier skips a channel paused or
+    archived since.
+    """
     stmt = select(Post).where(
         Post.channel_id.in_(list(channel_ids)),
+        exists().where(Channel.id == Post.channel_id, Channel.status.notin_(CHANNEL_IDLE_STATUSES)),
         Post.status == "done",
         exists().where(Extraction.post_id == Post.id, Extraction.is_current),
         ~exists().where(
@@ -97,7 +110,7 @@ def create_run(
 ) -> MetricRun:
     """Create a `pending` run for the current version of an active metric.
 
-    `channel_ids` empty = all channels that are not rejected; `since` None = the whole history.
+    `channel_ids` empty = all channels that are not idle; `since` None = the whole history.
     `total` = posts that have no value of this metric version yet. Flushes, the caller commits.
     """
     if metric.status != "active":

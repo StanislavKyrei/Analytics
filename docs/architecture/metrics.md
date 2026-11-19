@@ -39,7 +39,8 @@ a change of a channel role or of the scope acts from the next batch; saved value
 
 ## Backfill runs (`core/metrics/runs.py`, table `metric_runs`)
 - `create_run` (admin) — only for an `active` metric; stores `metric_version`; `total` — posts without a value of this version, a snapshot at creation.
-  Empty `channel_ids` — all channels except `rejected` where the metric applies; `since` — lower bound of the post date.
+  Empty `channel_ids` ("all channels") — all channels that are not idle (`CHANNEL_IDLE_STATUSES`: `paused`, `archived`, `rejected`) where the metric applies; `since` — lower bound of the post date.
+  Idle channels are skipped even when chosen, and a run skips a channel that became idle after it was created (`applicable_channel_ids`, `_remaining_posts`); the recompute form does not list them (the trial run still does).
 - Statuses (`METRIC_RUN_STATUSES`): `pending` → `running` → `done` / `stopped`.
   Posts `done` with a current extraction are taken, newest first (`Post.date desc, Post.id desc`).
   The worker step is `metric_runs_step` (`metric_runs`, `worker/main.py`).

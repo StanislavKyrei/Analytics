@@ -34,6 +34,7 @@ from web.app import app
 from web.deps import get_llm, get_session
 from web.routes.metrics import (
     NO_GROUP,
+    _trial_channels,
     build_applies_to,
     group_metrics,
     history_view,
@@ -715,6 +716,24 @@ def test_metric_page_has_runs_block_only_for_active(client, db: Session):
     set_status(db, draft, "draft")
     db.commit()
     assert "Посчитать для истории" not in client.get(f"/metrics/{draft.id}").text
+
+
+def test_runs_form_lists_no_idle_channels_trial_keeps_them(client, db: Session):
+    metric, channel, _ = run_setup(db)
+    idle = {
+        status: make_channel(db, tg_id=7100 + i, title=f"Спящий {status}")
+        for i, status in enumerate(("paused", "archived", "rejected"))
+    }
+    for status, ch in idle.items():
+        ch.status = status
+    db.commit()
+    page = client.get(f"/metrics/{metric.id}").text
+    assert f'name="channels" value="{channel.id}"' in page
+    for ch in idle.values():
+        assert f'name="channels" value="{ch.id}"' not in page
+    trial = _trial_channels(db)  # a trial run is an author action: paused and archived stay
+    assert idle["paused"] in trial and idle["archived"] in trial
+    assert idle["rejected"] not in trial
 
 
 def test_runs_estimate_counts_posts_and_price(client, db: Session):

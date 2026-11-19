@@ -15,16 +15,16 @@ Reactions of these steps to the other gateway exceptions: `docs/architecture/llm
 
 ## Digest: input (`core/digest/input.py`)
 - `collect_input` returns `(data, ids, left)`: model input, ids of the posts sent to the model, count of posts left over. The only post↔digest link is `posts.digest_id`.
-- A post waits for a digest if it is `done`, not `is_backfill`, its current extraction is not `skip`, `digest_id IS NULL`, `deleted_at IS NULL` (not deleted in Telegram), `origin_post_id IS NULL` (own posts only: a repost of a post in the base never gets `digest_id`)
-  and `posts.created_at` (collection time, not `posts.date`) is within `MAX_AGE` (72 h).
+- A post waits for a digest if it is `done`, not `is_backfill`, its current extraction is not `skip`, `digest_id IS NULL`, `deleted_at IS NULL` (not deleted in Telegram), `origin_post_id IS NULL` (own posts only: a repost of a post in the base never gets `digest_id`),
+  its channel is not idle (`CHANNEL_IDLE_STATUSES`: paused, archived, rejected) and `posts.created_at` (collection time, not `posts.date`) is within `MAX_AGE` (72 h).
 - `expired_without_digest` (status field `digest_expired_7d`): posts that left the `MAX_AGE` window without a digest within `EXPIRED_WINDOW` (7 days).
-- `expired_without_digest` has the same `deleted_at` and `origin_post_id` conditions: one "post waits" rule in both places. `estimate_input_posts` (digests page counter) goes through `collect_input`.
+- `expired_without_digest` has the same `deleted_at`, `origin_post_id` and idle-channel conditions: one "post waits" rule in both places. `estimate_input_posts` (digests page counter) goes through `collect_input`.
 - At most `MAX_POSTS` (400) newest by `posts.date` go to the model and get `digest_id`; the rest wait for the next digest while within `MAX_AGE`. `content["left_posts"]` = posts left (missing in old digests, read as 0), `content["input_posts"]` = posts sent.
 - The digest page shows `Ждут следующей сводки: N` when N > 0.
 - A late-collected post goes to the nearest digest; a post older than `MAX_AGE` (also one cut by `MAX_POSTS` that consecutive digests did not pick up) never does.
 - Only claims and events with `quote_ok is True` go to the model.
 - A post element has `"forwarded": true` only for a forward from a channel outside the base (`fwd_from_chat_id IS NOT NULL`, `origin_post_id IS NULL`); others lack the key. `channels[id]` has `title`, `role`, `side_code`, `school` (`None` if unset).
-- Trial (`digest=`) takes the posts of that digest by `digest_id`, without waiting rules, `MAX_AGE`, `deleted_at` or repost filters, so it never sees left-over posts. A post already in a digest stays there after deletion in Telegram.
+- Trial (`digest=`) takes the posts of that digest by `digest_id`, without waiting rules, `MAX_AGE`, `deleted_at`, repost or channel-status filters, so it never sees left-over posts. A post already in a digest stays there after deletion in Telegram.
 - `period_for` and `period_from`/`period_to` are for display only; selection never uses the period. Re-extraction (`save_results` in `core/extraction/run.py`) does not reset `digest_id`: a post never goes to a digest twice.
 
 ## Digest: build and cleaning (`core/digest/build.py`)
@@ -61,7 +61,7 @@ Reactions of these steps to the other gateway exceptions: `docs/architecture/llm
 ## Digest: theses (`core/digest/theses.py`)
 - `theses_step(session, llm, now)`: step `theses` after `digest` (`LLM_STEPS`), `purpose=theses`, priority `daily`. First action: `get_setting(session, "theses_enabled", False) is True`, else `0` without reads or calls.
 - Takes only the newest digest with `created_at` within `THESES_MAX_AGE` (48 h), `theses_at IS NULL` and `theses_attempts < MAX_RUNS` (2). One call per digest.
-- Input (`build_theses_input`): up to `THESES_MAX_STORIES` (10) stories with `story_id` of an existing row, ≥ `THESES_MIN_CHANNELS` (2) channels in positions and claims (`quote_ok is True`, current extractions of position posts) of ≥ 2 channels.
+- Input (`build_theses_input`): up to `THESES_MAX_STORIES` (10) stories with `story_id` of an existing row, ≥ `THESES_MIN_CHANNELS` (2) channels in positions and claims (`quote_ok is True`, current extractions of position posts, channels not idle: `CHANNEL_IDLE_STATUSES`) of ≥ 2 channels.
 - Per story up to `THESES_MAX_CLAIMS` (40) claims and `THESES_HISTORY` (10) latest theses. `ref` = `"<post_id>:<claim_id>"`. No such stories → `theses_at = now` without a call (a story with claims of one channel only is not sent either).
 - `parse_theses(data, input)`: not an object `{"stories": [...]}` → `ThesesSchemaError`. A foreign or repeated `story_id` drops the story; a `thesis_id` not among this story's theses → a new thesis, a repeated `thesis_id` → dropped.
 - A `ref` not among the story's claims → dropped; a `ref` in both `support` and `oppose` → removed from both; a thesis with refs of fewer than 2 channels, empty `text` or beyond `THESES_PER_STORY_MAX` (5) → dropped; all with `log.warning`.

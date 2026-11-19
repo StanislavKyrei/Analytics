@@ -1,4 +1,4 @@
-"""Metric-only mode: one metric, a batch of posts, no extraction (P2.md, section "Метрики").
+"""Metric-only mode: one metric, a batch of posts, no extraction.
 
 `run_metric_only` calls the model and checks the answer; it saves nothing. Used for the trial run
 and for recomputing history. The LLM gateway commits the session after writing `llm_usage`, so the

@@ -1,4 +1,4 @@
-"""Pre-filter before the LLM call (P2.md, item 4): cheap checks that skip a post."""
+"""Pre-filter before the LLM call: cheap checks that skip a post."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Building a digest: one LLM call over the posts waiting for a digest (P2.md, "Сводка").
+"""Building a digest: one LLM call over the posts waiting for a digest.
 
 `build_digest` collects the input, asks the model for stories, drops everything that is not
 backed by the input (foreign post ids, foreign channels, empty positions and stories), sorts

@@ -536,7 +536,7 @@ class Digest(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     period_from: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     period_to: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    # {"stories": [...]}, see docs/requests/P2.md, section "Сводка".
+    # {"stories": [...]}.
     content: Mapped[dict] = mapped_column(JSONB)
     # Set once the bot notification has been sent.
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

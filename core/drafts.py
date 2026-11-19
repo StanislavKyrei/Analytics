@@ -1,4 +1,4 @@
-"""Channel post drafts made from one digest story (P2.md, "Черновики").
+"""Channel post drafts made from one digest story.
 
 `create_draft` collects the story, the positions, the confirmed quotes of the story posts and
 their links, asks the model for the text of a Telegram post and stores a `Draft` with status

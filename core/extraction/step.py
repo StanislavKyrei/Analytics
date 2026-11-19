@@ -1,4 +1,4 @@
-"""Worker step: extraction of new posts (P2.md, item 4).
+"""Worker step: extraction of new posts.
 
 Order of work: first posts of the current flow (`is_backfill = false`, newest first), then
 history (`is_backfill = true`, newest first). A batch is up to `BATCH_SIZE` posts of one channel

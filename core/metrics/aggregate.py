@@ -1,6 +1,6 @@
 """Monthly aggregation of metric values for the charts on the channel page.
 
-Only the current version of a metric is used (P2.md: charts show the current version by
+Only the current version of a metric is used (charts show the current version by
 default). Months are calendar months of the post date in UTC, keys look like "2026-11".
 Volumes are small, so the grouping is done in Python over one query.
 """

@@ -1,4 +1,4 @@
-"""Response schema of base extraction (P2.md, section "Схема базового извлечения")."""
+"""Response schema of base extraction."""
 
 from __future__ import annotations
 

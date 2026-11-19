@@ -1,6 +1,6 @@
 # core/profile — разбор канала: быстрый анализ при подключении и профиль активного канала
 
-Когда шаги выбирают канал и что делают при ошибках шлюза — `docs/ARCHITECTURE.md`, «Сводки, профиль, прогнозы, черновики» и «Шлюз LLM». Здесь только то, что нужно знать при правке кода.
+Когда шаги выбирают канал и что делают при ошибках шлюза — `docs/architecture/digests-forecasts-drafts.md` и `docs/architecture/llm-gateway.md`. Здесь только то, что нужно знать при правке кода.
 
 ## Точки входа
 - `core/profile/quick.py`: `quick_analysis_step` — шаг воркера `channel_quick` (первый в `LLM_STEPS`, `worker/main.py`, до 5 каналов за тик). `analyze_quick` — один канал; `clean_suggestion` — очистка ответа.
@@ -31,4 +31,4 @@
 ## Связи
 - `core/llm_gateway/CLAUDE.md`: `call_llm`, `LLMBadResponse`, `LLMRejected`; `core/db/CLAUDE.md`: `Channel.quick`, `Channel.profile`, `CHANNEL_VERDICTS`; `core/collector/CLAUDE.md`: запись `quick["sample"]`; `core/metrics/CLAUDE.md`: `aggregate_rows`.
 - `core/prompts.py`: `active_prompt` для `channel_quick` и `profile`; `web/routes/channels.py`: решение по каналу (`review` → `backfill`), «Повторить анализ», «Пересчитать».
-- `docs/ARCHITECTURE.md`: «Статусы каналов и постов», «Сводки, профиль, прогнозы, черновики».
+- `docs/architecture/statuses.md`, `docs/architecture/digests-forecasts-drafts.md`.

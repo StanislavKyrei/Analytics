@@ -26,7 +26,7 @@ PATH_RE = re.compile(
 )
 MIGRATION_RE = re.compile(r"`(\d{4}_\w+\.py)`")
 TEST_FILE_RE = re.compile(r"`(test_[\w*]+\.py)`")
-HEADING_RE = re.compile(r"^## (.+)$", re.MULTILINE)
+ARCH_DIR = "docs/architecture"
 
 
 def read(relative: str) -> str:
@@ -41,8 +41,9 @@ def claude_files() -> list[Path]:
 
 
 def checked_documents() -> list[Path]:
-    extra = ("docs/ARCHITECTURE.md", "docs/RECIPES.md", "docs/README.md")
-    return claude_files() + [ROOT / name for name in extra]
+    extra = ("docs/RECIPES.md", "docs/README.md")
+    topics = sorted((ROOT / ARCH_DIR).glob("*.md"))
+    return claude_files() + topics + [ROOT / name for name in extra]
 
 
 def referenced_paths(text: str) -> set[str]:
@@ -52,13 +53,6 @@ def referenced_paths(text: str) -> set[str]:
         for path in found
         if path not in EXAMPLE_PATHS and not any(mark in path for mark in TEMPLATE_MARKS)
     }
-
-
-def section(text: str, heading: str) -> str:
-    """Text of the `## heading` section up to the next `## ` heading."""
-    start = text.index(f"## {heading}\n")
-    end = text.find("\n## ", start + 1)
-    return text[start:] if end == -1 else text[start:end]
 
 
 def migration_files() -> list[str]:
@@ -116,7 +110,7 @@ def test_last_migration_is_named_in_db_claude_md():
 
 def test_architecture_lists_every_migration():
     files = migration_files()
-    text = section(read("docs/ARCHITECTURE.md"), "Миграции")
+    text = read(f"{ARCH_DIR}/migrations.md")
     rows = [line for line in text.splitlines() if line.startswith("| ")]
     listed = sorted(name for line in rows for name in MIGRATION_RE.findall(line))
     assert listed == files
@@ -134,14 +128,12 @@ def test_every_test_file_is_in_the_module_table():
     assert stale == []
 
 
-def test_architecture_sections_named_in_root_claude_md_exist():
-    lines = [
-        line
-        for line in read("CLAUDE.md").splitlines()
-        if line.startswith("- `docs/ARCHITECTURE.md`") and "Разделы:" in line
-    ]
-    assert len(lines) == 1
-    named = re.findall(r"«([^»]+)»", lines[0].split("Разделы:", 1)[1])
-    assert named
-    headings = set(HEADING_RE.findall(read("docs/ARCHITECTURE.md")))
-    assert [name for name in named if name not in headings] == []
+def test_architecture_contents_links_every_topic():
+    contents = read(f"{ARCH_DIR}/README.md")
+    linked = sorted(p for p in referenced_paths(contents) if p.startswith(f"{ARCH_DIR}/"))
+    topics = sorted(
+        f"{ARCH_DIR}/{f.name}" for f in (ROOT / ARCH_DIR).glob("*.md") if f.name != "README.md"
+    )
+    assert topics
+    assert [path for path in topics if path not in linked] == []
+    assert [path for path in linked if not (ROOT / path).is_file()] == []

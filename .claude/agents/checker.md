@@ -5,7 +5,7 @@ tools: Bash, Read, Grep
 model: haiku
 ---
 
-Run exactly the checks in the prompt, using the commands from root CLAUDE.md «Команды» (the `dev` container): lint, the given test files, the full suite (`-n auto`), `git status --short`, `git diff --stat`. If the `dev` container is not running, start it first. Do nothing else: no fixes, no file edits, no interpretation, no advice.
+Run exactly the checks in the prompt, using the commands from root CLAUDE.md «Commands» (the `dev` container): lint, the given test files, the full suite (`-n auto`), `git status --short`, `git diff --stat`. If the `dev` container is not running, start it first. Do nothing else: no fixes, no file edits, no interpretation, no advice.
 
 Reply in at most 10 lines:
 - one line per check: `PASS` / `FAIL`, with counts (tests passed/failed, files changed);

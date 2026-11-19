@@ -1,0 +1,31 @@
+# Тик воркера
+
+При старте (до первого тика) `main()` зовёт `sync_prompts_at_startup`, затем `import_at_startup` (`core/env_import.py`): разовый импорт Telegram-переменных из `.env` в базу, ошибка логируется и не останавливает воркер; итог — одна строка `env import: …` (подписи без значений). Подробности — «Telegram: аккаунты, боты, цели».
+
+`tick()` в `worker/main.py` вызывается раз в `TICK_SECONDS` = 60 с (`python -m worker.main`); `--once` — один тик и выход, `--force-poll` — см. ниже. Исключение в тике логируется, цикл продолжается.
+
+Порядок:
+1. Сбор: `run_tick` (`core/collector/worker_tasks.py`) — на каждом тике читает **активный аккаунт** Telegram из `tg_accounts` (смена аккаунта в админке применяется со следующего тика; нет активного → `no_account`, статус не `authorized` → `not_authorized`, секреты не читаются → `secret_unreadable`, `settings.telegram_flood_until` в будущем → `flood_wait`, без подключения; подключение при `not_authorized` от сервера переводит аккаунт в `error`; успешное пишет `last_check_at` и `me`). Далее — разбор каналов `new` (в т. ч. `analyze_only`), по одной пачке истории у `backfill` (включая только что разобранные), опрос `active`, у которых `last_polled_at` старше `poll_interval_hours`, затем повторный обход `active`, у которых `last_recheck_at` пуст или старше `recheck_interval_hours` (`recheck_step`: посты с `date` не старше `recheck_window_days` и `deleted_at IS NULL` читаются через `fetch_by_ids`; найденным обновляются `views`, `forwards`, `reactions` и правка текста через `apply_text_change`, пропавшим ставится `deleted_at`, строка остаётся; `last_recheck_at = now`; канал, закончивший историю, получает `last_recheck_at = now`; `TickResult.rechecked` — число опрошенных постов; без LLM). Ошибка одного канала откатывается, остальные идут дальше. FloodWait Telegram до 30 с (`FLOOD_WAIT_INLINE_MAX`) `_request` пережидает внутри тика (сон `seconds + 5 с`, до 2 повторов); дольше — `FloodWaitTooLong` прерывает сбор тика (откат, `telegram_flood_until = now + seconds + 5 с`, код `flood_wait`), а следующие тики пропускают Telegram-часть до этого времени без подключения и запросов (правило 5: ждём указанное время). Шаги LLM, сводка и уведомления идут как обычно.
+2. Шаги LLM `LLM_STEPS` по порядку: `channel_quick` → `extraction` → `forecast_link` → `metric_runs` → `digest` → `theses` → `outcome_hint` → `profile` (каждый в своей сессии и своём `try`; платные шаги с флажком в `settings` — `forecast_link`, `theses`, `outcome_hint` — при снятом флажке возвращают 0 без чтения данных и без LLM).
+3. `record_status` — запись состояния системы.
+4. Срочные уведомления: `_send_alerts(status)` — `core/alerts.check_and_send` по только что записанному статусу, в своей сессии с `commit`; без статуса (запись не удалась) шаг пропускается; любое исключение логируется, тик не падает. В лог попадают только имена отправленных событий.
+5. Пинг внешнего монитора: `ping_healthcheck(settings, status)` — если задан `HEALTHCHECK_URL`, GET на него, а при `status is None`, `telegram != "ok"` или `deepseek != "ok"` — на `<url>/fail` (в т. ч. `flood_wait`); таймаут 5 с; любое исключение глотается, в лог — только имя класса (URL содержит токен). Без `HEALTHCHECK_URL` запросов нет.
+
+Пульс: `touch_heartbeat()` (`worker/main.py`) обновляет mtime файла `HEARTBEAT_PATH` (`/tmp/heartbeat`; ошибки глотаются) после сбора, после каждого шага LLM (внутри `run_llm_steps`, параметр `heartbeat`, в том числе после упавшего шага) и после `record_status`. Healthcheck контейнера `worker` (`docker-compose.yml`): `python -c` проверяет, что mtime `/tmp/heartbeat` не старше 30 мин (1800 с); файла нет или он старше — `unhealthy` (`interval` 60 с, `timeout` 10 с, `retries` 3, `start_period` 120 с). Сам Docker контейнер не перезапускает — это делает cron на сервере (`docs/DEPLOY.md`). Логи всех сервисов ротируются драйвером `json-file` (`max-size` 10m, `max-file` 5; якорь `x-logging` в compose).
+
+Лимиты за тик:
+- `EXTRACTION_BATCHES_PER_TICK` = 10 пачек извлечения (в пачке до `BATCH_SIZE` = 8 постов; сначала поток (`is_backfill=false`), затем история).
+- `METRIC_RUN_BATCHES_PER_TICK` = 10 пачек пересчёта метрик (на все заявки вместе).
+- `quick_analysis_step` и `profile_step` — по 5 каналов (`max_channels`); `digest_step` — не более одной сводки; `theses_step` — одна сводка и один вызов LLM за тик; `forecast_link_step` — до `FORECAST_LINK_CALLS_PER_TICK` = 2 вызовов по `FORECAST_LINK_BATCH` = 15 прогнозов; `outcome_hint_step` — один вопрос за тик (не больше `outcome_hints_per_day` за скользящие 24 ч).
+
+`run_llm_steps(settings, session_factory, steps=None, heartbeat=touch_heartbeat)` возвращает `LLMStepsResult` (`results`, `auth_failed`, `last_error`):
+- Перед шагами в своей сессии проверяется модель каждого шага (`registry.model_ready`; маршрут шага — `STEP_ROUTES`: `channel_quick`, `extraction`, `forecast_link`, `metric_runs` → `metric_run`, `digest`, `theses`, `outcome_hint`, `profile`; нет своей модели — `default`). Модель не готова (нет ключа, выключена модель или провайдер) — пропускается только этот шаг, остальные идут; `log.warning` один раз за процесс на пару (шаг, причина) (`_warned`). Сбой самой проверки (нет базы) — `log.exception`, все шаги пропущены. `DEEPSEEK_API_KEY` годится только как запасной ключ провайдера `kind = deepseek` без ключа в базе.
+- `LLMAuthError` — предупреждение, `auth_failed=True`, оставшиеся шаги тика пропускаются; следующий тик пробует снова.
+- `BudgetExceeded` — предупреждение, шаг стоит до следующего тика; остальные шаги идут. `PeakHoursDeferred` — info, то же самое. Ни то, ни другое не пишется в `last_error`.
+- Любое другое исключение — `log.exception`, `last_error = (шаг, текст)`, следующие шаги идут.
+- Что делают сами шаги при ошибках шлюза — в таблице раздела «Шлюз LLM».
+
+`force_poll`: `run_tick` опрашивает все `active` каналы, не дожидаясь `poll_interval_hours`. В режиме цикла флаг действует на каждый тик; compose запускает воркер без него.
+
+`record_status` (`worker/main.py`) в конце тика пишет `settings.worker_status` через `build_status`/`write_status` (`core/worker_status.py`); сбой записи логируется и не пробрасывается (возвращает записанный статус или `None`). Ошибка шага LLM приоритетнее ошибки сбора; без новой ошибки сохраняется прежняя. Поля — в разделе «Состояние системы».
+

@@ -18,3 +18,4 @@
 | P11 | task/P11-stories-questions | выполнено | 4ac3d6f |
 | P12 | task/P12-cleanup | выполнено | 73093a9 |
 | P13 | task/P13-dev-loop | выполнено | c713cd3 |
+| P14 | task/P14-docs-en | в работе | — |

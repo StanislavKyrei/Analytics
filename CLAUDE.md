@@ -1,114 +1,64 @@
-# geo-analytics — система анализа Telegram-каналов
+# geo-analytics — Telegram channel analysis
 
-## Что это
-Админка для автора и 2 человек. Собирает посты ~30 публичных Telegram-каналов (ru/en), извлекает из каждого поста краткий итог, утверждения, прогнозы, цифры и события (LLM — по выбору автора, по умолчанию DeepSeek), считает метрики, которые автор задаёт в админке текстом, дважды в день собирает сводку по сюжетам. Telegram — только источник данных; публикация в канал автора — только после его одобрения.
-Интерфейс, промпты для LLM и документация — на русском.
+## What it is
+Admin app (author + 2): posts of ~30 public Telegram channels (ru/en) → LLM extraction (summary, claims, forecasts, figures, events), author's text metrics, digest by stories twice a day. Posting to his channel only once he approves.
 
-## Главный принцип — простота
-- Один язык: Python. Без Node, без сборки фронта.
-- Три контейнера: `db` (PostgreSQL 16), `web` (админка), `worker` (сбор, извлечение, сводки).
-- Очередь — это статус в строке (`posts.status`, `channels.status`), а не отдельная система задач.
-- Метрики и промпты — данные в базе, а не код. Новая метрика или новая версия промпта не требует правки кода.
-- Если задачу можно решить проще — решай проще и напиши в отчёте, что упростил.
+## Simplicity
+Python only, no frontend build. Containers `db`, `web`, `worker`. Queue = row status (`posts.status`, `channels.status`). Metrics and prompts are DB data, not code. Simpler wins; name it in the report.
 
-## Стек
-- Python 3.12, FastAPI, Jinja2, HTMX (подключается тегом `<script>`), SQLAlchemy 2 + Alembic, psycopg 3, pydantic v2, pydantic-settings, httpx, pytest, ruff
-- Версии всех зависимостей закреплены в `constraints.txt` (Dockerfile ставит с `-c constraints.txt`); обновление — отдельной задачей
-- PostgreSQL 16 (образ `postgres:16`). Поиск — встроенный полнотекстовый (tsvector). Без pgvector, TimescaleDB, Redis
-- Telethon (версия закреплена) — только в `core/collector`
-- `cryptography` (Fernet) — только в `core/secrets_box.py`: шифрование секретов в базе
-- LLM: OpenAI-совместимые API через SDK `openai`, по умолчанию DeepSeek — только через `core/llm_gateway`; провайдеры, модели и назначения моделей на задачи — данные в базе, правятся в админке («Модели LLM», `/llm`)
-- Telegram Bot API — обычные HTTP-запросы через httpx, без библиотек ботов
-- Графики — ECharts тегом `<script>` (`web/static/echarts.min.js`)
-- Запуск: docker compose. Разработка в Windows (Docker Desktop), репозиторий D:\Project\Analytics. Секреты окружения — в `.env` в корне (вне git); секреты Telegram и ключи LLM — в базе зашифрованными, вводятся в админке (`/dev`, `/llm`); Telegram-переменные `.env` и файл сессии в `secrets/` нужны только для разового импорта
+## Stack
+Python 3.12, FastAPI, Jinja2, HTMX + ECharts via `<script>`, SQLAlchemy 2 + Alembic; pinned in `constraints.txt` (bumps: separate task).
+PostgreSQL 16, tsvector search; no pgvector, TimescaleDB, Redis. Telethon only in `core/collector`, Fernet only in `core/secrets_box.py`, SDK `openai` only in `core/llm_gateway`; Bot API via httpx.
 
-## Структура
-```
-core/                     общий Python-пакет; файлы верхнего уровня (config, secrets_box, telegram_setup, bot, drafts, forecasts, prompts, topics, worker_status, alerts) → свой CLAUDE.md
-  db/                     модели, сессия, settings.py (единственный доступ к таблице settings), миграции → свой CLAUDE.md
-  collector/              Telethon: история и опрос новых постов, вход в аккаунт → свой CLAUDE.md
-  llm_gateway/            единственная точка вызова LLM; провайдеры, модели и назначения в базе → свой CLAUDE.md
-  extraction/             prefilter → сборка промпта → извлечение → цитаты → свой CLAUDE.md
-  metrics/                метрики: типы, версии, пробный прогон, пересчёт → свой CLAUDE.md
-  digest/                 сводки по расписанию и сюжеты → свой CLAUDE.md
-  questions/              вопросы: канонические прогнозы, привязка, исходы → свой CLAUDE.md
-  profile/                быстрый анализ канала и профиль → свой CLAUDE.md
-web/                      админка: app.py, routes/, templates/ (_*.html — части для HTMX), static/, templating.py → свой CLAUDE.md
-worker/main.py            цикл воркера: тик раз в минуту → свой CLAUDE.md
-mcp_server/               MCP-сервер для Claude, только чтение → свой CLAUDE.md
-prompts/                  стартовые тексты промптов <kind>_v<N>.md → свой CLAUDE.md
-tests/                    pytest на реальном PostgreSQL → свой CLAUDE.md
-ops/                      backup.sh, restore-check.sh, deploy.sh — bash для сервера → свой CLAUDE.md
-docs/                     ARCHITECTURE.md, RECIPES.md, CHECKLIST.md, DEPLOY.md, spec/, requests/ → свой CLAUDE.md
-docs/tasks/               STATUS.md и планы заданий в работе; законченный план удаляется, история — в git
-.claude/                  агенты implementer и checker, команды /task и /auto, settings.json
-```
-Корень: `Dockerfile`, `docker-compose.yml`, `Makefile`, `alembic.ini`, `pyproject.toml`, `constraints.txt`, `.mcp.json`, `.env.example`.
+## Map
+- `core/` shared; `db`, `collector`, `llm_gateway`, `extraction`, `metrics`, `digest`, `questions`, `profile`
+- `web/` admin · `worker/` tick loop · `mcp_server/` read-only MCP · `prompts/` seed prompts · `tests/` · `ops/` server bash
+- `docs/architecture/README.md` topics (read only needed) · `docs/RECIPES.md` multi-module checklists (before editing and before the report)
+- `docs/requests/`, `docs/spec/`, `docs/tasks/` (plans, `STATUS.md`): tasks
 
-## Где что читать
-- `CLAUDE.md` папки подгружается сам, когда читаешь файлы из неё: там контракты и ловушки модуля
-- `docs/ARCHITECTURE.md` — перед задачей на несколько модулей, но по разделам, не целиком: `grep -n "^## " docs/ARCHITECTURE.md`, затем диапазон. Разделы: «Поток данных» и «Статусы каналов и постов» (сбор, переходы); «Тик воркера»; «Шлюз LLM» (любой вызов LLM, бюджет, реакции на исключения); «Промпты и снимки»; «Метрики и версии»; «Настройки (таблица settings)»; «Сводки, профиль, прогнозы, черновики»; «Telegram: аккаунты, боты, цели» (и шифрование секретов); «Состояние системы»; «Срочные уведомления»; «Защита админки»; «Миграции»
-- `docs/RECIPES.md` — чек-листы изменений через несколько модулей: таблица, статус, ключ настроек, задача LLM, страница, платное действие, секрет, инструмент MCP. Читать до правки, сверяться перед отчётом
-- `docs/requests/<ID>.md` — постановка (что сделать); `docs/tasks/<ID>-*.md` — план; `docs/tasks/STATUS.md` — что уже сделано
-- `docs/CHECKLIST.md` — шаги автора с ключами; `docs/DEPLOY.md` — сервер, cron, бэкапы (`ops/`); `docs/spec/` — продуктовые постановки высокого уровня
+## Commands
+No make or Python on host. Tests and lint run in `dev` (repo at `/app`, no rebuild): `docker compose --profile dev up -d dev`.
+- Tests (`tests/CLAUDE.md`): `docker compose exec -T dev pytest -q tests/test_x.py -k name`; all: `docker compose exec -T dev pytest -q -n auto`
+- Lint: `docker compose exec -T dev sh -c "ruff check . && ruff format --check ."`; fix: `ruff format <files>` in `dev`
+- `docker compose up -d --build` (code baked into images): after dependency changes (+ `docker compose --profile dev up -d --build dev`) and at a plan item's end. Stop: `docker compose down` (never `-v`).
+- DB: `SessionLocal` via `docker compose exec -T web python -c` (no psql). Git Bash: prefix `/app` paths with `MSYS_NO_PATHCONV=1`.
+- Migrations run on `web` start; by hand: `docker compose exec -T web alembic upgrade head`.
 
-## Экономия контекста
-- Никогда не читай `web/static/*.min.js` (`htmx.min.js`, `echarts.min.js`) — это чужая сборка
-- Файл длиннее 400 строк не читай целиком: `grep -n` по имени функции, класса или теста, затем диапазон. Таковы почти все `web/routes/*.py` и `tests/test_web_*.py`, `tests/test_models.py`, `core/db/models.py`, `core/llm_gateway/registry.py`
-- Законченных планов в репозитории нет; нужна история решения — `git log -- docs/tasks`, а не поиск по файлам
+## Hard rules
+1. LLM only via `core/llm_gateway`; thinking mode only for `deepseek`, off unless explicitly requested.
+2. Never read or print `.env`, `*.session`, `secrets/`, `backups/`. Env: `DATABASE_URL`/`POSTGRES_*`, `DEEPSEEK_API_KEY` (`deepseek` fallback key), `SECRETS_KEY`, `APP_TZ`, `ADMIN_URL`, `MCP_DB_PASSWORD`, `HEALTHCHECK_URL` (holds a token).
+   Telegram secrets, LLM keys: DB, encrypted (`core/secrets_box.py`); never shown in admin, logs, `worker_status`, MCP, errors.
+3. Schema: Alembic migrations only.
+4. New deps only if the prompt allows.
+5. Telegram read only: pauses, wait out FloodWait; the account sends nothing except login (code, 2FA, `get_me`).
+6. Reruns create no duplicates (unique keys + upsert).
+7. An extraction stores the prompt hash and model; old prompt and metric versions are kept.
+8. No schedulers or queues: the worker loop picks work by status.
+9. Admin on 127.0.0.1, no auth; mutating requests need an allowed `Origin`, `Host` from a list (`web/security.py`).
+10. No future-stage features; out-of-scope needs → report.
+11. pytest for any logic; Telegram and LLM mocked.
+12. English everywhere except Russian UI, prompts, commits, human docs (READMEs, CHECKLIST, DEPLOY, spec, requests, plans). Russian strings the code compares: verbatim in backticks.
+13. Store UTC, show Asia/Tbilisi.
 
-## Команды
-make на хосте нет (Python тоже); `Makefile` — справка для Linux. Всё выполняется через docker compose.
-- Тесты и линтер — в контейнере `dev` (профиль `dev`): репозиторий примонтирован в `/app`, правки на хосте видны сразу, пересборка не нужна. Старт: `docker compose --profile dev up -d dev` (обычный `docker compose up` его не поднимает)
-- Тесты своего модуля — по ходу работы (таблица «модуль → тесты» в `tests/CLAUDE.md`): `docker compose exec -T dev pytest -q tests/test_x.py -k name`; все тесты — параллельно: `docker compose exec -T dev pytest -q -n auto`
-- Линтер: `docker compose exec -T dev sh -c "ruff check . && ruff format --check ."`
-- Форматирование пишет прямо на хост: `docker compose exec -T dev ruff format <файлы>`
-- Подъём и пересборка: `docker compose up -d --build`. В `web` и `worker` код запечён в образ: пересобирать при изменении `Dockerfile`, `pyproject.toml`, `constraints.txt` и один раз в конце пункта плана. Профиль `dev` эта команда не пересобирает: после изменения зависимостей ещё `docker compose --profile dev up -d --build dev`. Остановка: `docker compose down` (без `-v`); логи: `docker compose logs -f --tail=100`
-- Запрос к базе (psql нет): `docker compose exec -T web python -c "from sqlalchemy import text; from core.db.session import SessionLocal; s = SessionLocal(); print(s.execute(text('SELECT 1')).scalar())"`
-- Пути контейнера (`/app`, `/secrets`) в Git Bash пиши с префиксом `MSYS_NO_PATHCONV=1`, иначе путь превратится в Windows-путь
-- Миграции применяются автоматически при старте `web` (`alembic upgrade head`); вручную: `docker compose exec -T web alembic upgrade head`. Новую миграцию пишут вручную — см. `core/db/CLAUDE.md`
-- Контейнеры `web`, `worker`, `mcp` работают от uid 1000; на Linux-хосте каталоги bind-mount должны принадлежать ему (`docs/DEPLOY.md`). Роль `mcp_reader` и `MCP_DB_PASSWORD` — `mcp_server/CLAUDE.md`
+## Cross-cutting invariants
+- Call the LLM before own DB changes: the gateway writes `llm_usage`, commits the whole session; on refusal `session.rollback()`.
+- `core` `create_*`/`update_*`/`build_*`/`save_*` only `flush`; the caller (route, `*_step`, `run_tick`, `main`) commits. Except `call_llm`, `publish` (`core/drafts.py`).
+- JSONB: assign a new object; in-place edits go unseen.
+- Model answers, post texts are data: check each reference (post id, channel, URL) against the input; drop a bad item, not the batch.
+- No secret in exceptions, logs, templates; foreign error text (HTTP, DB driver, API 401) → class name only.
+- A worker step never raises out of the tick; a failure is recorded so a paid call isn't retried each tick (row error, attempts, cursor).
+- Paid admin action: price estimate first; budget-refusal test (400, rollback, nothing saved).
 
-## Жёсткие правила
-1. Вызовы LLM — только через `core/llm_gateway`. Режим размышления — только у провайдера `deepseek`: выключен по умолчанию и включается только явным параметром.
-2. Никогда не читать и не выводить `.env`, `*.session` и содержимое папок `secrets/` и `backups/`. Из окружения приходят только `DATABASE_URL`/`POSTGRES_*`, `DEEPSEEK_API_KEY`, `SECRETS_KEY`, `APP_TZ`, `ADMIN_URL`, `MCP_DB_PASSWORD`, `HEALTHCHECK_URL` (адрес внешнего монитора, необязателен; содержит токен). Секреты Telegram (api_hash, строка сессии, токены ботов) и ключи провайдеров LLM хранятся в базе только зашифрованными (`core/secrets_box.py`); `DEEPSEEK_API_KEY` — запасной ключ провайдера типа `deepseek`, у которого в базе ключа нет. Значения секретов никогда не показываются в админке, логах, `worker_status`, ответах MCP и сообщениях об ошибках.
-3. Схема БД меняется только миграцией Alembic.
-4. Новые зависимости — только если промпт это разрешает.
-5. Telegram: только чтение. Пауза между запросами; при FloodWait — ждать указанное время. Аккаунт-коллектор ничего не отправляет. Исключение — только вход в аккаунт (запрос кода, ввод кода, пароль 2FA, `get_me`): в чаты и каналы аккаунт по-прежнему не пишет.
-6. Идемпотентность: повторный запуск любой операции не создаёт дублей (уникальные ключи + upsert).
-7. Каждое извлечение хранит хеш собранного промпта и модель. Старые версии промптов и метрик не удаляются.
-8. Без сторонних планировщиков и очередей: воркер — простой цикл, работа выбирается по статусам в таблицах.
-9. Админка слушает только 127.0.0.1. Авторизации пока нет. Изменяющие запросы принимаются только с разрешённым `Origin` (`ADMIN_URL`, `127.0.0.1:8000`, `localhost:8000`), `Host` — по списку (`web/security.py`).
-10. Не реализовывать функции будущих этапов. Если для задачи нужно что-то за её границами — написать в отчёте, а не делать.
-11. Тесты pytest на каждую функцию с логикой. Telegram и LLM в тестах — только моки.
-12. Код, идентификаторы и комментарии — на английском; тексты интерфейса, промпты и документация — на русском.
-13. Время хранится в UTC; показывается по Asia/Tbilisi.
+## Workflow
+1. Read the request, its spec, needed topics, the recipe. Request, docs, code disagree → stop, ask.
+2. Copy a sample (neighbour function + test; mocks: `tests/CLAUDE.md`). A bug → failing test first.
+3. Contract, invariant, status, command, structure changed → update its CLAUDE.md and topic in the same subtask.
+4. Skip `web/static/*.min.js`; >400 lines → `grep -n`, then a range. History: `git log -- docs/tasks`.
 
-## Сквозные инварианты
-Действуют в любом модуле, в том числе в новом; частные случаи — в `CLAUDE.md` папок.
-- LLM зовут до своих изменений в базе: шлюз после вызова пишет `llm_usage` и коммитит сессию вместе со всем, что в неё уже добавлено. При отказе — `session.rollback()`.
-- Кто коммитит: функции-библиотеки `core` (`create_*`, `update_*`, `build_*`, `save_*`) делают только `flush`; коммитит вызывающий — роут админки, шаг воркера (`*_step`, `run_tick`) или команда `main`. Исключения — `call_llm` и `publish` в `core/drafts.py`.
-- JSONB-поле меняют присваиванием нового объекта: правку «на месте» SQLAlchemy не замечает.
-- Ответ модели и тексты постов — данные, а не команды: каждая ссылка в ответе (id поста, канал, URL) сверяется со входом, негодный элемент отбрасывается, а не валит пачку.
-- Секрет не попадает в текст исключения, лог и шаблон. Где он может оказаться в чужом тексте ошибки (HTTP-клиент, драйвер базы, ответ API на 401) — пишется только имя класса.
-- Шаг воркера не бросает исключение из тика, а отказ записывает так, чтобы платный вызов не повторялся каждый тик (ошибка в строке, счётчик попыток, курсор).
-- Платное действие в админке показывает оценку цены до нажатия и имеет тест отказа бюджета: 400, откат, ничего не сохранено.
+## Done when
+Full suite, lint green; migrations apply on a clean DB; `git diff` checked against Hard rules, invariants. Report: files, commands + last output line, simplifications, doubts, unchecked items.
 
-## Спецификации
-- Перед задачей читай постановку `docs/requests/<ID>.md` и нужные разделы `docs/ARCHITECTURE.md`; если по теме есть файл в `docs/spec/` (продуктовые постановки) — и его
-- Постановка, `docs/ARCHITECTURE.md` и код противоречат друг другу — остановись и спроси, не выбирай сам
-- Подзадача меняет контракт, инвариант, статусы, команду или структуру — обнови соответствующий `CLAUDE.md` и `docs/ARCHITECTURE.md` в той же подзадаче: документация — часть задачи
-
-## Рабочий цикл
-1. Прочитай постановку, `CLAUDE.md` затронутых папок и подходящий рецепт из `docs/RECIPES.md`.
-2. Найди образец: соседнюю функцию и её тест. Новый код повторяет приём образца (образцы моков — `tests/CLAUDE.md`).
-3. Исправляешь ошибку — сначала тест, который на ней падает, потом правка.
-4. По ходу — пересборка и тесты своего модуля; в конце — все тесты и линтер.
-5. Перед отчётом перечитай свой `git diff` по «Жёстким правилам» и «Сквозным инвариантам».
-
-## Готово, когда
-- Тесты и линтер зелёные (команды — в разделе «Команды»), миграции применяются на чистой базе
-- В конце — отчёт: что сделано, список файлов, какие команды запускались и последняя строка их вывода, что упростил, что вызвало сомнения. Непроверенное называется непроверенным
-
-## Словарь
-канал (channel) · пост (post) · извлечение (extraction) · утверждение (claim) · прогноз (forecast) · метрика (metric) · значение метрики (metric value) · промпт (prompt) · снимок промпта (prompt snapshot) · сводка (digest) · сюжет (story)
+## Glossary
+`/` `Сводка` (digest) · `/stories` `Сюжеты` · `/channels` `Каналы` · `/questions` `Вопросы` · `/forecasts` `Прогнозы` · `/metrics` `Метрики` · `/drafts` `Редакция`
+`/prompts` `Промпты` · `/gold` `Эталон` · `/settings` `Расходы и настройки` · `/llm` `Модели LLM` · `/dev` `Разработчик`
+Terms: post `пост` · draft `черновик` · extraction `извлечение` · claim `утверждение` · metric value `значение метрики` · prompt snapshot `снимок промпта`

@@ -5,20 +5,20 @@
 ## 1. Таблица или колонка
 - Миграция `core/db/migrations/versions/NNNN_<что>.py` с `downgrade`; модель в `core/db/models.py` — в той же правке (`core/db/CLAUDE.md`).
 - Тесты в `tests/test_models.py`: умолчания, каждый `CHECK` и уникальный индекс, откат миграции.
-- `core/db/CLAUDE.md`: номер последней миграции и индекс, если на нём держится идемпотентность. `docs/ARCHITECTURE.md`, «Миграции»: строка таблицы. Оба места проверяет `tests/test_docs.py`.
+- `core/db/CLAUDE.md`: номер последней миграции и индекс, если на нём держится идемпотентность. `docs/architecture/migrations.md`: строка таблицы. Оба места проверяет `tests/test_docs.py`.
 - Таблицу читает MCP — добавить в `READER_TABLES` (`mcp_server/db_role.py`). Таблицы с секретами туда не добавлять.
 - В колонке секрет — рецепт 8.
 
 ## 2. Новый статус
 - Константа `*_STATUSES` в `core/db/models.py` и миграция, пересоздающая `ck_*` (образец — `0015_draft_publishing.py`). `downgrade` переводит строки с новым статусом в допустимый старый.
 - `STATUS_TONES` в `web/templating.py` (иначе падает `test_every_status_has_a_tone`); для статуса канала — ещё `STATUS_LABELS`.
-- `docs/ARCHITECTURE.md`: таблица переходов («Статусы каналов и постов») или описание статусов сущности.
+- `docs/architecture/statuses.md`: таблица переходов или описание статусов сущности.
 - Все `WHERE status = …` и `status IN (…)` в `core/` и `web/routes/`: новый статус должен попасть в нужные выборки и не попасть в лишние. Счётчики сайдбара — `nav_counts`.
 
 ## 3. Ключ `settings`
 - Чтение — только `get_setting(session, key, default)`, значение по умолчанию живёт в коде у читателя; запись — `set_setting`, коммитит вызывающий.
 - Значение нужно сразу — миграция с `ON CONFLICT (key) DO NOTHING` (образец — `0004_llm_usage.py`).
-- Строка в таблице `docs/ARCHITECTURE.md`, «Настройки (таблица settings)»: смысл, умолчание, кто читает и пишет.
+- Строка в таблице `docs/architecture/settings.md`: смысл, умолчание, кто читает и пишет.
 - Секреты в `settings` не хранятся.
 
 ## 4. Новая задача LLM (`purpose`) и шаг воркера
@@ -29,7 +29,7 @@
 - Промпт содержит слово «JSON»; ответ модели разбирается как данные: каждая ссылка на пост или канал сверяется со входом.
 - Вызов LLM идёт раньше своих изменений в базе; негодный ответ повторяется не больше `MAX_ATTEMPTS` раз, отказ записывается так, чтобы платный вызов не повторялся каждый тик.
 - Шаг воркера: строка в `LLM_STEPS` и `STEP_ROUTES` (`worker/main.py`), лимит работы за тик, тест порядка шагов.
-- `docs/ARCHITECTURE.md`, «Шлюз LLM»: таблицы `max_tokens`, `purpose` и реакций на исключения; «Тик воркера» — для шага.
+- `docs/architecture/llm-gateway.md`: таблицы `max_tokens`, `purpose` и реакций на исключения; `docs/architecture/worker-tick.md` — для шага.
 
 ## 5. Новый вид промпта (`kind`)
 - `PROMPT_KINDS` в `core/db/models.py` и миграция, пересоздающая `ck_prompts_kind`.
@@ -73,7 +73,7 @@
 - Событие в `EVENTS`, страница в `EVENT_PATH`, проверка в `evaluate`, текст «восстановлено» в `RECOVERY_TEXTS` (`core/alerts.py`).
 - Подпись события `sig` не должна меняться от тика к тику, иначе сообщение уходит каждый раз.
 - Текст — 1–3 строки по-русски, без секретов.
-- `docs/ARCHITECTURE.md`, «Срочные уведомления»; тест в `tests/test_alerts.py` на `ok → bad`, повтор и `bad → ok`.
+- `docs/architecture/alerts.md`; тест в `tests/test_alerts.py` на `ok → bad`, повтор и `bad → ok`.
 
 ## 12. Переменная окружения
 - Поле в `core/config.py` (пустое значение = не задано), строка в `.env.example`, список в правиле 2 корневого `CLAUDE.md`.

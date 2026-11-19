@@ -11,7 +11,7 @@ Plan: `docs/tasks/<branch without task/>.md`. Unfinished item = subtasks without
 Uncommitted changes → STOP, list, ask (separate commit to `main`, or leave to me). Switch to the task branch (create from `main`; «Ветка» `main` → work there).
 
 ## 2. Setup
-Read the plan's «Общие решения» (or «Контекст») and «Чего не делать». Task list → an entry per unfinished subtask `<ID>.<N> <name>`. STATUS.md → «в работе». Stack and `dev` container up (root CLAUDE.md «Команды»); no `.env` → STOP.
+Read the plan's «Общие решения» (or «Контекст») and «Чего не делать». Task list → an entry per unfinished subtask `<ID>.<N> <name>`. STATUS.md → «в работе». Stack and `dev` container up (root CLAUDE.md «Commands»); no `.env` → STOP.
 
 ## 3. Loop: items in order, subtasks one by one
 1. СТОП subtask → §4. Else `implementer` gets: plan path + number; subtask, «Общие решения»/«Контекст», «Чего не делать» verbatim; 1–2 line results of earlier subtasks.

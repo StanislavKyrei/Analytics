@@ -1,6 +1,6 @@
 # prompts — стартовые тексты промптов
 
-Здесь лежат тексты, которые система отправляет модели (DeepSeek). Имя файла: `<kind>_v<N>.md`, где `kind` — тип промпта (`extraction`, `metric_only`, `digest`, `channel_quick`, `profile`, `draft`), `N` — номер версии. Что такое версии и снимки — `docs/ARCHITECTURE.md`, «Промпты и снимки»; правила для Claude — `prompts/CLAUDE.md`.
+Здесь лежат тексты, которые система отправляет модели (DeepSeek). Имя файла: `<kind>_v<N>.md`, где `kind` — тип промпта (`extraction`, `metric_only`, `digest`, `channel_quick`, `profile`, `draft`), `N` — номер версии. Что такое версии и снимки — `docs/architecture/prompts.md`; правила для Claude — `prompts/CLAUDE.md`.
 
 ## Файлы и админка
 - Файлы нужны только при первом запуске: при старте `web` версии, которых ещё нет в базе, загружаются в таблицу `prompts`.

@@ -60,7 +60,7 @@
 
 ## 9. Инструмент MCP
 - Функция в `mcp_server/queries.py` (только чтение, JSON-совместимый ответ, `limit` через `normalize_limit`) и обёртка в `mcp_server/server.py` с русским описанием.
-- Имя в `TOOL_NAMES`; число инструментов — в `test_server_registers_nine_tools`.
+- Имя в `TOOL_NAMES`; число инструментов — в `test_server_registers_thirteen_tools`.
 - Новая таблица в запросе — `READER_TABLES`, затем перезапуск `web`.
 - Тест в `tests/test_mcp_queries.py`: данные, пустой результат, «не найдено».
 

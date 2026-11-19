@@ -1,4 +1,5 @@
-"""Read-only queries for the MCP server: channels, posts, metrics, digests and forecasts.
+"""Read-only queries for the MCP server: channels, posts, metrics, digests, forecasts, stories
+and questions.
 
 Pure functions over a SQLAlchemy Session. They return JSON-compatible structures (no datetime,
 Decimal): dates are ISO strings in the app time zone, long texts are cut to TEXT_LIMIT.
@@ -6,7 +7,7 @@ This module must not import the `mcp` package or `web`.
 """
 
 from collections.abc import Sequence
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -14,9 +15,22 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from core.config import get_settings
-from core.db.models import Channel, Digest, Extraction, Forecast, Metric, MetricValue, Post
+from core.db.models import (
+    Channel,
+    Digest,
+    Extraction,
+    Forecast,
+    Metric,
+    MetricValue,
+    Post,
+    Question,
+    QuestionEdge,
+)
+from core.digest.stories import story_detail, story_list, thesis_matrix
 from core.forecasts import FORECAST_STATUSES, forecast_status, local_today
 from core.metrics.aggregate import aggregate_months, aggregate_rows
+from core.questions.stats import EMPTY_STATS, question_rows, question_stats
+from core.questions.store import adjusted
 
 TEXT_LIMIT = 1500
 DEFAULT_LIMIT = 20
@@ -473,3 +487,254 @@ def forecasts(
         }
         for f, post, username, current in rows
     ]
+
+
+def _rounded(value: float | None) -> float | None:
+    return None if value is None else round(value, 4)
+
+
+def _stat_fields(stats) -> dict:
+    """Consensus and spread of a question as JSON (rounded), per side too."""
+    return {
+        "channels": stats.channels,
+        "consensus": _rounded(stats.consensus),
+        "spread": _rounded(stats.spread),
+        "sides": [
+            {
+                "side": side.code,
+                "label": side.label,
+                "channels": side.channels,
+                "consensus": _rounded(side.consensus),
+            }
+            for side in stats.sides
+        ],
+    }
+
+
+def _external_url(url: str | None) -> str | None:
+    """A post URL; the internal admin link (no post URL) is of no use here."""
+    return url if (url or "").startswith("http") else None
+
+
+def list_stories(
+    session: Session, limit: int | None = None, now: datetime | None = None
+) -> list[dict]:
+    """Active stories (seen within the last 14 days), the most recently seen first.
+
+    Per story: posts, channels and channels by side. `now` is for tests.
+    """
+    rows, _total = story_list(
+        session, now or datetime.now(UTC), page=1, page_size=normalize_limit(limit)
+    )
+    return [
+        {
+            "id": r["story"].id,
+            "key": r["story"].key,
+            "title": clip(r["story"].title),
+            "first_seen_at": iso_local(r["story"].first_seen_at),
+            "last_seen_at": iso_local(r["story"].last_seen_at),
+            "posts": r["posts"],
+            "channels": r["channels"],
+            "sides": [
+                {"side": s["code"], "label": s["label"], "channels": s["channels"]}
+                for s in r["sides"]
+            ],
+        }
+        for r in rows
+    ]
+
+
+def get_story(session: Session, story_id: int, limit: int | None = None) -> dict:
+    """A story: feed by digests (newest first, up to `limit` digests) and the thesis matrix.
+
+    Matrix: `theses` and `matrix` (channels grouped by side); a cell is the channel's latest
+    stance on the thesis (`support` / `oppose`, `null` - no position) with the post link.
+    """
+    detail = story_detail(session, story_id, page=1, page_size=normalize_limit(limit))
+    if detail is None:
+        raise LookupError(f"Сюжет с id {story_id} не найден")
+    story = detail["story"]
+    matrix = thesis_matrix(session, story_id)
+    theses = matrix["theses"]
+    return {
+        "id": story.id,
+        "key": story.key,
+        "title": clip(story.title),
+        "first_seen_at": iso_local(story.first_seen_at),
+        "last_seen_at": iso_local(story.last_seen_at),
+        "digests_total": detail["total"],
+        "feed": [
+            {
+                "digest_id": item["digest_id"],
+                "created_at": iso_local(item["created_at"]),
+                "what_happened": clip(item["what_happened"]),
+                "new_vs_previous": clip(item["new_vs_previous"]),
+                "posts": [
+                    {
+                        "post_id": p["post_id"],
+                        "channel_id": p["channel_id"],
+                        "channel": p["channel_name"],
+                        "url": p["url"] if p["external"] else None,
+                    }
+                    for p in item["posts"]
+                ],
+            }
+            for item in detail["feed"]
+        ],
+        "theses": [{"id": t["id"], "text": clip(t["text"])} for t in theses],
+        "matrix": [
+            {
+                "side": group["code"],
+                "label": group["label"],
+                "channels": [
+                    {
+                        "channel_id": row["channel_id"],
+                        "channel": row["channel_name"],
+                        "cells": [
+                            {
+                                "thesis_id": thesis["id"],
+                                "stance": cell["stance"],
+                                "url": _external_url(cell["url"]),
+                            }
+                            for thesis, cell in zip(theses, row["cells"], strict=True)
+                        ],
+                    }
+                    for row in group["rows"]
+                ],
+            }
+            for group in matrix["groups"]
+        ],
+    }
+
+
+def list_questions(
+    session: Session,
+    status: str | None = None,
+    sort: str | None = None,
+    limit: int | None = None,
+    now: datetime | None = None,
+) -> list[dict]:
+    """Questions (not merged, with a forecast of an own visible post) with consensus and spread.
+
+    Status: open / due / resolved; sort: deadline (default) or disputed (spread, then channels).
+    An unknown value is a `ValueError`.
+    """
+    rows, _total = question_rows(
+        session, status, sort or "deadline", page=1, now=now, page_size=normalize_limit(limit)
+    )
+    return [
+        {
+            "id": r.question.id,
+            "text": clip(r.question.text),
+            "criterion": clip(r.question.criterion),
+            "deadline": r.question.deadline.isoformat() if r.question.deadline else None,
+            "status": r.status,
+            "outcome": r.question.outcome,
+            "resolved_at": iso_local(r.question.resolved_at),
+            **_stat_fields(r.stats),
+        }
+        for r in rows
+    ]
+
+
+def get_question(session: Session, question_id: int, now: datetime | None = None) -> dict:
+    """A question: status, consensus, forecasts of the channels and the edges of the graph.
+
+    `channels`: per channel its visible forecasts (by post date) with the probability for the
+    question (`adjusted`: the polarity is applied) and `position` - the latest one of an own
+    post. `edges`: direct edges not rejected (`direction`: `out` - from this question, `in` - to
+    it).
+    """
+    question = session.get(Question, question_id)
+    if question is None:
+        raise LookupError(f"Вопрос с id {question_id} не найден")
+    stats = question_stats(session, [question.id]).get(question.id, EMPTY_STATS)
+    rows = session.execute(
+        select(Forecast, Post, Channel)
+        .join(Extraction, Extraction.id == Forecast.extraction_id)
+        .join(Post, Post.id == Forecast.post_id)
+        .join(Channel, Channel.id == Post.channel_id)
+        .where(
+            Forecast.question_id == question_id,
+            or_(Extraction.is_current, Forecast.outcome.is_not(None)),
+        )
+        .order_by(Channel.id, Post.date, Forecast.id)
+    ).all()
+    by_channel: dict[int, dict] = {}
+    for forecast, post, channel in rows:
+        entry = by_channel.setdefault(
+            channel.id,
+            {
+                "channel_id": channel.id,
+                "channel": f"@{channel.username}" if channel.username else channel.title,
+                "side": channel.side_code,
+                "position": None,
+                "forecasts": [],
+            },
+        )
+        value = adjusted(forecast.probability, forecast.polarity)
+        entry["forecasts"].append(
+            {
+                "id": forecast.id,
+                "text": clip(forecast.text),
+                "probability": forecast.probability,
+                "polarity": forecast.polarity,
+                "adjusted": _rounded(value),
+                "outcome": forecast.outcome,
+                "post_id": post.id,
+                "post_date": iso_local(post.date),
+                "post_url": post.url,
+                "repost": post.origin_post_id is not None,
+            }
+        )
+        if value is not None and post.origin_post_id is None:
+            entry["position"] = _rounded(value)  # ascending order: the last one wins
+    edges = list(
+        session.scalars(
+            select(QuestionEdge)
+            .where(
+                QuestionEdge.status != "rejected",
+                or_(QuestionEdge.from_id == question_id, QuestionEdge.to_id == question_id),
+            )
+            .order_by(QuestionEdge.id)
+        )
+    )
+    other_ids = {e.to_id if e.from_id == question_id else e.from_id for e in edges}
+    texts: dict[int, str] = {}
+    if other_ids:
+        texts = {
+            qid: text
+            for qid, text in session.execute(
+                select(Question.id, Question.text).where(Question.id.in_(other_ids))
+            )
+        }
+    result_edges = []
+    for e in edges:
+        outgoing = e.from_id == question_id
+        other = e.to_id if outgoing else e.from_id
+        result_edges.append(
+            {
+                "id": e.id,
+                "kind": e.kind,
+                "status": e.status,
+                "direction": "out" if outgoing else "in",
+                "question_id": other,
+                "question": clip(texts.get(other)),
+                "channel_id": e.channel_id,
+                "post_id": e.post_id,
+            }
+        )
+    return {
+        "id": question.id,
+        "text": clip(question.text),
+        "criterion": clip(question.criterion),
+        "deadline": question.deadline.isoformat() if question.deadline else None,
+        "status": forecast_status(question.outcome, question.deadline, local_today(now)),
+        "outcome": question.outcome,
+        "resolved_at": iso_local(question.resolved_at),
+        "merged_into_id": question.merged_into_id,
+        "hint": clip_json(question.hint),
+        **_stat_fields(stats),
+        "channels": list(by_channel.values()),
+        "edges": result_edges,
+    }

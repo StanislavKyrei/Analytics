@@ -1,6 +1,6 @@
 """MCP server (stdio) for Claude: read-only tools over the analytics database.
 
-Nine tools wrap the functions of `mcp_server.queries`. Every call opens its own database
+Thirteen tools wrap the functions of `mcp_server.queries`. Every call opens its own database
 session and closes it afterwards. stdout belongs to the JSON-RPC protocol, so nothing may be
 printed there; logging goes to stderr only.
 
@@ -33,6 +33,10 @@ TOOL_NAMES = (
     "latest_digests",
     "get_digest",
     "forecasts",
+    "list_stories",
+    "get_story",
+    "list_questions",
+    "get_question",
 )
 
 SessionFactory = Callable[[], AbstractContextManager[Session]]
@@ -80,7 +84,7 @@ def default_session_factory() -> SessionFactory:
 
 
 def build_server(session_factory: SessionFactory | None = None) -> FastMCP:
-    """Create the FastMCP server with nine read-only tools.
+    """Create the FastMCP server with thirteen read-only tools.
 
     `session_factory` returns a context manager yielding a Session (closed on exit);
     by default it connects as `mcp_reader` (see `default_session_factory`).
@@ -171,6 +175,42 @@ def build_server(session_factory: SessionFactory | None = None) -> FastMCP:
         статус status — open (ждёт срока), due (срок прошёл, не проверен), resolved
         (проверен), unverifiable (нет срока); limit (по умолчанию 20, максимум 100)."""
         return run(queries.forecasts, channel, status, limit)
+
+    @mcp.tool()
+    def list_stories(limit: int | None = None) -> list[dict]:
+        """Активные сюжеты (виделись за последние 14 дней), свежие первыми: id, ключ, название,
+        даты, число постов и каналов, каналы по сторонам. limit — по умолчанию 20, максимум
+        100. Подробности и матрица тезисов — инструмент get_story."""
+        return run(queries.list_stories, limit)
+
+    @mcp.tool()
+    def get_story(story_id: int, limit: int | None = None) -> dict:
+        """Сюжет по id: лента по сводкам (что произошло, что нового, посты с каналами; limit
+        сводок, по умолчанию 20) и матрица «канал × тезис»: у каждого канала последняя позиция
+        по тезису (support — поддерживает, oppose — оспаривает, null — позиции нет), каналы
+        сгруппированы по сторонам."""
+        return run(queries.get_story, story_id, limit)
+
+    @mcp.tool()
+    def list_questions(
+        status: str | None = None,
+        sort: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict]:
+        """Вопросы — общие прогнозы, к которым привязаны прогнозы каналов: срок, статус, исход,
+        консенсус (среднее вероятностей каналов), разброс и число каналов, консенсус по
+        сторонам. Необязательно: status — open (ждёт срока), due (срок прошёл, исхода нет),
+        resolved (исход есть); sort — deadline (по сроку, по умолчанию) или disputed (самые
+        спорные: разброс по убыванию); limit (по умолчанию 20, максимум 100)."""
+        return run(queries.list_questions, status, sort, limit)
+
+    @mcp.tool()
+    def get_question(question_id: int) -> dict:
+        """Вопрос по id: срок, статус, исход, подсказка исхода, консенсус и разброс, прогнозы
+        по каналам (вероятность для самого вопроса с учётом полярности, позиция канала —
+        последний прогноз, посты) и рёбра графа (условие, причина, следствие, исключение,
+        уточнение; статус предложено или подтверждено)."""
+        return run(queries.get_question, question_id)
 
     return mcp
 

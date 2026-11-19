@@ -2026,6 +2026,116 @@ def test_migrations_0017_to_head_keep_p9_data_and_roundtrip():
         engine.dispose()
 
 
+def test_migrations_0021_to_head_keep_p10_data_and_roundtrip():
+    """P10 data (revision 0020) survives upgrade to head, downgrade to 0020 and upgrade again."""
+    data = {"summary": "Итог", "claims": [{"id": "c1", "text": "Нефть вырастет"}]}
+
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0020")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            ch_a, ch_b = (
+                conn.execute(
+                    text("INSERT INTO channels (tg_id, username) VALUES (:t, :u) RETURNING id"),
+                    {"t": n, "u": f"c{n}"},
+                ).scalar()
+                for n in (3001, 3002)
+            )
+            root = conn.execute(
+                text(
+                    "INSERT INTO posts (channel_id, tg_msg_id, date, text) "
+                    "VALUES (:c, 1, now(), 'Оригинал') RETURNING id"
+                ),
+                {"c": ch_a},
+            ).scalar()
+            repost = conn.execute(
+                text(
+                    "INSERT INTO posts (channel_id, tg_msg_id, date, text, origin_post_id) "
+                    "VALUES (:c, 2, now(), 'Оригинал', :o) RETURNING id"
+                ),
+                {"c": ch_b, "o": root},
+            ).scalar()
+            conn.execute(text("INSERT INTO prompt_snapshots (hash, text) VALUES ('h', 'prefix')"))
+            extraction_id = conn.execute(
+                text(
+                    "INSERT INTO extractions (post_id, snapshot_hash, model, data) "
+                    "VALUES (:p, 'h', 'm', CAST(:d AS jsonb)) RETURNING id"
+                ),
+                {"p": root, "d": json.dumps(data)},
+            ).scalar()
+            conn.execute(
+                text(
+                    "INSERT INTO forecasts (post_id, extraction_id, claim_local_id, text, "
+                    "condition, hedge) VALUES (:p, :e, 'c1', 'Нефть вырастет', "
+                    "'если ОПЕК сократит добычу', 'возможно')"
+                ),
+                {"p": root, "e": extraction_id},
+            )
+            content = {
+                "stories": [
+                    {
+                        "key": "oil",
+                        "title": "Нефть",
+                        "positions": [{"channel_id": ch_a, "post_ids": [root]}],
+                        "echo": [{"channel_id": ch_b, "post_id": repost}],
+                    }
+                ]
+            }
+            digest_id = conn.execute(
+                text(
+                    "INSERT INTO digests (period_from, period_to, content) VALUES "
+                    "(now() - interval '1 day', now(), CAST(:c AS jsonb)) RETURNING id"
+                ),
+                {"c": json.dumps(content)},
+            ).scalar()
+
+        def check_state():
+            with engine.connect() as conn:
+                origin = dict(conn.execute(text("SELECT id, origin_post_id FROM posts")).all())
+                assert origin == {root: None, repost: root}
+                saved = conn.execute(
+                    text("SELECT data FROM extractions WHERE id = :i"), {"i": extraction_id}
+                ).scalar()
+                assert saved == data
+                forecast = conn.execute(text("SELECT condition, hedge FROM forecasts")).one()
+                assert tuple(forecast) == ("если ОПЕК сократит добычу", "возможно")
+                saved_content = conn.execute(
+                    text("SELECT content FROM digests WHERE id = :i"), {"i": digest_id}
+                ).scalar()
+                assert saved_content == content
+                assert conn.execute(text("SELECT count(*) FROM channels")).scalar() == 2
+
+        command.upgrade(config, "head")
+        check_state()
+        with engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT question_id, polarity, link_attempts, condition_void FROM forecasts")
+            ).one()
+            assert tuple(row) == (None, None, 0, False)
+            no_side = conn.execute(text("SELECT count(*) FROM channels WHERE side_code IS NULL"))
+            assert no_side.scalar() == 2
+            digest = conn.execute(
+                text("SELECT theses_at, theses_attempts, theses_error FROM digests")
+            ).one()
+            assert tuple(digest) == (None, 0, None)
+            # the recent story of the digest is carried over into the new tables
+            assert conn.execute(text("SELECT count(*) FROM stories")).scalar() == 1
+            assert conn.execute(text("SELECT count(*) FROM questions")).scalar() == 0
+
+        command.downgrade(config, "0020")
+        tables = set(inspect(engine).get_table_names())
+        assert not {"stories", "theses", "questions", "question_edges"} & tables
+        assert "condition_void" not in {c["name"] for c in inspect(engine).get_columns("forecasts")}
+        check_state()
+
+        command.upgrade(config, "head")
+        check_state()
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM stories")).scalar() == 1
+        engine.dispose()
+
+
 def test_post_origin_set_null_on_delete(db):
     channel = _channel(db)
     other = _channel(db, tg_id=200)

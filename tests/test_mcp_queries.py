@@ -11,8 +11,19 @@ from core.db.models import (
     MetricValue,
     Post,
     PromptSnapshot,
+    Story,
+    StoryPost,
+    Thesis,
+    ThesisClaim,
 )
 from core.metrics.store import create_metric, update_metric
+from core.questions.graph import add_edge, reject_edge
+from core.questions.store import (
+    create_question,
+    link_forecast,
+    merge_questions,
+    set_question_outcome,
+)
 from mcp_server.queries import (
     TEXT_LIMIT,
     channel_posts,
@@ -20,10 +31,14 @@ from mcp_server.queries import (
     forecasts,
     get_digest,
     get_post,
+    get_question,
+    get_story,
     iso_local,
     latest_digests,
     list_channels,
     list_metrics,
+    list_questions,
+    list_stories,
     metric_values,
     normalize_limit,
     parse_day,
@@ -630,3 +645,249 @@ def test_forecasts_bad_status_and_clip(db):
     rows = forecasts(db, ch.id)
     assert len(rows[0]["text"]) == TEXT_LIMIT + 1
     assert rows[0]["status"] == "unverifiable"
+
+
+# --- stories and questions ---
+
+
+def make_story(db, key, title, last_seen_at=NOW) -> Story:
+    story = Story(key=key, title=title, first_seen_at=last_seen_at, last_seen_at=last_seen_at)
+    db.add(story)
+    db.flush()
+    return story
+
+
+def add_story_post(db, story, post, digest) -> None:
+    db.add(StoryPost(story_id=story.id, post_id=post.id, digest_id=digest.id))
+    db.flush()
+
+
+def add_thesis(db, story, text="Тезис") -> Thesis:
+    thesis = Thesis(story_id=story.id, text=text)
+    db.add(thesis)
+    db.flush()
+    return thesis
+
+
+def add_stance(db, thesis, post, stance, digest) -> None:
+    db.add(
+        ThesisClaim(
+            thesis_id=thesis.id,
+            post_id=post.id,
+            claim_local_id="c1",
+            channel_id=post.channel_id,
+            stance=stance,
+            digest_id=digest.id,
+        )
+    )
+    db.flush()
+
+
+def test_list_stories_active_only_with_sides(db):
+    east = make_channel(db, 9501, side_code="east")
+    free = make_channel(db, 9502)
+    digest = make_digest(db, NOW, [])
+    story = make_story(db, "mcp-oil", "Нефть " + "я" * 3000)
+    make_story(db, "mcp-old", "Давний", NOW - timedelta(days=30))
+    add_story_post(db, story, make_post(db, east, 1), digest)
+    add_story_post(db, story, make_post(db, free, 1), digest)
+
+    rows = list_stories(db, now=NOW)
+
+    assert [r["key"] for r in rows] == ["mcp-oil"]
+    row = rows[0]
+    assert (row["id"], row["posts"], row["channels"]) == (story.id, 2, 2)
+    assert len(row["title"]) == TEXT_LIMIT + 1
+    assert row["last_seen_at"].startswith("2026-06-15T16:00:00")  # Tbilisi, UTC+4
+    assert [(s["side"], s["label"], s["channels"]) for s in row["sides"]] == [
+        ("east", "east", 1),
+        (None, "не задана", 1),
+    ]
+
+
+def test_list_stories_empty_and_limit(db):
+    assert list_stories(db, now=NOW) == []
+    for n in range(3):
+        make_story(db, f"mcp-s{n}", f"Сюжет {n}", NOW - timedelta(hours=n))
+    assert [r["key"] for r in list_stories(db, limit=2, now=NOW)] == ["mcp-s0", "mcp-s1"]
+
+
+def test_get_story_feed_and_matrix(db):
+    east = make_channel(db, 9511, side_code="east")
+    west = make_channel(db, 9512, side_code="west")
+    digest = make_digest(db, NOW, [])
+    story = make_story(db, "mcp-oil", "Нефть")
+    digest.content = {
+        "stories": [
+            {"story_id": story.id, "what_happened": "Цены выросли", "new_vs_previous": "Новое"}
+        ]
+    }
+    post_e, post_w = make_post(db, east, 1), make_post(db, west, 1)
+    add_story_post(db, story, post_e, digest)
+    add_story_post(db, story, post_w, digest)
+    t1, t2 = add_thesis(db, story, "Тезис 1"), add_thesis(db, story, "Тезис 2")
+    add_stance(db, t1, post_e, "support", digest)
+    add_stance(db, t1, post_w, "oppose", digest)
+    add_stance(db, t2, post_e, "oppose", digest)
+
+    result = get_story(db, story.id)
+
+    assert (result["id"], result["key"], result["title"]) == (story.id, "mcp-oil", "Нефть")
+    assert result["digests_total"] == 1
+    item = result["feed"][0]
+    assert (item["digest_id"], item["what_happened"], item["new_vs_previous"]) == (
+        digest.id,
+        "Цены выросли",
+        "Новое",
+    )
+    assert [p["post_id"] for p in item["posts"]] == [post_e.id, post_w.id]
+    assert item["posts"][0]["url"] == post_e.url
+    assert [t["text"] for t in result["theses"]] == ["Тезис 1", "Тезис 2"]
+    groups = {g["side"]: g for g in result["matrix"]}
+    assert list(groups) == ["east", "west"]
+    east_cells = groups["east"]["channels"][0]["cells"]
+    assert [(c["thesis_id"], c["stance"]) for c in east_cells] == [
+        (t1.id, "support"),
+        (t2.id, "oppose"),
+    ]
+    assert east_cells[0]["url"] == post_e.url
+    west_cells = groups["west"]["channels"][0]["cells"]
+    assert [c["stance"] for c in west_cells] == ["oppose", None]
+    assert west_cells[1]["url"] is None
+
+
+def test_get_story_without_theses_and_posts(db):
+    story = make_story(db, "mcp-bare", "Без тезисов")
+    result = get_story(db, story.id)
+    assert (result["feed"], result["theses"], result["matrix"]) == ([], [], [])
+    assert result["digests_total"] == 0
+
+
+def test_get_story_not_found(db):
+    with pytest.raises(LookupError, match="999999"):
+        get_story(db, 999999)
+
+
+def position(db, channel, n, question, probability, polarity="same", days=0):
+    post = make_post(db, channel, n, date=datetime(2026, 6, 1, tzinfo=UTC) + timedelta(days=days))
+    forecast = add_forecast(db, post, add_extraction(db, post), "f1", probability=probability)
+    link_forecast(db, forecast, question, polarity)
+    return post, forecast
+
+
+def test_list_questions_consensus_spread_and_status(db):
+    a = make_channel(db, 9521, side_code="east")
+    b = make_channel(db, 9522)
+    q = create_question(db, "Вопрос A", "Критерий", date(2026, 7, 1))
+    position(db, a, 1, q, 0.2)
+    position(db, b, 1, q, 0.6)
+    position(db, b, 2, q, 0.7, polarity="opposite", days=1)  # latest of b: adjusted 0.3
+    create_question(db, "Без прогнозов")
+
+    rows = list_questions(db, now=NOW)
+
+    assert [r["id"] for r in rows] == [q.id]
+    row = rows[0]
+    assert (row["text"], row["criterion"], row["deadline"]) == (
+        "Вопрос A",
+        "Критерий",
+        "2026-07-01",
+    )
+    assert (row["status"], row["outcome"], row["channels"]) == ("open", None, 2)
+    assert row["consensus"] == pytest.approx(0.25)
+    assert row["spread"] == pytest.approx(0.05)
+    assert [(s["side"], s["channels"], s["consensus"]) for s in row["sides"]] == [
+        ("east", 1, 0.2),
+        (None, 1, 0.3),
+    ]
+
+
+def test_list_questions_filters_sort_and_empty(db):
+    assert list_questions(db, now=NOW) == []
+    a, b = make_channel(db, 9531), make_channel(db, 9532)
+    calm = create_question(db, "Спокойный", deadline=date(2026, 6, 1))
+    hot = create_question(db, "Спорный", deadline=date(2026, 8, 1))
+    position(db, a, 1, calm, 0.5)
+    position(db, b, 1, calm, 0.5)
+    position(db, a, 2, hot, 0.1)
+    position(db, b, 2, hot, 0.9)
+
+    assert [r["id"] for r in list_questions(db, now=NOW)] == [calm.id, hot.id]
+    assert [r["id"] for r in list_questions(db, sort="disputed", now=NOW)] == [hot.id, calm.id]
+    assert [r["id"] for r in list_questions(db, status="due", now=NOW)] == [calm.id]
+    assert [r["id"] for r in list_questions(db, status="open", now=NOW)] == [hot.id]
+    assert list_questions(db, status="resolved", now=NOW) == []
+    assert len(list_questions(db, limit=1, now=NOW)) == 1
+    with pytest.raises(ValueError, match="open"):
+        list_questions(db, status="maybe")
+    with pytest.raises(ValueError, match="disputed"):
+        list_questions(db, sort="random")
+
+
+def test_list_questions_hides_merged(db):
+    a = make_channel(db, 9541)
+    source, target = create_question(db, "Источник"), create_question(db, "Цель")
+    position(db, a, 1, source, 0.4)
+    merge_questions(db, source, target)
+    assert [r["id"] for r in list_questions(db, now=NOW)] == [target.id]
+
+
+def test_get_question_forecasts_by_channel_and_edges(db):
+    a = make_channel(db, 9551, side_code="east")
+    b = make_channel(db, 9552)
+    q = create_question(db, "Главный", deadline=date(2026, 7, 1))
+    other = create_question(db, "Связанный")
+    hidden = create_question(db, "Отклонённый")
+    post_a1, _ = position(db, a, 1, q, 0.2)
+    _, fc_a2 = position(db, a, 2, q, 0.9, polarity="opposite", days=1)
+    position(db, b, 1, q, 0.6)
+    add_edge(db, other.id, q.id, "condition", a.id, post_a1.id)
+    add_edge(db, q.id, other.id, "implies")
+    reject_edge(db, add_edge(db, q.id, hidden.id, "excludes"))
+
+    result = get_question(db, q.id, now=NOW)
+
+    assert (result["id"], result["text"], result["status"]) == (q.id, "Главный", "open")
+    by_id = {c["channel_id"]: c for c in result["channels"]}
+    ca = by_id[a.id]
+    assert (ca["side"], ca["position"]) == ("east", pytest.approx(0.1))
+    assert [f["adjusted"] for f in ca["forecasts"]] == [0.2, pytest.approx(0.1)]
+    assert ca["forecasts"][1]["id"] == fc_a2.id
+    assert ca["forecasts"][1]["polarity"] == "opposite"
+    assert by_id[b.id]["position"] == pytest.approx(0.6)
+    assert result["consensus"] == pytest.approx(0.35)
+    assert result["spread"] == pytest.approx(0.25)
+    edges = {(e["kind"], e["direction"]): e for e in result["edges"]}
+    assert set(edges) == {("condition", "in"), ("implies", "out")}
+    cond = edges[("condition", "in")]
+    assert (cond["question_id"], cond["question"], cond["status"]) == (
+        other.id,
+        "Связанный",
+        "confirmed",
+    )
+    assert (cond["channel_id"], cond["post_id"]) == (a.id, post_a1.id)
+    assert edges[("implies", "out")]["status"] == "suggested"
+
+
+def test_get_question_without_forecasts_and_merged(db):
+    q = create_question(db, "Пустой")
+    result = get_question(db, q.id, now=NOW)
+    assert (result["channels"], result["edges"], result["consensus"], result["spread"]) == (
+        [],
+        [],
+        None,
+        None,
+    )
+    assert result["merged_into_id"] is None
+    target = create_question(db, "Цель")
+    merge_questions(db, q, target)
+    assert get_question(db, q.id, now=NOW)["merged_into_id"] == target.id
+
+
+def test_get_question_resolved_and_not_found(db):
+    q = create_question(db, "Решённый", deadline=date(2026, 6, 1))
+    set_question_outcome(db, q, "yes", now=NOW)
+    result = get_question(db, q.id, now=NOW)
+    assert (result["status"], result["outcome"]) == ("resolved", "yes")
+    with pytest.raises(LookupError, match="999999"):
+        get_question(db, 999999)

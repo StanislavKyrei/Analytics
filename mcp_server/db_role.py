@@ -29,6 +29,12 @@ READER_TABLES = (
     "metrics",
     "metric_values",
     "digests",
+    "stories",
+    "story_posts",
+    "theses",
+    "thesis_claims",
+    "questions",
+    "question_edges",
 )
 
 

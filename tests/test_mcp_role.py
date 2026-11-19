@@ -9,16 +9,23 @@ from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session
 
 from core.config import Settings
+from core.questions.graph import add_edge
+from core.questions.store import create_question
 from mcp_server import db_role, queries
 from tests.dbutil import _admin_url, alembic_config, temp_database
 from tests.test_mcp_queries import (
     add_extraction,
     add_forecast,
+    add_stance,
+    add_story_post,
+    add_thesis,
     add_value,
     make_channel,
     make_digest,
     make_metric,
     make_post,
+    make_story,
+    position,
 )
 
 # Quotes and a percent sign must survive quoting in CREATE/ALTER ROLE and in the URL.
@@ -92,6 +99,12 @@ def test_reader_tables_list():
         "metrics",
         "metric_values",
         "digests",
+        "stories",
+        "story_posts",
+        "theses",
+        "thesis_claims",
+        "questions",
+        "question_edges",
     )
 
 
@@ -106,7 +119,8 @@ def test_only_listed_tables_are_readable(reader_role):
                 f'GRANT SELECT ON TABLES TO "{reader_role}"'
             )
             # "digests" is missing on purpose: an absent listed table must not break the call.
-            for table in (*db_role.READER_TABLES[:-1], *closed):
+            listed = [t for t in db_role.READER_TABLES if t != "digests"]
+            for table in (*listed, *closed):
                 admin.execute(f"CREATE TABLE {table} (id int)")
             admin.execute("CREATE TABLE old_open (id int)")  # got SELECT from the old defaults
             db_role.ensure_reader_role(admin, reader_role, "pw-one")
@@ -155,8 +169,16 @@ def test_all_mcp_queries_work_under_reader_role(reader_role):
             metric = make_metric(owner, "roleq_m")
             add_value(owner, post, metric, 3)
             digest = make_digest(owner, datetime(2026, 3, 2, tzinfo=UTC), ["Сюжет"])
+            story = make_story(owner, "role-story", "Сюжет роли", datetime.now(UTC))
+            add_story_post(owner, story, post, digest)
+            add_stance(owner, add_thesis(owner, story), post, "support", digest)
+            question = create_question(owner, "Вопрос роли")
+            other = create_question(owner, "Другой вопрос")
+            position(owner, make_channel(owner, 9002, "roleq2"), 1, question, 0.4)
+            add_edge(owner, question.id, other.id, "implies")
             owner.commit()
             channel_id, post_id, digest_id = channel.id, post.id, digest.id
+            story_id, question_id = story.id, question.id
         owner_engine.dispose()
 
         with psycopg.connect(_dsn(url), autocommit=True) as admin:
@@ -165,7 +187,7 @@ def test_all_mcp_queries_work_under_reader_role(reader_role):
         reader_engine = create_engine(url.set(username=reader_role, password="pw-one"))
         try:
             with Session(reader_engine) as s:
-                assert [c["id"] for c in queries.list_channels(s)] == [channel_id]
+                assert channel_id in [c["id"] for c in queries.list_channels(s)]
                 assert len(queries.channel_posts(s, "roleq")) == 1
                 assert queries.get_post(s, post_id)["id"] == post_id
                 assert len(queries.search_posts(s, "нефть")) == 1
@@ -174,7 +196,11 @@ def test_all_mcp_queries_work_under_reader_role(reader_role):
                 assert queries.metric_values(s, "roleq_m", by_month=True)
                 assert len(queries.latest_digests(s)) == 1
                 assert queries.get_digest(s, digest_id)["id"] == digest_id
-                assert len(queries.forecasts(s)) == 1
+                assert len(queries.forecasts(s)) == 2
+                assert [r["id"] for r in queries.list_stories(s)] == [story_id]
+                assert len(queries.get_story(s, story_id)["matrix"]) == 1
+                assert {r["id"] for r in queries.list_questions(s)} == {question_id}
+                assert len(queries.get_question(s, question_id)["edges"]) == 1
         finally:
             reader_engine.dispose()
 

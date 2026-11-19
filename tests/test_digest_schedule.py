@@ -1,13 +1,25 @@
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session
 
 from core.bot import BotError
-from core.db.models import Channel, Digest, Extraction, Post, Prompt, PromptSnapshot, TgBot
+from core.config import Settings
+from core.db.models import (
+    Channel,
+    Digest,
+    Extraction,
+    Forecast,
+    Post,
+    Prompt,
+    PromptSnapshot,
+    TgBot,
+)
 from core.db.settings import get_setting, set_setting
 from core.digest import schedule
 from core.digest.build import DIGEST_LOCK_KEY, digest_lock
@@ -20,6 +32,7 @@ from core.digest.schedule import (
     last_digest_error,
 )
 from core.llm_gateway import BudgetExceeded, LLMAuthError, LLMError, LLMRejected, LLMResult
+from core.questions.store import create_question, link_forecast
 from core.telegram_setup import create_bot, create_target, set_notify_route
 from worker import main as worker_main
 
@@ -678,3 +691,77 @@ def test_worker_has_outcome_hint_step_between_theses_and_profile(db, monkeypatch
 
     assert dict(worker_main.LLM_STEPS)["outcome_hint"](db) == 1
     assert calls == [db]
+
+
+# --- the P11 steps are off by default ---------------------------------------------------------
+
+
+class PurposeLLM:
+    """Records the `purpose` of every call and answers with an empty valid result."""
+
+    def __init__(self):
+        self.purposes: list[str] = []
+
+    def __call__(self, session, **kwargs):
+        self.purposes.append(kwargs["purpose"])
+        return LLMResult(text="", data={"links": []}, cost_usd=0.01, model="m")
+
+
+def _p11_world(db):
+    """Data on which every P11 step would call the model if it were switched on."""
+    now = datetime.now(UTC)
+    for kind in ("theses", "forecast_link", "outcome_hint"):
+        if db.scalar(select(Prompt).where(Prompt.kind == kind, Prompt.is_active)) is None:
+            db.add(Prompt(kind=kind, version=9003, text="ПРОМПТ JSON", is_active=True))
+    channels = [_channel(db), _channel(db)]
+    posts = [_post(db, channel, now - timedelta(days=2)) for channel in channels]
+    positions = [
+        {"channel_id": c.id, "post_ids": [p.id], "text": "поз"}
+        for c, p in zip(channels, posts, strict=True)
+    ]
+    db.add(
+        Digest(
+            period_from=now - timedelta(days=1),
+            period_to=now,
+            content={"stories": [{"key": "s", "title": "Сюжет", "positions": positions}]},
+        )
+    )
+
+    forecasts = []
+    for post in posts:
+        extraction = db.scalar(select(Extraction).where(Extraction.post_id == post.id))
+        forecast = Forecast(
+            post_id=post.id, extraction_id=extraction.id, claim_local_id="c1", text="Прогноз"
+        )
+        db.add(forecast)
+        forecasts.append(forecast)
+    db.flush()
+    question = create_question(db, "Вопрос", deadline=datetime(2020, 1, 1).date())
+    link_forecast(db, forecasts[0], question, "same")  # the second forecast stays unlinked
+    db.flush()
+
+
+def test_p11_steps_switched_off_make_no_llm_calls(db, monkeypatch):
+
+    monkeypatch.setattr(worker_main, "_warned", set())
+    _p11_world(db)
+    llm = PurposeLLM()
+    for name in ("theses_step", "forecast_link_step", "outcome_hint_step"):
+        step = getattr(worker_main, name)
+        monkeypatch.setattr(worker_main, name, lambda s, step=step: step(s, llm=llm))
+    new_steps = [
+        (name, fn)
+        for name, fn in worker_main.LLM_STEPS
+        if name in ("theses", "forecast_link", "outcome_hint")
+    ]
+    settings = Settings(deepseek_api_key=SecretStr("key"))
+
+    result = worker_main.run_llm_steps(settings, lambda: nullcontext(db), new_steps)
+
+    assert result.results == {"theses": 0, "forecast_link": 0, "outcome_hint": 0}
+    assert llm.purposes == []
+
+    # Control: the same data does reach the model once a switch is on.
+    set_setting(db, "forecast_link_enabled", True)
+    worker_main.run_llm_steps(settings, lambda: nullcontext(db), new_steps)
+    assert llm.purposes == ["forecast_link"]

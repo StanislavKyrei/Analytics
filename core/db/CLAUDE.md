@@ -1,6 +1,6 @@
 # core/db — SQLAlchemy models, session, settings access
 
-Migrations: `core/db/migrations/CLAUDE.md`; per-migration table, keys and FKs: `docs/architecture/migrations.md`.
+Migrations: `core/db/migrations/CLAUDE.md`; table of the 3 latest, keys and FKs: `docs/architecture/migrations.md`.
 
 ## Entry points
 - `models.py`: all tables; allowed values in tuple constants (`CHANNEL_STATUSES`, `POST_STATUSES`, …); `Base` in `base.py`.

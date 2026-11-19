@@ -1,6 +1,6 @@
 # core/profile — channel quick analysis (on connect) and profile (active channel)
 
-Step selection, stored fields, stats: `docs/architecture/digests-forecasts-drafts.md`.
+Step selection, stored fields, stats: `docs/architecture/channel-profile.md`.
 
 ## Entry points
 `quick.py` (step `quick_analysis_step`, first in `LLM_STEPS`), `profile.py` (step `profile_step`, last; `build_profile`, also for `profile_rebuild` and the prompt trial, `store=False`), `stats.py` (`channel_stats`, SQL only).

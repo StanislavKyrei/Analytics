@@ -1,6 +1,6 @@
 # core/questions — questions: canonical forecasts that channel forecasts link to
 
-Store, linking, graph, stats, hints in detail: `docs/architecture/digests-forecasts-drafts.md` (Questions sections).
+Store, linking, graph, stats, hints in detail: `docs/architecture/questions-forecasts.md` (Questions sections).
 
 ## Entry points
 - `store.py`: `create_question`, `set_question_outcome`, `link_forecast`, `unlink_forecast`, `merge_questions`; polarity: `adjusted`, `outcome_for`.

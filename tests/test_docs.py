@@ -27,6 +27,8 @@ PATH_RE = re.compile(
 MIGRATION_RE = re.compile(r"`(\d{4}_\w+\.py)`")
 TEST_FILE_RE = re.compile(r"`(test_[\w*]+\.py)`")
 ARCH_DIR = "docs/architecture"
+# The migrations topic keeps a table row only for this many latest migrations.
+LATEST_MIGRATIONS_LISTED = 3
 
 # Size and form budgets of the agent documentation.
 CLAUDE_MD_MAX_BYTES = 6144
@@ -137,12 +139,12 @@ def test_last_migration_is_named_in_migrations_claude_md():
     assert f"Latest migration: `{latest}`" in read("core/db/migrations/CLAUDE.md")
 
 
-def test_architecture_lists_every_migration():
+def test_architecture_lists_latest_migrations():
     files = migration_files()
     text = read(f"{ARCH_DIR}/migrations.md")
     rows = [line for line in text.splitlines() if line.startswith("| ")]
     listed = sorted(name for line in rows for name in MIGRATION_RE.findall(line))
-    assert listed == files
+    assert listed == files[-LATEST_MIGRATIONS_LISTED:]
     assert f"`{files[0][:4]}` → `{files[-1][:4]}`" in text
 
 

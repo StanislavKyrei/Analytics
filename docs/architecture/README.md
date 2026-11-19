@@ -15,7 +15,7 @@
 - `docs/architecture/metrics.md` — metrics: versions, `applies_to`, where values come from, recompute
 - `docs/architecture/settings.md` — keys of the `settings` table: meaning, default, readers and writers
 - `docs/architecture/digests-forecasts-drafts.md` — digests, stories, channel profile, forecasts, questions, drafts and publishing
-- `docs/architecture/telegram.md` — Telegram accounts, bots, targets, notification routes, secret encryption
+- `docs/architecture/telegram.md` — Telegram accounts, bots, targets, notification routes, secret encryption, collector (client, FloodWait, tick, posts, origins)
 - `docs/architecture/system-state.md` — `settings.worker_status` fields and the system state page
 - `docs/architecture/alerts.md` — urgent notifications and anti-spam
 - `docs/architecture/admin-security.md` — admin protection: listen address, `Origin` and `Host` checks

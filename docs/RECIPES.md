@@ -3,9 +3,9 @@
 Чек-листы для изменений, которые проходят через несколько модулей. Каждый пункт — место, которое легко пропустить; подробности — в `CLAUDE.md` названной папки. `/task` раскладывает эти места по подзадачам, исполнитель сверяется перед отчётом. Изменение не подошло ни под один рецепт — рецепт не нужен.
 
 ## 1. Таблица или колонка
-- Миграция `core/db/migrations/versions/NNNN_<что>.py` с `downgrade`; модель в `core/db/models.py` — в той же правке (`core/db/CLAUDE.md`).
+- Миграция `core/db/migrations/versions/NNNN_<что>.py` с `downgrade` (`core/db/migrations/CLAUDE.md`); модель в `core/db/models.py` — в той же правке (`core/db/CLAUDE.md`).
 - Тесты в `tests/test_models.py`: умолчания, каждый `CHECK` и уникальный индекс, откат миграции.
-- `core/db/CLAUDE.md`: номер последней миграции и индекс, если на нём держится идемпотентность. `docs/architecture/migrations.md`: строка таблицы. Оба места проверяет `tests/test_docs.py`.
+- `core/db/migrations/CLAUDE.md`: имя последней миграции. `docs/architecture/migrations.md`: строка таблицы и индекс, если на нём держится идемпотентность. Оба места проверяет `tests/test_docs.py`.
 - Таблицу читает MCP — добавить в `READER_TABLES` (`mcp_server/db_role.py`). Таблицы с секретами туда не добавлять.
 - В колонке секрет — рецепт 8.
 

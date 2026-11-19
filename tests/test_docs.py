@@ -103,9 +103,9 @@ def test_every_documented_folder_has_claude_md():
     assert missing == []
 
 
-def test_last_migration_is_named_in_db_claude_md():
+def test_last_migration_is_named_in_migrations_claude_md():
     latest = migration_files()[-1]
-    assert f"последний `{latest}`" in read("core/db/CLAUDE.md")
+    assert f"Latest migration: `{latest}`" in read("core/db/migrations/CLAUDE.md")
 
 
 def test_architecture_lists_every_migration():

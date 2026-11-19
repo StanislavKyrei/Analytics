@@ -82,13 +82,13 @@
 
 ## Пункт 2. Папки core
 Результат: все `core/**/CLAUDE.md` и связанные темы на английском в бюджете. | Проверка пункта: test_docs, все тесты, линтер.
-- [ ] 2.1 `core/CLAUDE.md` + `core/profile/CLAUDE.md` (1,5 + 1,5 КБ). Читать: оба; grep имён `core/*.py`, `core/profile/*.py`.
-- [ ] 2.2 `core/db/CLAUDE.md` + новый `core/db/migrations/CLAUDE.md` + `docs/architecture/migrations.md`. Миграции вручную, нумерация, `downgrade`, тесты миграций, фраза `Latest migration: \`<имя>\`` — в новом файле; список `uq_*`-индексов идемпотентности — сжать до правила + имена в теме migrations или data-flow. Тест: `test_last_migration_is_named_in_db_claude_md` читает `core/db/migrations/CLAUDE.md` и английскую фразу; таблица миграций в теме с английским заголовком. Строка рецепта 1 в `docs/RECIPES.md` — новый путь. Читать: `core/db/CLAUDE.md`, `docs/architecture/migrations.md`, `tests/test_docs.py`, `ls core/db/migrations/versions`.
-- [ ] 2.3 `core/collector/CLAUDE.md` + `docs/architecture/telegram.md` (2,8 КБ). Сохранить: только чтение, FloodWait, исключения входа, шифрование секретов. Читать: оба; grep имён `core/collector/*.py`, `core/telegram_setup.py`.
-- [ ] 2.4 `core/extraction/CLAUDE.md` (2,8 КБ). Сохранить: prefilter → сборка → извлечение → цитаты, хеш промпта и модель, сверка ссылок ответа со входом. Читать: файл; grep имён `core/extraction/*.py`.
-- [ ] 2.5 `core/questions/CLAUDE.md` (3 КБ; сейчас 29 КБ — модель вопросов и привязки перенести в `docs/architecture/digests-forecasts-drafts.md` новым разделом на английском). Читать: файл; grep имён `core/questions/*.py`.
-- [ ] 2.6 `core/digest/CLAUDE.md` (2,5 КБ; модель сюжетов и расписания — в тему digests-forecasts-drafts, английский раздел). Читать: файл; grep имён `core/digest/*.py`.
-- [ ] 2.7 `docs/architecture/digests-forecasts-drafts.md`: перевести и сжать русскую часть, слить с английскими разделами из 2.5/2.6 без повторов. Читать: файл целиком по частям (`grep -n "^## \|^### "`), grep имён `core/drafts.py`, `core/forecasts.py`, `core/profile/`.
+- [x] 2.1 `core/CLAUDE.md` + `core/profile/CLAUDE.md` (1,5 + 1,5 КБ). Читать: оба; grep имён `core/*.py`, `core/profile/*.py`.
+- [x] 2.2 `core/db/CLAUDE.md` + новый `core/db/migrations/CLAUDE.md` + `docs/architecture/migrations.md`. Миграции вручную, нумерация, `downgrade`, тесты миграций, фраза `Latest migration: \`<имя>\`` — в новом файле; список `uq_*`-индексов идемпотентности — сжать до правила + имена в теме migrations или data-flow. Тест: `test_last_migration_is_named_in_db_claude_md` читает `core/db/migrations/CLAUDE.md` и английскую фразу; таблица миграций в теме с английским заголовком. Строка рецепта 1 в `docs/RECIPES.md` — новый путь. Читать: `core/db/CLAUDE.md`, `docs/architecture/migrations.md`, `tests/test_docs.py`, `ls core/db/migrations/versions`.
+- [x] 2.3 `core/collector/CLAUDE.md` + `docs/architecture/telegram.md` (2,8 КБ). Сохранить: только чтение, FloodWait, исключения входа, шифрование секретов. Читать: оба; grep имён `core/collector/*.py`, `core/telegram_setup.py`.
+- [x] 2.4 `core/extraction/CLAUDE.md` (2,8 КБ). Сохранить: prefilter → сборка → извлечение → цитаты, хеш промпта и модель, сверка ссылок ответа со входом. Читать: файл; grep имён `core/extraction/*.py`.
+- [x] 2.5 `core/questions/CLAUDE.md` (3 КБ; сейчас 29 КБ — модель вопросов и привязки перенести в `docs/architecture/digests-forecasts-drafts.md` новым разделом на английском). Читать: файл; grep имён `core/questions/*.py`.
+- [x] 2.6 `core/digest/CLAUDE.md` (2,5 КБ; модель сюжетов и расписания — в тему digests-forecasts-drafts, английский раздел). Читать: файл; grep имён `core/digest/*.py`.
+- [x] 2.7 `docs/architecture/digests-forecasts-drafts.md`: перевести и сжать русскую часть, слить с английскими разделами из 2.5/2.6 без повторов. Читать: файл целиком по частям (`grep -n "^## \|^### "`), grep имён `core/drafts.py`, `core/forecasts.py`, `core/profile/`.
   Для всех 2.x: Образец — 1.3; Рецепт — нет; Готово, когда — размер в бюджете, строки ≤ 300, test_docs зелёный, таблицы приложения заполнены.
 
 ## Пункт 3. web, mcp, prompts, tests, ops, worker, docs, остальная архитектура, RECIPES
@@ -119,13 +119,13 @@
 | `CLAUDE.md` (18951) | 13 разделов | развёрнута ниже (→ 5624) |
 | `core/metrics/` (8740) | Шапка; Точки входа; Инварианты; Ловушки; Как проверить; Связи | развёрнута ниже (→ 1815) |
 | `core/llm_gateway/` (14658) | Точки входа; Инварианты; Инварианты registry.py; Допустимый перерасход; Ловушки; Как проверить; Связи | развёрнута ниже (→ 2943) |
-| `core/` (5208) | Модули; Инварианты; Ловушки | |
-| `core/profile/` (6916) | Точки входа; Инварианты; Ловушки; Как проверить; Связи | |
-| `core/db/` (15731) | Точки входа; Инварианты; Идемпотентность держится на индексах; Ловушки; Как проверить; Связи | |
-| `core/collector/` (21895) | Точки входа; Инварианты; Ловушки; Как проверить; Связи | |
-| `core/extraction/` (19542) | Точки входа; Инварианты; Ловушки; Как проверить; Связи | |
-| `core/questions/` (29181) | Точки входа; Инварианты; Ловушки; Как проверить; Связи | |
-| `core/digest/` (16924) | Точки входа; Инварианты; Ловушки; Как проверить; Связи | |
+| `core/` (5208) | Модули; Инварианты; Ловушки | развёрнута ниже (→ 1528) |
+| `core/profile/` (6916) | Точки входа; Инварианты; Ловушки; Как проверить; Связи | развёрнута ниже (→ 1449) |
+| `core/db/` (15731) | Точки входа; Инварианты; Идемпотентность держится на индексах; Ловушки; Как проверить; Связи | развёрнута ниже (→ 2256; + новый `core/db/migrations/` 0 → 1218) |
+| `core/collector/` (21895) | Точки входа; Инварианты; Ловушки; Как проверить; Связи | развёрнута ниже (→ 2676) |
+| `core/extraction/` (19542) | Точки входа; Инварианты; Ловушки; Как проверить; Связи | развёрнута ниже (→ 2863) |
+| `core/questions/` (29181) | Точки входа; Инварианты; Ловушки; Как проверить; Связи | развёрнута ниже (→ 2826) |
+| `core/digest/` (16924) | Точки входа; Инварианты; Ловушки; Как проверить; Связи | развёрнута ниже (→ 2262) |
 | `web/` (32934) | Точки входа; Инварианты; Интерфейс; Ловушки; Как проверить; Связи | |
 | `mcp_server/` (9862) | Точки входа; Инварианты; Ловушки; Как проверить; Связи | |
 | `prompts/` (17518) | Точки входа; Инварианты; Ловушки; Как проверить; Связи | |
@@ -260,6 +260,258 @@
 | Связи: ключи `monthly_limit_usd`, `reserve_usd`; `peak_hours_utc`/`llm_prices` не читаются; `llm_routes` | оставлен → See also (`core/db/settings.py`); перенесён → тема, Budget, Model choice; кто пишет (`web/routes/settings.py`) → тема, Budget |
 | Связи: вызывающие | перенесён → тема, Purposes (таблица «Caller») |
 
+### `core/` (5208 → 1528)
+| Старый раздел / пункт | Решение |
+|---|---|
+| Шапка; вводная (у подпапок свои CLAUDE.md, темы, общие правила — корень) | оставлен → заголовок, вводная строка; «общие правила — корень» убран: повтор root Cross-cutting invariants |
+| Модули: столбец «Тема `docs/architecture/`» | оставлен → Entry points (таблица модуль → тема, имена файлов тем относительно `docs/architecture/`) |
+| Модули: столбец «Тесты» | оставлен → вводная (`tests/test_<module>.py`); точные файлы — есть в `tests/CLAUDE.md` (таблица модуль → тесты) |
+| Модули: `config.py` (пустая переменная = не задана, `SecretStr`) | оставлен → Entry points, строка `config.py` |
+| Модули: описания `secrets_box`/`secrets_rekey`/`telegram_setup`/`env_import` (Fernet, без сети и Telethon, разовый импорт при старте воркера) | оставлен → Entry points (тема `telegram.md`); описания — есть в `docs/architecture/telegram.md`; «без Telethon» → Invariants 1 |
+| Модули: описания `bot.py`, `drafts.py`, `forecasts.py` (рейтинг, навык, калибровка) | оставлен → Entry points (тема); описания — есть в `docs/architecture/digests-forecasts-drafts.md`; «любая ошибка — `BotError`» — есть там же (Bot API) |
+| Модули: строка `questions/` | убран: свой `core/questions/CLAUDE.md` (вводная «Subfolders have their own») |
+| Модули: `prompts.py`, `topics.py` (`DEFAULT_TOPICS`, `load_topics`, битое значение — умолчание, `topic_codes`) | оставлен → Entry points (тема `prompts.md`); `load_topics`, битое — умолчание — есть в `docs/architecture/settings.md` (ключ `topics`); перечень функций — есть в grep `^def` |
+| Модули: `worker_status.py`, `alerts.py` | оставлен → Entry points (темы `system-state.md`, `alerts.md`) |
+| Инв.: импорты (`core` не импортирует `web`/`worker`, `mcp_server` лениво, `env_import` — `session_from_file` в функции) | оставлен → Invariants 1 |
+| Инв.: `telethon`/`openai`/`cryptography` — только в своих файлах | убран: повтор root Stack (Telethon, Fernet, SDK `openai`) и `core/llm_gateway/CLAUDE.md` Invariants 1 |
+| Инв.: коммит — `flush`, коммитит вызывающий; исключения | оставлен → Invariants 2 (исключения); правило `flush` — повтор root Cross-cutting invariants 2 |
+| Инв.: тексты исключений для человека — по-русски, без секретов | оставлен → Invariants 3 |
+| Ловушка: `drafts.publish` — `publishing` до отправки, единственный коммит, `resolve_publishing`, без повторной отправки | оставлен → Traps 1; подробности — есть в теме digests-forecasts-drafts (порядок коммита `publish`) |
+| Ловушка: `bot.py` — токен в URL, только имя класса и `description` | оставлен → Traps 2 |
+| Ловушка: статус прогноза считает `forecast_status` | оставлен → Traps 3 |
+| Ловушка: `alerts_state` — только после успешной отправки | оставлен → Traps 4 |
+| Ловушка: `alerts.py` — новое событие → RECIPES п. 11 | убран: рецепты — в root Map (`docs/RECIPES.md`), п. 11 называется «Срочное уведомление» |
+| Ловушка: поле `deepseek` — состояние LLM (имя историческое) | оставлен → Traps 5 |
+| Ловушка: новый секрет → `redact` (`_secret_values`, `known_secrets`, `provider_secrets`) | оставлен → Traps 5 (ссылка `docs/RECIPES.md` 8); имена — есть в рецепте 8 и `docs/architecture/system-state.md` |
+| Ловушка: `secrets_rekey` — только `_TARGETS` (`tg_accounts`, `tg_bots`), ключи провайдеров вводят заново на `/llm` | оставлен → Traps 6; имена таблиц — есть в grep `_TARGETS` и `docs/architecture/telegram.md` |
+
+### `core/profile/` (6916 → 1449)
+| Старый раздел / пункт | Решение |
+|---|---|
+| Шапка, вводная (ссылки на темы) | оставлен → заголовок, строка-ссылка на тему; ссылка на `llm-gateway.md` убрана: реакции на исключения шагов — в Invariants 3 |
+| Точки входа: `quick.py` (`quick_analysis_step` первый в `LLM_STEPS`, до 5 каналов; `analyze_quick`, `clean_suggestion`) | оставлен → Entry points (шаг, порядок); «до 5 каналов» (`max_channels`) → тема, Channel profile details; `analyze_quick`, `clean_suggestion` — есть в grep `^def` |
+| Точки входа: `profile.py` (`profile_step` последний; `build_profile` из `profile_rebuild` и пробного прогона, `store=False`, `purpose="profile_trial"`; перечень функций) | оставлен → Entry points; `purpose="profile_trial"`, `web/routes/prompts.py` → тема; перечень — есть в grep `^def` |
+| Точки входа: `stats.py` (`channel_stats`, без LLM) | оставлен → Entry points |
+| Инв.: выборка в `quick["sample"]` пишет сборщик; посты не хранятся | перенесён → тема, Channel profile details |
+| Инв.: пустой `suggestion` (NULL или JSON `null`); «Повторить анализ» обнуляет | оставлен → Traps 2 (`channel_quick_retry`) |
+| Инв.: ответ — подсказка: роль из `settings.roles`, темы из `load_topics` (≤ 5, параметром), примеры из выборки; остальное отбрасывается | оставлен → Invariants 1; регистр роли, канон. форма, `MAX_TOPICS`, параметр → тема, Channel profile details |
+| Инв.: без данных вызова нет, результат пишется | оставлен → Invariants 2 |
+| Инв.: `MAX_ATTEMPTS`, `LLMRejected` → `error`, только по кнопке; прочие ошибки кончают шаг; коммит по каналу | оставлен → Invariants 3 |
+| Инв.: LLM до изменений; новый `dict` в JSONB | убран: повтор root Cross-cutting invariants 1 и 3 |
+| Инв.: при `role_main` — вердикт `CHANNEL_VERDICTS` и текст, иначе повтор | оставлен → Invariants 4 |
+| Инв.: `channel_stats` — `is_current`, JSON-совместимый словарь | оставлен → Invariants 5 |
+| Инв.: агрегаты метрик через `aggregate_rows`, активные, текущая версия | перенесён → тема, Channel profile details |
+| Ловушка: профиль один раз, пересчёт вручную; `active` с `new` пропускается | оставлен → Traps 1 |
+| Ловушка: канал без проанализированных постов — профиль со статистикой, `answer = None` | оставлен → Invariants 2 (stats-only profile); `answer = None` → тема |
+| Ловушка: ошибка модели — статистика заново, `sample_ids = []`, затраты только в `llm_usage` | перенесён → тема, Channel profile details |
+| Ловушка: `posts_per_day`, доли от всех постов с `skipped`, старые профили без ключей, «—» в `_profile.html` | перенесён → тема, Channel profile details |
+| Ловушка: реклама в `_ad_posts` (префильтр или «реклам» в `skip_reason`) | перенесён → тема, Channel profile details (`реклама`, `реклам` дословно) |
+| Ловушка: `_clip` дублируется | оставлен → Traps 3 |
+| Как проверить: файлы тестов и что в них | оставлен → Tests (`test_profile*.py`); разбивка по файлам — есть в grep `def test_`; команды — повтор root Commands |
+| Как проверить: LLM — подставной `llm` | оставлен → Tests |
+| Связи: `core/llm_gateway/`, `core/db/`, `core/collector/`, `core/metrics/` (имена) | убран: имена (`call_llm`, `Channel.quick`, `CHANNEL_VERDICTS`, `aggregate_rows`) — есть в grep; запись `quick["sample"]` сборщиком → тема |
+| Связи: `core/prompts.py` `active_prompt`; `web/routes/channels.py` (решение по каналу, «Повторить анализ», «Пересчитать») | убран: есть в grep `active_prompt`, `channel_quick_retry`, `profile_rebuild`; решение `review` → `backfill` — есть в теме (быстрый анализ) и `docs/architecture/statuses.md` |
+| Связи: `docs/architecture/statuses.md`, тема | оставлен → строка-ссылка на тему; `statuses.md` — есть в root Map (`docs/architecture/README.md`) |
+
+Тема `docs/architecture/digests-forecasts-drafts.md`: добавлен английский раздел «Channel profile details (`core/profile/`)» в конце — слить с русскими строками 16–18 в 2.7.
+
+### `core/db/` (15731 → 2256) и новый `core/db/migrations/` (→ 1218)
+Ниже «db» = `core/db/CLAUDE.md`, «mig» = `core/db/migrations/CLAUDE.md`, «тема» = `docs/architecture/migrations.md`.
+
+| Старый раздел / пункт | Решение |
+|---|---|
+| Шапка | оставлен → db заголовок (миграции — строка-ссылка на mig и тему) |
+| Точки входа: `models.py` (константы статусов, `Base`) | оставлен → db Entry points |
+| Точки входа: `session.py` (`expire_on_commit=False`, `db_is_up`, `web/deps.py`, `worker/main.py`) | оставлен → db Entry points |
+| Точки входа: `settings.py` (`get_setting`/`set_setting`, ключи — тема settings) | оставлен → db Entry points |
+| Точки входа: `migrations/versions/`, `env.py` (метаданные, `sqlalchemy.url` из тестов) | перенесён → mig Rules (последний пункт) |
+| Инв.: схема только миграцией; применяются при старте web, вручную — корень | убран: повтор root Hard rules 3 и root Commands; «при старте web» — есть в теме (вводная) |
+| Инв.: новая миграция `NNNN`, `revision`, `down_revision`, без ветвлений, образец — новейший файл; «последний `0024_…`» | перенесён → mig Rules 1 и строка `Latest migration:` (проверяет `test_last_migration_is_named_in_migrations_claude_md`) |
+| Инв.: `downgrade` всегда, обратен; тесты `test_migration_NNNN_…`; данные не теряются молча (`0009`, `0004`) | перенесён → mig Rules 3, Tests; примеры `0009` (`review` → `rejected`), `0004` (только свои ключи) → тема, строки 0009 и 0004 |
+| Инв.: модель правят в той же подзадаче; расхождение тесты не ловят | оставлен → db Invariants 1 |
+| Инв.: `DateTime(timezone=True)`, UTC, `server_default=func.now()`; показ — слой отображения | оставлен → db Invariants 2; «Asia/Tbilisi», `app_tz` — повтор root Hard rules 13 |
+| Инв.: настройки только через `settings.py`, `set_setting` не коммитит | оставлен → db Entry points (`settings.py`) |
+| Инв.: новые ключи — миграция с `ON CONFLICT (key) DO NOTHING`, образец `0004_llm_usage.py` | перенесён → mig Rules 4 |
+| Идемпотентность: `uq_posts_channel_msg`, `channels.tg_id`, `uq_channels_username_live`, `uq_prompts_*`, `uq_extractions_current`, `uq_forecasts_extraction_claim`, `uq_metric_values_post_metric_version` | сжат → db Invariants 3 (правило); имена → тема, Idempotency indexes |
+| Идемпотентность: `uq_tg_accounts_*`, `uq_tg_targets_*`, `ck_tg_targets_default_publish` | перенесён → тема, Idempotency indexes |
+| Идемпотентность: FK `tg_targets.bot_id` `RESTRICT`, `drafts.target_id` `SET NULL`, `llm_models.provider_id` `RESTRICT`, `llm_usage.model_id` `SET NULL` | сжат → db Invariants 4; имена → тема, Foreign keys and checks |
+| Идемпотентность: `uq_llm_*`, `ck_llm_providers_kind` | перенесён → тема, Idempotency indexes |
+| Идемпотентность: `uq_gold_items_post`, FK `gold_*` без каскада, `gold_runs.model_id` `SET NULL`; MCP не читает | перенесён → тема, Idempotency indexes и Foreign keys and checks; строка 0017 |
+| Идемпотентность: `forecasts.condition`, `hedge`, ключ `topics` (`0018`) | убран: есть в теме, строка 0018 (дословно по смыслу) |
+| Идемпотентность: `posts.text_hash`, копия `migration_normalize`, тест совпадения, правка `normalize` | оставлен → db Traps 3; «копия, без импорта кода приложения» → mig Rules 5; пачки по 500 → тема, строка 0019 |
+| Идемпотентность: колонки `0019` NULL без умолчаний, `post_versions` без каскада, MCP не читает, `downgrade` | перенесён → тема, строка 0019 и Foreign keys and checks |
+| Идемпотентность: `posts.origin_post_id` (корень, NULL — свой пост), заполнение `0020` (а/б, 200 символов, 7 дней, 10 проходов) | оставлен → db Traps 4 (указывает на корень); заполнение → тема, строка 0020 |
+| Идемпотентность: `uq_stories_key`, `uq_story_posts_story_post` (`ON CONFLICT DO NOTHING`), `uq_thesis_claims_thesis_claim` (повтор обновляет `stance`, `digest_id`), `ck_thesis_claims_stance` | перенесён → тема, Idempotency indexes, Foreign keys and checks |
+| Идемпотентность: `digests.theses_*` — учёт шага; `channels.side_code`; перенос сюжетов `0021`; `downgrade` и промпты `theses` | перенесён → тема, Foreign keys and checks (учёт шага), строка 0021 (остальное) |
+| Идемпотентность: `ix_questions_text_trgm` (`pg_trgm`, `similarity()`), `ck_questions_outcome`, `ck_forecasts_polarity`, `ck_forecasts_question_polarity`, FK вопросов, `link_attempts`, `hint`; `downgrade` `0022` | перенесён → тема, строка 0022 и Foreign keys and checks |
+| Идемпотентность: `question_edges` (`ck_*`, `uq_question_edges_author`/`_logic`, отклонённое не воскресает, FK без каскада, `condition_void`), ссылка на статусы рёбер | перенесён → тема, Idempotency indexes, Foreign keys and checks, строка 0023 |
+| Идемпотентность: MCP читает `stories`…`question_edges` (`READER_TABLES`) | перенесён → тема, строки 0021–0023 и последний пункт Foreign keys and checks |
+| Идемпотентность: `metrics.code` `unique`; `settings.key` — PK, upsert `set_setting` | перенесён → тема, Idempotency indexes |
+| Ловушка: `alembic revision` — случайный `revision`, `Union[...]`, привести как в 0013 | перенесён → mig Rules 2 (образец — новейший файл, Rules 1) |
+| Ловушка: частичные индексы и `ix_posts_search` только в миграциях; тесты через `alembic upgrade head` | перенесён → mig Rules 6; тема, абзац после таблицы |
+| Ловушка: `posts.search` вычисляемый, не пишут | оставлен → db Traps 1 |
+| Ловушка: статусы дважды (константа + `CHECK`), образец `0009_channel_review.py` | оставлен → db Traps 2 (ссылка на `docs/RECIPES.md` 2, там образец `0015_draft_publishing.py`) |
+| Ловушка: `mcp_reader`, `READER_TABLES`, права при старте web, таблицы с секретами | оставлен → db Traps 5; «перезапустить `web`» — следствие «granted on each `web` start» |
+| Как проверить: `test_models.py`, `test_settings_store.py`, фикстуры — `tests/CLAUDE.md`; команды — корень | оставлен → db Tests; команды — повтор root Commands |
+| Как проверить: новая таблица — тест умолчаний, каждого `CHECK`/уникального, отката по образцу `0013` | перенесён → mig Tests |
+| Связи: темы migrations, settings, statuses | оставлен → db шапка (migrations), Entry points (settings); statuses — есть в root Map и `docs/RECIPES.md` 2 |
+| Связи: `mcp_server/db_role.py` | оставлен → db Traps 5 |
+| Связи: кто пишет по индексам (`core/collector/`, `core/extraction/`, `core/metrics/`, `core/digest/`) | убран: есть в grep имени индекса / `on_conflict`; в CLAUDE.md этих папок |
+
+### `core/collector/` (21895 → 2676)
+«тема» = `docs/architecture/telegram.md`.
+
+| Старый раздел / пункт | Решение |
+|---|---|
+| Шапка | оставлен → заголовок, строка-ссылка на тему |
+| Точки входа: `telegram.py` (единственный `import telethon`, `TelegramCollector` отдаёт `dict`, методы) | оставлен → Entry points; перечень методов → тема, Collector client |
+| Точки входа: `normalize_message` (поля, значения `media_kind`, `reactions`) | перенесён → тема, Collector client |
+| Точки входа: `fetch_by_ids` (`None`, `RECHECK_CHUNK`, один `_request` на часть, пустой список, дубли) | перенесён → тема, Collector client |
+| Точки входа: `make_client`, нет файловых клиентов; `whoami` через `_request`; `send_code`/`sign_in_*`, `LoginError`, `session_from_file`, `describe_me`; клиент и `sleep` подставляются | оставлен → Entry points (`make_client`, login calls); остальное → тема, Collector client и Account login |
+| Точки входа: `worker_tasks.py` (`run_tick`, сигнатура, `CollectorFactory`, шаги) | оставлен → Entry points (шаги); сигнатура, `CollectorFactory` → тема, Collection tick; порядок тика — `docs/architecture/worker-tick.md` |
+| Точки входа: `recheck_step` (окно, обновляемые поля, `deleted_at`, `last_recheck_at`, `TickResult.rechecked`, когда зовётся, ошибки) | перенесён → тема, Collection tick (Re-check, три пункта) |
+| Точки входа: `login_errors.py` (без Telethon, реэкспорт) | перенесён → тема, Account login; реэкспорт — есть в grep `import` |
+| Точки входа: `accounts.py` (машина входа, статусы, `login_state_enc`, только неактивный, телефон, `LoginError` → `last_error` flush, `CodeExpired` → `new`, нечитаемое состояние) | оставлен → Entry points, Invariants 1 и 8; полностью → тема, Account login |
+| Точки входа: `store.py` (`save_posts`, `apply_text_change`, `TEXT_CHANGE_THRESHOLD`, `post_url`, `text_hash`) | оставлен → Entry points; подробности → тема, Saving posts |
+| Точки входа: `origins.py` (правила а/б, корень, обе стороны, без пересчёта, удалённые, пакетные запросы, «собственный пост») | оставлен → Invariants 6 (собственный пост, корень, без пересчёта); полностью → тема, Origins; «опираются P11 и P12» — история, → «other modules rely on» |
+| Точки входа: `channels.py` (`queue_channel`, `update_card` проверки, `request_pause`, `subtract_months`) | оставлен → Entry points; подробности → тема, Channel queue |
+| Точки входа: `cli.py`, `login.py` (консольный вход, вопросы, `normalize_phone`, 3 попытки, стоп) | оставлен → Entry points (`exec` без `-T`); подробности → тема, Account login (`MAX_ATTEMPTS`, `ACTIVE_ADVICE`) |
+| Инв.: Telethon только в `telegram.py`, версия закреплена | оставлен → Invariants 4 (без числа версии: есть в `pyproject.toml`); число → тема, Collector client |
+| Инв.: `channels.py` не импортирует `telegram` | оставлен → Invariants 4 (web without Telethon); тема, Channel queue |
+| Инв.: только чтение, исключение — вход, неактивный аккаунт, код/пароль не хранятся | оставлен → Invariants 1 (ссылка root Hard rules 5); тема, Collector client |
+| Инв.: `_request` — пауза, FloodWait ≤ 30 с, повторы, `FloodWaitTooLong`; обход ломает правило 5 | оставлен → Invariants 2; числа и константы → тема, Collector client |
+| Инв.: переходы статусов внутри папки; пауза — админка | перенесён → тема, Collection tick (Per-channel steps, `backfill_step`); таблица — `docs/architecture/statuses.md`; условный `UPDATE` → Traps 4 |
+| Инв.: ошибка сети / короткий FloodWait; `FloodWaitTooLong` прерывает сбор, `telegram_flood_until`, `TickResult(0, 0, 0, 0, "flood_wait")`, LLM не зависит | оставлен → Invariants 3; подробности → тема, Collection tick |
+| Инв.: идемпотентность `save_posts` (обновляемые поля, `apply_text_change`, `error`/`skipped`/`done`, только `flush`, `link_origins`, recheck не связывает) | оставлен → Invariants 5; подробности → тема, Saving posts и Collection tick; «повторный сбор дублей не создаёт» — повтор root Hard rules 6 |
+| Инв.: сессия — строка в `session_enc`, коды `TickResult.telegram` и порядок, `last_check_at`/`me`, `last_error` фиксированные тексты, аккаунт в `error` активен, файл сессии — только разовый импорт | оставлен → Invariants 7; коды, порядок, `error` → тема, Collection tick; файл сессии → тема, Import from `.env`; «не читать, не выводить» — повтор root Hard rules 2 |
+| Ловушка: вход — основной путь «Разработчик», консоль запасная, без остановки воркера, сделать активным, предупреждение один раз, консоль не печатает секреты | перенесён → тема, Account login и Collection tick (warns once) |
+| Ловушка: `iter_history` и сырые сообщения; завершение `backfill_step`, посты старше `backfill_since` не сохраняются | оставлен → Traps 1; завершение → тема, Collection tick |
+| Ловушка: курсоры `last_msg_id`, `backfill_offset_id`; `iter_new` от старых к новым | оставлен → Traps 2; `iter_new` → тема, Collector client |
+| Ловушка: дедупликация `tg_msg_id`, `xmax = 0` | оставлен → Traps 3; `xmax = 0` → тема, Saving posts |
+| Ловушка: правка текста, `post_versions`, порог 95, нормализация | перенесён → тема, Saving posts; связь с `migration_normalize` → Traps 5 (из `core/db/CLAUDE.md`) |
+| Ловушка: `count_since` приближение, `fetch_sample` `SAMPLE_SCAN` | перенесён → тема, Collector client |
+| Ловушка: `queue_channel` `begin_nested`, `IntegrityError` | перенесён → тема, Channel queue |
+| Как проверить: файлы тестов | оставлен → Tests (что в каком файле — есть в grep `def test_`); команды — повтор root Commands |
+| Как проверить: Telegram — фейковый клиент и подменённый `sleep` | оставлен → Tests (`FakeClient`) |
+| Связи: темы data-flow, statuses, worker-tick, settings (ключи) | оставлен → See also (statuses, worker-tick); ключи settings → тема (`recheck_window_days`, `recheck_interval_hours`, `request_pause_seconds`, `telegram_flood_until`); data-flow — есть в root Map |
+| Связи: `worker/main.py` `_collector` | перенесён → тема, Collection tick |
+| Связи: `web/routes/channels.py`; `core/db/CLAUDE.md` (`Channel`, индексы) | перенесён → тема, Channel queue; `Channel` и индексы — есть в grep, `docs/architecture/migrations.md` |
+| Связи: `core/profile/quick.py` читает `channels.quick` | перенесён → тема, Collection tick (Per-channel steps) |
+
+### `core/extraction/` (19542 → 2863)
+«тема» = английский раздел «Extraction details (`core/extraction/`)» в конце `docs/architecture/data-flow.md` (слить с русской частью в 3.4).
+
+| Старый раздел / пункт | Решение |
+|---|---|
+| Шапка | оставлен → заголовок, строка-ссылка на тему и `prompts.md` |
+| Точки входа: `step.py` (`extraction_step`, `EXTRACTION_BATCHES_PER_TICK`, `daily` → `backfill`, новые первыми, `retry_errors`) | оставлен → Entry points; сигнатура, `EXTRACTION_BATCHES_PER_TICK` → тема, Batching and step |
+| Точки входа: `run.py` (`extract_posts` без записи, `save_results`, вызовы из `web/routes/posts.py`, `prompts.py`) | оставлен → Entry points |
+| Точки входа: `reuse.py`, `prefilter.py`, `build.py`, `schema.py`, `quotes.py` (сигнатуры, `CLAIM_ORIGINS`) | оставлен → Entry points (модули); сигнатуры → тема (Parsing, Reposts); перечень — есть в grep `^def` |
+| Точки входа: `gold.py` (чистые функции, хранилище, `GOLD_MATCH_THRESHOLD`) | оставлен → Entry points; перенесён → тема, Gold set |
+| Инв.: конвейер; пачка `BATCH_SIZE`, один канал и приоритет, `metrics_for_posts` | оставлен → Invariants 1; пачка → тема, Batching and step |
+| Инв.: правило рекламы `_AD_RE` узкое (перечень, примеры) | оставлен → Traps 2; перечень и примеры → тема, Batching and step |
+| Инв.: пре-фильтр лениво в `_take_batch`, `skipped` без LLM | перенесён → тема, Batching and step |
+| Инв.: копия извлечения (`reuse_extraction`: поля, метрики, статус, без дублей, место в пачке, `_live_posts`) | оставлен → Invariants 1 (кратко), Traps 5 (`reused_from`); полностью → тема, Reposts |
+| Инв.: формат `user`, текст — значение JSON-строки, `core/metrics/only.py`, регулярка `FakeLLM` | оставлен → Invariants 3, Tests (регулярка); формат → тема, Prompt input |
+| Инв.: префикс побайтово тот же (кэш), описание схемы по версии и темам, страж хеша, правка тем | оставлен → Invariants 3, Traps 3; описание схемы — есть в `docs/architecture/prompts.md` (Снимок и хеш); страж → тема, Prompt input |
+| Инв.: темы не из `topic_codes` отбрасываются, `PostExtraction` коды не проверяет | перенесён → тема, Parsing |
+| Инв.: снимок и модель у каждого извлечения; снимок в `save_results` после вызова | оставлен → Invariants 2 (root Hard rules 7); причина → тема, Prompt input; `save_snapshot`, sha256 — есть в `prompts.md` |
+| Инв.: `is_current`, `uq_extractions_current`, старое с прогнозами | оставлен → Invariants 6 |
+| Инв.: поля v3 необязательны, негодное → null с предупреждением, `reused_from` не поле схемы | перенесён → тема, Parsing; `reused_from` → Traps 5 |
+| Инв.: мягкая проверка, `ExtractionSchemaError`, `validate_extraction`, повторный вопрос, `POST_NOT_RETURNED` | оставлен → Invariants 4 (сверка ответа со входом); подробности → тема, Parsing; «негодный элемент не валит пачку» — повтор root Cross-cutting invariants 4 |
+| Инв.: цитаты (`quote_ok` на каждом элементе, `MIN_QUOTE_LENGTH`, numbers и `value`, `numbers_in`, `quote_ok_share`, прогнозы только с `quote_ok`) | оставлен → Invariants 5; полностью → тема, Quotes |
+| Инв.: значения метрик только для кодов префикса, при `metrics_block` нет | оставлен → Invariants 7 |
+| Инв.: статусы и реакции — темы; `LLMRejected` → `split_on_reject`, `ERROR_MAX_LEN` | оставлен → Invariants 8, See also (`statuses.md`); `ERROR_MAX_LEN` → тема, Batching and step |
+| Инв.: оценка по эталону (`skip_ok`, пары утверждений, показатели, `score_set`) | перенесён → тема, Gold set |
+| Инв.: хранилище эталона (`add_from_extraction`, `update_item`, ошибки) | перенесён → тема, Gold set; `flush` — повтор root Cross-cutting invariants 2 |
+| Инв.: `run_gold` (пачки, без пре-фильтра, `missing`, ошибки шлюза наружу, `GoldRun` после вызовов, модель, `Эталон пуст`) | перенесён → тема, Gold set; «LLM до записи» — повтор root Cross-cutting invariants 1 |
+| Ловушка: `ExtractionFailed` не делит пачку, текст ошибки; пачка с половинами — одна в `max_batches` | оставлен → Traps 1; текст `Модель ответила неверно дважды` → тема, Batching and step |
+| Ловушка: `error` не повторяются сами, `retry_errors` чистит `posts.error`; `save_results` обнуляет | оставлен → Entry points (`retry_errors`); полностью → тема, Batching and step |
+| Ловушка: `quote_ok` — ключ в `data`; читатели `core/digest/input.py`, `core/drafts.py`; `QUOTE_THRESHOLD`, отрицания, числа, ложный отказ | оставлен → Traps 4, Invariants 5 (сводки и черновики); полностью → тема, Quotes |
+| Ловушка: `FORECAST_DEFAULT_CONFIDENCE`, `probability_for`, `carry_outcomes` | оставлен → See also (`carry_outcomes`); перенесён → тема, Parsing |
+| Ловушка: стоимость пачки поровну, неудачный вызов — в `llm_usage` | перенесён → тема, Batching and step |
+| Ловушка: `core/profile/stats.py` зовёт `skip_reason` | оставлен → Traps 2 |
+| Как проверить: файлы тестов, что в каком, `test_extraction_run.py` большой; команды | оставлен → Tests; что в каком файле — есть в grep `def test_`; команды — повтор root Commands |
+| Как проверить: LLM только подставной | оставлен → Tests (Fake `llm`); повтор root Hard rules 11 |
+| Связи: `core/llm_gateway/CLAUDE.md`, `core/db/CLAUDE.md` (`Extraction`, `Post`, индексы) | оставлен → Invariants 8 (`llm-gateway.md`); `Extraction`, `Post`, индексы — есть в grep и `docs/architecture/migrations.md` |
+| Связи: `core/prompts.py`, `core/metrics/store.py`, `core/forecasts.py` (имена функций) | оставлен → See also (модули); имена `active_prompt`, `save_snapshot`, `active_metrics_for`, `metrics_block`, `save_values`, `probability_for` — есть в grep и теме |
+| Связи: темы prompts, metrics, digests-forecasts-drafts | оставлен → строка-ссылка (`prompts.md`); metrics, digests-forecasts-drafts — есть в root Map (`docs/architecture/README.md`) |
+
+### `core/questions/` (29181 → 2826)
+«тема» = английские разделы «Questions: …» в конце `docs/architecture/digests-forecasts-drafts.md` (слить с русским абзацем «Вопросы» в 2.7).
+
+| Старый раздел / пункт | Решение |
+|---|---|
+| Шапка | оставлен → заголовок, строка-ссылка на тему |
+| Точки входа: `store.py` (только `flush`, `ValueError` по-русски; `adjusted`, `outcome_for`, `create_question`, `set_question_outcome`, `_push_outcome` и `condition_void`, `link_forecast`, `unlink_forecast`, `merge_questions`) | оставлен → Entry points, Invariants 1; полностью → тема, Questions: store |
+| Точки входа: `candidates.py` (`question_candidates`: лимит, порог, 30 и 45 дней, `exclude`; `pending_forecasts`: условия, порядок, поток первым) | оставлен → Entry points; полностью → тема, Questions: candidates and linking (константы сверены с кодом: `CANDIDATE_RESOLVED_DAYS`, `CANDIDATE_DEADLINE_DAYS`) |
+| Точки входа: `link.py` (шаг, `purpose`, `LLM_STEPS`, `STEP_TOGGLES`, `build_link_input` с полями условия, `parse_links`, `apply_links`, типы, `RELATION_KINDS`, константы) | оставлен → Entry points; полностью → тема, Questions: candidates and linking |
+| Точки входа: `stats.py` (`question_rows`, статусы и сортировки, `question_stats`, позиции, консенсус, разброс, `sides`, `EMPTY_STATS`, `channel_positions`) | оставлен → Entry points; полностью → тема, Questions: stats |
+| Точки входа: `graph.py` (только `flush`, импорт без цикла; `add_edge`, `implies_cycle`, `confirm_edge`/`reject_edge`, `neighborhood`, `cause_edges`, `move_edges`, `consequences`, `void_offer`/`apply_condition_void`, `author_consistency`) | оставлен → Entry points, Invariants 5–6, Traps 2–3; полностью → тема, Questions: graph |
+| Точки входа: `hints.py` (шаг, `purpose`, приоритет, переключатель, роуты, возврат, функции, константы) | оставлен → Entry points; полностью → тема, Questions: outcome hints (+ `REASON_MAX`, `ERROR_MAX`, `HINT_OUTCOMES` по коду) |
+| Инв.: полярность, `ck_forecasts_question_polarity`, только через `outcome_for` | оставлен → Invariants 1; имя ограничения → тема, Questions: store |
+| Инв.: `link_forecast` (наследование исходов, слитый вопрос, перепривязка) | перенесён → тема, Questions: store |
+| Инв.: `unlink_forecast` | перенесён → тема, Questions: store |
+| Инв.: `merge_questions` (перенос, переадресация, ошибки до изменений, наследование исхода, слитый не в списках) | оставлен → Invariants 6 (слитый не в списках); полностью → тема, Questions: store |
+| Инв.: `forecast_link_step` (переключатель, вызовы за запуск, поток → история, один приоритет, повторно не брать, LLM до записи) | оставлен → Invariants 3, Traps 4; полностью → тема; «LLM до записи» — повтор root Cross-cutting invariants 1 |
+| Инв.: ответ модели — данные (`parse_links`: правила отброса, `match`/`new`, дубли `new`, применение) | оставлен → Invariants 5; полностью → тема, Questions: candidates and linking; «пачка не падает» — повтор root Cross-cutting invariants 4 |
+| Инв.: ответ `forecast_link_v2` (`condition`, `relations`, `add_edge` условия, полярность условия, `cause_edges` после пачки) | оставлен → Invariants 5 (виды рёбер модели); полностью → тема (разбит на 8 пунктов, строки ≤ 300) |
+| Инв.: отказ и счётчик `link_attempts`, проброс исключений шлюза | оставлен → Invariants 4; полностью → тема, Failures and the counter |
+| Инв.: `outcome_hint_step` (переключатель, лимит, выбор вопроса, исход не ставит, JSONB новым объектом) | оставлен → Invariants 2–3; полностью → тема, Questions: outcome hints; JSONB новым объектом — повтор root Cross-cutting invariants 3 (оставлено и в теме) |
+| Инв.: свидетельства `hint_evidence` (запрос, слова, окно дат, порядок, что идёт в модель, нет свидетельств) | перенесён → тема, Questions: outcome hints |
+| Инв.: ответ `outcome_hint` (`parse_hint`, повторы, `post_ids`, `reason`, успех/отказ, `hint_at`, проброс) | оставлен → Invariants 4–5; полностью → тема, Questions: outcome hints |
+| Инв.: рейтинг `channel_ratings` (одна запись на пару, Brier `opposite`, `hit_share`) | оставлен → See also (`channel_ratings`); полностью → тема, Questions: stats; «как раньше» (история) → «as for any forecast» |
+| Инв.: действия автора (роуты, `rollback` + 400, исход не автоматически, следствия и аннулирование по кнопке, подсказка accept/reject) | оставлен → Invariants 2, Traps 5; полностью → тема, Questions: author actions |
+| Инв.: `POST /forecasts/{id}/outcome` → 400 `Исход ставится вопросу`, `_forecast_row.html`, `Вопрос №N` | оставлен → Traps 5; полностью → тема, Questions: author actions (литералы дословно, есть в `web/` и `tests/`) |
+| Инв.: рёбра графа (`question_edges`, статусы, виды, `ON CONFLICT DO NOTHING`, `condition_void`, перенос при слиянии) | оставлен → Invariants 1, 6; полностью → тема, Questions: graph; «миграция 0023» — история, таблица в `docs/architecture/migrations.md` |
+| Ловушка: прогноз → вопрос, без `ON DELETE`, вопросы не удаляются, `merged_into_id` `SET NULL` | оставлен → Invariants 6; полностью → тема, Questions: store |
+| Ловушка: `merge_questions` через `flush` + `select`, нет `relationship` | оставлен → Traps 1; тема, Questions: store |
+| Как проверить: файлы тестов и что в каком, `FakeLLM`, образцы `make_extraction`, `add_forecast` | оставлен → Tests (что в каком файле — есть в grep `def test_`); команды — повтор root Commands |
+| Связи: `core/db/CLAUDE.md` (`Question`, `Forecast.question_id`, `polarity`, `link_attempts`) | убран: модели и поля — есть в grep `core/db/models.py`; поля названы в теме |
+| Связи: `core/forecasts.py` (`set_outcome`, `carry_outcomes` переносит вопрос, полярность, `condition_void`) | оставлен → See also (`carry_outcomes`); подробности → тема, Questions: stats; `set_outcome` как образец — есть в grep |
+
+### `core/digest/` (16924 → 2262)
+«тема» = английские разделы «Digest: …» в конце `docs/architecture/digests-forecasts-drafts.md` (слить с русским абзацем «Сводка» в 2.7).
+
+| Старый раздел / пункт | Решение |
+|---|---|
+| Шапка (правила слота, отбора, повторов — в теме) | оставлен → заголовок, строка-ссылка на тему |
+| Точки входа: `schedule.py` (`digest_step`, `LLM_STEPS`, одна сводка за тик, `due_slot`, `last_digest_error`, `format_notification`) | оставлен → Entry points; полностью → тема, Digest: schedule and retries |
+| Точки входа: `input.py` (`collect_input` → `(data, ids, left)`, `period_for`, `expired_without_digest`, `EXPIRED_WINDOW`, `digest_expired_7d`) | оставлен → Entry points (имена); полностью → тема, Digest: input |
+| Точки входа: `build.py` (`digest_lock`, `build_digest`, `trial_digest`, `estimate_input_posts`, `clean_stories`, `add_sources`, `parse_digest`) | оставлен → Entry points; полностью → тема, Digest: build and cleaning; `parse_digest` — есть в grep |
+| Точки входа: `stories.py` (константы, `free_key`, `active_stories`, `previous_stories`, `save_stories`) | оставлен → Entry points; полностью → тема, Digest: persistent stories (`active_stories` — есть в grep) |
+| Точки входа: `stories.py` страницы (`story_list`, `story_detail`, `thesis_matrix`, размеры страниц, «не задана», правило победы позиции) | оставлен → Entry points («read-only pages»); полностью → тема, Digest: persistent stories (`не задана` дословно, `NO_SIDE_LABEL`) |
+| Точки входа: `theses.py` (шаг, функции, константы) | оставлен → Entry points; полностью → тема, Digest: theses (+ `THESES_MIN_CHANNELS` по коду) |
+| Инв.: связь только `posts.digest_id`; разметка постов миграцией `0012_post_digest.py` | оставлен → Invariants 1; разметка миграцией — убран: история, таблица в `docs/architecture/migrations.md` |
+| Инв.: `build_digest`/`collect_input` только `flush`, LLM до записи | оставлен → Invariants 2; «LLM до записи» — повтор root Cross-cutting invariants 1 (в теме — со ссылкой) |
+| Инв.: замок `digest_lock` (соединение, `finally`, охват коммита, занят → 0 / 400, уведомление после снятия, пробный без замка) | оставлен → Invariants 3 (литерал 400 дословно, есть в `web/` и `tests/`); полностью → тема, Digest: build and cleaning |
+| Инв.: `digest_id` только при успехе | оставлен → Invariants 1; тема, Digest: build and cleaning |
+| Инв.: ответ — данные (`clean_stories`, ключи `STORY_KEY_RE`, `story-<N>`, `-2`, `continues`, `{story_key:path}`, сортировка) | оставлен → Invariants 4; полностью → тема, Digest: build and cleaning |
+| Инв.: постоянные сюжеты (`save_stories`, активный/новый/неактивный ключ, `story_posts`, `story_id`, JSONB целиком) | оставлен → Entry points, Invariants 2; полностью → тема, Digest: persistent stories; JSONB — повтор root Cross-cutting invariants 3 |
+| Инв.: `previous_stories` (активные, `PREVIOUS_STORIES_MAX`, пробный на момент `created_at`) | перенесён → тема, Digest: persistent stories |
+| Инв.: `add_sources` (`first_post_id`, `echo`, пакетные чтения, момент сборки) | перенесён → тема, Digest: build and cleaning |
+| Инв.: `_ask_model` (2 попытки, `DigestFailed`, проброс, `daily`, `purpose`) | перенесён → тема, Digest: build and cleaning |
+| Инв.: `trial_digest` ничего не сохраняет, посты последней сводки | оставлен → Invariants 3; полностью → тема, Digest: build and cleaning |
+| Инв.: `settings.digest_attempts` (привязка к слоту, сброс, мусор = нет попыток) | оставлен → Invariants 6; полностью → тема, Digest: schedule and retries |
+| Инв.: тезисы — переключатель, выбор сводки, вход, упрощение (сюжет одного канала), `ref` | оставлен → Invariants 7; полностью → тема, Digest: theses |
+| Инв.: `parse_theses` (правила отброса, `ThesesSchemaError`) | оставлен → Invariants 4; полностью → тема, Digest: theses |
+| Инв.: `save_theses` (поиск тезиса, upsert `thesis_claims`) | оставлен → Invariants 2; полностью → тема, Digest: theses (+ имя `uq_thesis_claims_thesis_claim`) |
+| Инв.: отказ тезисов (`MAX_ATTEMPTS`, `LLMRejected`, `theses_attempts`, `MAX_RUNS`, проброс, успех) | оставлен → Invariants 6; полностью → тема, Digest: theses |
+| Ловушка: удалённый пост (`deleted_at`) в двух местах, пробный не фильтрует | оставлен → Traps 1; тема, Digest: input |
+| Ловушка: повтор (`origin_post_id`) в двух местах; `forwarded`; `side_code`, `school` во входе | оставлен → Traps 1; полностью → тема, Digest: input |
+| Ловушка: слот закрывает любая сводка, ручная не уведомляет | оставлен → Traps 2; тема, Digest: schedule and retries |
+| Ловушка: попытки считает `digest_step`; до 6 вызовов на слот | оставлен → Traps 2 (ручная не считает); счёт вызовов → тема, Digest: schedule and retries |
+| Ловушка: переизвлечение не сбрасывает `digest_id` | перенесён → тема, Digest: input |
+| Ловушка: `MAX_POSTS`, `left_posts`, `input_posts`, пробный не видит оставшихся | перенесён → тема, Digest: input |
+| Ловушка: `MAX_AGE` от `posts.created_at`; слот локальный, хранение UTC | оставлен → Traps 3; UTC — тема, Digest: schedule and retries (и root Hard rules 13) |
+| Ловушка: сводка без сюжетов сохраняется | оставлен → Invariants 5; причина → тема, Digest: build and cleaning |
+| Как проверить: файлы тестов и что в каком; команды | оставлен → Tests (`tests/test_digest_*.py`; что в каком — есть в grep `def test_`); команды — повтор root Commands |
+| Как проверить: подставные `llm`, `send`, бот, цель `notify`, маршрут `digest`, `routed` | оставлен → Tests |
+| Связи: `core/llm_gateway/CLAUDE.md`, `core/db/CLAUDE.md`, `core/extraction/CLAUDE.md` (имена исключений, моделей, `quote_ok`) | убран: имена есть в grep; исключения и `quote_ok` названы в теме |
+| Связи: `core/prompts.py` `active_prompt`; `core/bot.py` `send_message`, `BotError` | убран: есть в grep импортов `core/digest/*.py`; `BotError` — тема, Digest: schedule and retries |
+| Связи: `core/telegram_setup.py` (`notify_target`, `send_via_target`, нет маршрута — без уведомления); `core/drafts.py` | оставлен → See also; маршрут → тема, Digest: schedule and retries |
+| Связи: `docs/architecture/digests-forecasts-drafts.md`, `docs/architecture/worker-tick.md` | оставлен → ссылка на тему в шапке; `worker-tick.md` — убран: шаги и `LLM_STEPS` названы в теме |
+
 ### `docs/ARCHITECTURE.md` (127780)
 1.1 — разрезание дословно (`## X` → `# X`, −1 байт на файл); столбец «Перевод» заполняет подзадача, переводящая тему.
 
@@ -273,9 +525,9 @@
 | Промпты и снимки (4443) | перенесён → `docs/architecture/prompts.md` | |
 | Метрики и версии (5854) | перенесён → `docs/architecture/metrics.md` | 1.3: переведён целиком (→ 6189), разбит на Versions, Scope, Where values come from, Backfill runs, Aggregates; ссылка «раздел «Шлюз LLM»» → `docs/architecture/llm-gateway.md`; добавлены подробности из `core/metrics/` (см. его таблицу) |
 | Настройки (таблица settings) (11695) | перенесён → `docs/architecture/settings.md` | |
-| Сводки, профиль, прогнозы, черновики (37862) | перенесён → `docs/architecture/digests-forecasts-drafts.md` | |
-| Telegram: аккаунты, боты, цели (6631) | перенесён → `docs/architecture/telegram.md` | |
+| Сводки, профиль, прогнозы, черновики (37862) | перенесён → `docs/architecture/digests-forecasts-drafts.md` | 2.7: русская часть переведена и слита с английскими разделами 2.1/2.5/2.6 (файл 69852 → 44049); порядок Digest → Channel quick analysis and profile → Forecasts → Forecasts: rating and calibration → Questions → Drafts → Publishing → Bot API. Вводная: «внутренности `core/digest/`, `core/profile/` — в их CLAUDE.md» → «подробности этих папок здесь, в CLAUDE.md — правила правки»; ссылка на `worker/CLAUDE.md` убрана (есть в root Map); «Остальные ошибки шлюза — раздел «Шлюз LLM»» → путь `docs/architecture/llm-gateway.md`. Абзац «Сводка» — убран: повтор разделов Digest (2.6) по каждому пункту; недостававшее добавлено: `Ждут следующей сводки: N` (Digest: input), блок `Сходятся стороны` и ссылка `Сюжет целиком` (Digest: build and cleaning), «связь только `posts.digest_id`», кнопка `Построить сейчас`. Профиль (строки 17–18) слит с Channel profile details в один раздел (выбор каналов шагами, поля `suggestion`, `no_sample`, `error`/`failed_at`, `Повторить анализ`, `Пересчитать`, `review` → `backfill`). Прогнозы — переведены полностью, рейтинг и калибровка — отдельный раздел (длинный пункт разбит, строки ≤ 300); пункты «Rating» и `carry_outcomes` из Questions: stats слиты туда (повтор). Абзац «Вопросы» — убран: повтор разделов Questions (2.5); недостававшее добавлено: вводная модели вопроса (Questions: store), `QUESTION_EDGE_KINDS`/`QUESTION_EDGE_STATUSES` и уникальность рёбер (Questions: graph), `prompts/forecast_link_v2.md` сам не активируется, `Противоречий не найдено`, `самые спорные`, `Платные шаги`; раздел author actions расширен до «pages and author actions» (`GET /questions`, страница вопроса, 404/303/`HX-Redirect`, `hx-confirm`, `/questions/edges`, ручное ребро, граф, `Следствия`, `Подсказка исхода`, `есть подсказка`). Черновики/публикация/Bot API — переведены полностью, разбиты на три раздела; «находка 6.3», «как раньше», «миграция 0015/0023» — убраны: история. Русские литералы оставлены в обратных кавычках (сверены grep по `web/`, `core/`, `tests/`). Строка оглавления `docs/architecture/README.md` не менялась (описание прежнее) |
+| Telegram: аккаунты, боты, цели (6631) | перенесён → `docs/architecture/telegram.md` | 2.3: переведён целиком (→ 16606 вместе с collector), разбит на Tables and rules, Encryption key and rekey, Import from `.env`, Account login; длинные пункты разбиты на несколько (строки ≤ 300); регулярка `BOT_TOKEN_RE` сверена с кодом (без `^…$`, `fullmatch`); «странице «Состояние системы»» → блок на `/settings`; добавлены разделы Collector client, Collection tick, Saving posts, Origins, Channel queue из `core/collector/` (см. его таблицу); строка темы в `docs/architecture/README.md` дополнена «collector» |
 | Состояние системы (5916) | перенесён → `docs/architecture/system-state.md` | |
 | Срочные уведомления (2937) | перенесён → `docs/architecture/alerts.md` | |
 | Защита админки (1181) | перенесён → `docs/architecture/admin-security.md` | |
-| Миграции (9586) | перенесён → `docs/architecture/migrations.md` | |
+| Миграции (9586) | перенесён → `docs/architecture/migrations.md` | 2.2: переведён целиком (→ 11449); заголовок таблицы английский, длинные строки таблицы разбиты на строки-продолжения `\| \| \| …` (строки ≤ 300); «как писать новую миграцию» → `core/db/migrations/CLAUDE.md`; добавлены разделы Idempotency indexes и Foreign keys and checks из `core/db/` (см. его таблицу) |

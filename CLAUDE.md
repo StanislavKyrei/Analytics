@@ -41,7 +41,7 @@ tests/                    pytest на реальном PostgreSQL → свой C
 ops/                      backup.sh, restore-check.sh, deploy.sh — bash для сервера → свой CLAUDE.md
 docs/                     ARCHITECTURE.md, RECIPES.md, CHECKLIST.md, DEPLOY.md, spec/, requests/ → свой CLAUDE.md
 docs/tasks/               STATUS.md и планы заданий в работе; законченный план удаляется, история — в git
-.claude/                  агент implementer, команды /task и /auto, settings.json
+.claude/                  агенты implementer и checker, команды /task и /auto, settings.json
 ```
 Корень: `Dockerfile`, `docker-compose.yml`, `Makefile`, `alembic.ini`, `pyproject.toml`, `constraints.txt`, `.mcp.json`, `.env.example`.
 
@@ -59,10 +59,11 @@ docs/tasks/               STATUS.md и планы заданий в работе
 
 ## Команды
 make на хосте нет (Python тоже); `Makefile` — справка для Linux. Всё выполняется через docker compose.
-- Подъём и пересборка: `docker compose up -d --build`. Код и документация запечены в образ: после любых правок на хосте пересобирай, иначе тесты гоняют старый код. Остановка: `docker compose down` (без `-v`); логи: `docker compose logs -f --tail=100`
-- Тесты своего модуля — по ходу работы (таблица «модуль → тесты» в `tests/CLAUDE.md`): `docker compose exec -T web pytest -q tests/test_x.py -k name`; все тесты — в конце: `docker compose exec -T web pytest -q`
-- Линтер: `docker compose exec -T web sh -c "ruff check . && ruff format --check ."`
-- Форматирование — в контейнере, результат копируется на хост: `docker compose exec -T web ruff format .`, затем `docker compose cp web:/app/<файл> <файл>` для каждого изменённого файла
+- Тесты и линтер — в контейнере `dev` (профиль `dev`): репозиторий примонтирован в `/app`, правки на хосте видны сразу, пересборка не нужна. Старт: `docker compose --profile dev up -d dev` (обычный `docker compose up` его не поднимает)
+- Тесты своего модуля — по ходу работы (таблица «модуль → тесты» в `tests/CLAUDE.md`): `docker compose exec -T dev pytest -q tests/test_x.py -k name`; все тесты — параллельно: `docker compose exec -T dev pytest -q -n auto`
+- Линтер: `docker compose exec -T dev sh -c "ruff check . && ruff format --check ."`
+- Форматирование пишет прямо на хост: `docker compose exec -T dev ruff format <файлы>`
+- Подъём и пересборка: `docker compose up -d --build`. В `web` и `worker` код запечён в образ: пересобирать при изменении `Dockerfile`, `pyproject.toml`, `constraints.txt` и один раз в конце пункта плана. Профиль `dev` эта команда не пересобирает: после изменения зависимостей ещё `docker compose --profile dev up -d --build dev`. Остановка: `docker compose down` (без `-v`); логи: `docker compose logs -f --tail=100`
 - Запрос к базе (psql нет): `docker compose exec -T web python -c "from sqlalchemy import text; from core.db.session import SessionLocal; s = SessionLocal(); print(s.execute(text('SELECT 1')).scalar())"`
 - Пути контейнера (`/app`, `/secrets`) в Git Bash пиши с префиксом `MSYS_NO_PATHCONV=1`, иначе путь превратится в Windows-путь
 - Миграции применяются автоматически при старте `web` (`alembic upgrade head`); вручную: `docker compose exec -T web alembic upgrade head`. Новую миграцию пишут вручную — см. `core/db/CLAUDE.md`

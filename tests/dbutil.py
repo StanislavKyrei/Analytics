@@ -18,7 +18,8 @@ def temp_database() -> Iterator[URL]:
     """Create an empty throw-away database next to the real one and drop it afterwards.
 
     Tests need real PostgreSQL (JSONB, tsvector), and a separate database keeps them
-    away from the data of the running app.
+    away from the data of the running app. Safe under pytest-xdist (`-n auto`): every worker
+    process creates its own database, and the random suffix keeps the names unique.
     """
     admin_url = _admin_url()
     name = f"geo_test_{uuid.uuid4().hex[:12]}"

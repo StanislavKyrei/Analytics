@@ -5,7 +5,7 @@ Client, FloodWait, tick codes, post upsert, origins, re-check, login: `docs/arch
 ## Entry points
 - `telegram.py`: the only `import telethon`; `TelegramCollector` (plain `dict`s), `make_client`, login calls.
 - `worker_tasks.py`: `run_tick`; steps `resolve_step`, `quick_fetch_step`, `backfill_step`, `poll_step`, `recheck_step`.
-- `store.py` (`save_posts`, `apply_text_change`), `origins.py` (`link_origins`), `channels.py` (queue, review, card), `accounts.py` (login state machine).
+- `store.py` (`save_posts`, `apply_text_change`), `origins.py` (`link_origins`), `channels.py` (queue, review, card; `pause_channel`, `resume_channel`, `archive_channel`, `unarchive_channel`, `history_finished`: flush, `ValueError` on a bad status), `accounts.py` (login state machine).
 - `login.py`: fallback console login (`exec` without `-T`); `cli.py` `add-channel` only queues.
 
 ## Invariants

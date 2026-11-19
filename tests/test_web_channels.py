@@ -261,7 +261,107 @@ def test_menu_item_is_active_on_channel_pages(client, db):
     assert 'class="active"' in client.get(f"/channels/{ch.id}").text
 
 
-# --- pause / resume ---
+# --- tabs: work / archive / rejected ---
+
+
+def listed(html: str) -> set[str]:
+    """Titles of the channels in the list table."""
+    return {row.split("</a>")[0].split(">")[-1] for row in html.split("<tr>")[1:] if "<a " in row}
+
+
+def tab_link(html: str, href: str) -> str:
+    """The `<a>` of the tab with this href."""
+    return html.split(f'<a href="{href}" class="tab')[1].split("</a>")[0]
+
+
+@pytest.fixture
+def tab_channels(db):
+    statuses = ("new", "review", "backfill", "active", "paused", "archived", "archived", "rejected")
+    return [make_channel(db, n, status=s) for n, s in enumerate(statuses, start=1)]
+
+
+@pytest.mark.parametrize(
+    ("tab", "titles"),
+    [
+        (None, {"Канал 1", "Канал 2", "Канал 3", "Канал 4", "Канал 5"}),
+        ("work", {"Канал 1", "Канал 2", "Канал 3", "Канал 4", "Канал 5"}),
+        ("archive", {"Канал 6", "Канал 7"}),
+        ("rejected", {"Канал 8"}),
+    ],
+)
+def test_tabs_show_channels_by_status(client, tab_channels, tab, titles):
+    params = {"tab": tab} if tab else {}
+    html = client.get("/channels", params=params).text
+
+    assert listed(html) == titles
+    assert 'aria-current="page"' in tab_link(
+        html, "/channels" if tab in (None, "work") else f"/channels?tab={tab}"
+    )
+
+
+def test_tabs_show_counts_from_one_group_by(client, db, tab_channels):
+    from sqlalchemy import event
+
+    statements: list[str] = []
+
+    def record(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    engine = db.get_bind()
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        html = client.get("/channels?tab=archive").text
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+    assert "В работе" in tab_link(html, "/channels") and ">5</span>" in tab_link(html, "/channels")
+    assert ">2</span>" in tab_link(html, "/channels?tab=archive")
+    assert ">1</span>" in tab_link(html, "/channels?tab=rejected")
+    assert sum("GROUP BY channels.status" in s for s in statements) == 1
+
+
+def test_stats_only_on_work_tab(client, db):
+    make_channel(db, 1, status="active")
+    make_channel(db, 2, status="archived")
+
+    work = client.get("/channels").text
+    archive = client.get("/channels?tab=archive").text
+
+    assert "Всего каналов" in work and "Активных" in work
+    assert "Всего каналов" not in archive
+
+
+@pytest.mark.parametrize(
+    ("tab", "text"),
+    [("archive", "В архиве каналов нет"), ("rejected", "Отклонённых каналов нет")],
+)
+def test_empty_tab_shows_empty_state(client, db, tab, text):
+    make_channel(db, 1, status="active")
+
+    html = client.get("/channels", params={"tab": tab}).text
+
+    assert '<div class="empty">' in html and text in html
+    assert listed(html) == set()
+    assert '<details class="dropdown">' in html  # the add form stays closed
+
+
+@pytest.mark.parametrize("tab", ["x", "archived", ""])
+def test_unknown_tab_is_422(client, tab):
+    assert client.get("/channels", params={"tab": tab}).status_code == 422
+
+
+def test_nav_badge_counts_review_not_archived(db, monkeypatch):
+    from web.templating import nav_counts
+
+    monkeypatch.setattr("web.templating.session_factory", lambda: nullcontext(db))
+    make_channel(db, 1, status="review")
+    make_channel(db, 2, status="archived")
+    make_channel(db, 3, status="archived", analyze_only=True)
+
+    assert nav_counts()["/channels"] == 1
+
+
+# --- status transitions: pause / resume / archive / unarchive ---
 
 
 def test_pause_and_resume_restore_backfill_or_active(client, db):
@@ -282,21 +382,220 @@ def test_pause_and_resume_restore_backfill_or_active(client, db):
     assert finished.status == "active"
 
 
-def test_pause_ignores_other_statuses_and_unsafe_next(client, db):
-    rejected = make_channel(db, 1, status="rejected")
+HTMX = {"HX-Request": "true"}
+ARCHIVE_CONFIRM = "Канал перестанет собираться и анализироваться. Данные сохранятся"
+# (action, status before, status after); unarchive of a quick-analysis channel is tested apart.
+TRANSITIONS = [
+    ("pause", "active", "paused"),
+    ("pause", "backfill", "paused"),
+    ("resume", "paused", "backfill"),
+    ("archive", "review", "archived"),
+    ("archive", "backfill", "archived"),
+    ("archive", "active", "archived"),
+    ("archive", "paused", "archived"),
+    ("unarchive", "archived", "paused"),
+]
+VALID_FROM = {"pause": "active", "resume": "paused", "archive": "active", "unarchive": "archived"}
+INVALID = [
+    ("pause", "paused"),
+    ("pause", "rejected"),
+    ("resume", "active"),
+    ("archive", "new"),
+    ("archive", "archived"),
+    ("archive", "rejected"),
+    ("unarchive", "paused"),
+]
 
-    response = client.post(f"/channels/{rejected.id}/pause", data={"next": "https://evil.example"})
 
-    assert response.headers["location"] == "/channels"
-    db.refresh(rejected)
-    assert rejected.status == "rejected"
-    assert client.post("/channels/9999/pause").status_code == 404
+@pytest.mark.parametrize(("action", "before", "after"), TRANSITIONS)
+def test_transition_htmx_returns_the_row(client, db, action, before, after):
+    ch = make_channel(db, 1, status=before)
+    make_post(db, ch, 1)
+
+    response = client.post(f"/channels/{ch.id}/{action}", headers=HTMX)
+
+    assert response.status_code == 200
+    html = response.text
+    assert html.lstrip().startswith("<tr") and "<html" not in html
+    assert "Канал 1" in html and '<td class="num">1</td>' in html
+    assert status_label(after) in html
+    db.refresh(ch)
+    assert ch.status == after
 
 
-def test_buttons_follow_status(client, db):
-    make_channel(db, 1, status="paused")
-    assert "Возобновить" in client.get("/channels").text
-    assert "Пауза" not in client.get("/channels").text
+@pytest.mark.parametrize(("action", "before", "after"), TRANSITIONS)
+def test_transition_form_redirects_to_next(client, db, action, before, after):
+    ch = make_channel(db, 1, status=before)
+
+    response = client.post(f"/channels/{ch.id}/{action}", data={"next": f"/channels/{ch.id}"})
+
+    assert response.status_code == 303
+    assert response.headers["location"] == f"/channels/{ch.id}"
+    db.refresh(ch)
+    assert ch.status == after
+
+
+@pytest.mark.parametrize("action", list(VALID_FROM))
+def test_transition_unsafe_next_goes_to_list(client, db, action):
+    ch = make_channel(db, 1, status=VALID_FROM[action])
+
+    response = client.post(f"/channels/{ch.id}/{action}", data={"next": "https://evil.example"})
+
+    assert response.status_code == 303 and response.headers["location"] == "/channels"
+
+
+def test_unarchive_quick_analysis_channel_returns_to_review(client, db):
+    ch = make_channel(db, 1, status="archived", analyze_only=True)
+
+    response = client.post(f"/channels/{ch.id}/unarchive", headers=HTMX)
+
+    assert response.status_code == 200
+    db.refresh(ch)
+    assert ch.status == "review"
+
+
+@pytest.mark.parametrize(("action", "before"), INVALID)
+def test_invalid_transition_htmx_is_400_row_and_status_kept(client, db, action, before):
+    ch = make_channel(db, 1, status=before)  # committed: the route's rollback keeps it
+
+    response = client.post(f"/channels/{ch.id}/{action}", headers=HTMX)
+
+    assert response.status_code == 400
+    assert response.text.lstrip().startswith("<tr")
+    assert '<p class="status fail">' in response.text
+    db.refresh(ch)
+    assert ch.status == before
+
+
+@pytest.mark.parametrize(("action", "before"), INVALID)
+def test_invalid_transition_form_is_400_list_and_status_kept(client, db, action, before):
+    ch = make_channel(db, 1, status=before)
+
+    response = client.post(f"/channels/{ch.id}/{action}", data={"next": f"/channels/{ch.id}"})
+
+    assert response.status_code == 400
+    assert "<h1" in response.text and '<p class="status fail">' in response.text
+    db.refresh(ch)
+    assert ch.status == before
+
+
+@pytest.mark.parametrize("action", list(VALID_FROM))
+def test_transition_unknown_channel_is_404(client, action):
+    assert client.post(f"/channels/9999/{action}").status_code == 404
+    assert client.post(f"/channels/9999/{action}", headers=HTMX).status_code == 404
+
+
+def row_buttons(html: str) -> set[str]:
+    names = {"Пауза", "Возобновить", "В архив", "Из архива"}
+    return {name for name in names if f">{name}</button>" in html}
+
+
+@pytest.mark.parametrize(
+    ("status", "buttons"),
+    [
+        ("new", set()),
+        ("review", {"В архив"}),
+        ("backfill", {"Пауза", "В архив"}),
+        ("active", {"Пауза", "В архив"}),
+        ("paused", {"Возобновить", "В архив"}),
+        ("archived", {"Из архива"}),
+        ("rejected", set()),
+    ],
+)
+def test_buttons_follow_status(client, db, status, buttons):
+    make_channel(db, 1, status=status)
+    tab = {"archived": "archive", "rejected": "rejected"}.get(status, "work")
+    assert row_buttons(client.get("/channels", params={"tab": tab}).text) == buttons
+
+
+def test_row_buttons_swap_the_row_and_archive_asks_to_confirm(client, db):
+    ch = make_channel(db, 1, status="active")
+
+    html = client.get("/channels").text
+
+    assert f'hx-post="/channels/{ch.id}/pause" hx-target="closest tr" hx-swap="outerHTML"' in html
+    assert f'hx-post="/channels/{ch.id}/archive"' in html
+    assert f'hx-confirm="{ARCHIVE_CONFIRM}"' in html
+    assert html.count("hx-confirm=") == 1  # only "В архив"
+    assert 'name="next"' not in html  # the row form falls back to the list
+
+
+def test_htmx_row_has_the_next_buttons(client, db):
+    ch = make_channel(db, 1, status="active")
+
+    html = client.post(f"/channels/{ch.id}/archive", headers=HTMX).text
+
+    assert row_buttons(html) == {"Из архива"}
+    assert f'hx-post="/channels/{ch.id}/unarchive"' in html
+
+
+def test_card_actions_partial_is_a_plain_form_back_to_the_card(db):
+    from web.templating import templates
+
+    ch = make_channel(db, 1, status="paused")
+    html = templates.get_template("_channel_actions.html").render(ch=ch, htmx=False)
+
+    assert "hx-post" not in html and "hx-target" not in html
+    assert html.count(f'<input type="hidden" name="next" value="/channels/{ch.id}">') == 2
+    assert f'action="/channels/{ch.id}/resume"' in html
+    assert f'hx-confirm="{ARCHIVE_CONFIRM}"' in html
+
+
+@pytest.mark.parametrize(
+    ("status", "buttons"),
+    [
+        ("new", set()),
+        ("backfill", {"Пауза", "В архив"}),
+        ("active", {"Пауза", "В архив"}),
+        ("paused", {"Возобновить", "В архив"}),
+        ("archived", {"Из архива"}),
+        ("rejected", set()),
+    ],
+)
+def test_card_buttons_follow_status(client, db, status, buttons):
+    ch = make_channel(db, 1, status=status)
+
+    html = client.get(f"/channels/{ch.id}").text
+
+    assert row_buttons(html) == buttons
+    assert 'hx-target="closest tr"' not in html
+    assert html.count(f'name="next" value="/channels/{ch.id}"') == len(buttons)
+
+
+def test_card_archive_asks_to_confirm_without_htmx(client, db):
+    ch = make_channel(db, 1, status="active")
+
+    html = client.get(f"/channels/{ch.id}").text
+
+    assert f'action="/channels/{ch.id}/archive"' in html
+    assert f'hx-confirm="{ARCHIVE_CONFIRM}"' in html
+    # htmx skips hx-confirm on a form without hx-post: the browser asks via onsubmit
+    assert html.count("onsubmit=\"return confirm(this.getAttribute('hx-confirm'))\"") == 1
+
+
+def test_archived_channel_page_and_feed_open(client, db):
+    ch = make_channel(db, 1, status="archived")
+    make_post(db, ch, 1, "Архивный пост")
+
+    page = client.get(f"/channels/{ch.id}")
+    feed = client.get(f"/channels/{ch.id}/posts")
+
+    assert page.status_code == 200 and "Архивный пост" in page.text
+    assert status_label("archived") in page.text
+    assert feed.status_code == 200 and "Архивный пост" in feed.text
+
+
+@pytest.mark.parametrize("action", list(VALID_FROM))
+def test_transition_with_foreign_origin_is_rejected(client, db, action):
+    ch = make_channel(db, 1, status=VALID_FROM[action])
+
+    response = client.post(
+        f"/channels/{ch.id}/{action}", headers=HTMX | {"Origin": "http://evil.example"}
+    )
+
+    assert response.status_code == 403
+    db.refresh(ch)
+    assert ch.status == VALID_FROM[action]
 
 
 # --- add form ---
@@ -336,6 +635,19 @@ def test_add_channel_already_exists(client, db):
     assert len(db.scalars(select(Channel)).all()) == 1
 
 
+def test_add_archived_channel_again_links_to_it(client, db):
+    ch = make_channel(db, 1, username="chan", status="archived")
+
+    response = client.post("/channels", data={"username": "@Chan", "months": "3"})
+
+    assert response.status_code == 200
+    assert f'<a href="/channels/{ch.id}">Канал @chan в архиве</a>' in response.text
+    assert "уже добавлен" not in response.text
+    assert 'aria-current="page"' in tab_link(response.text, "/channels?tab=archive")
+    assert listed(response.text) == {"Канал 1"}
+    assert db.scalars(select(Channel.status)).all() == ["archived"]
+
+
 def test_add_channel_again_after_rejection_creates_new_row(client, db):
     make_channel(db, None, username="chan", status="rejected", error="Канал не найден")
 
@@ -348,7 +660,7 @@ def test_add_channel_again_after_rejection_creates_new_row(client, db):
 def test_rejected_channel_shows_error(client, db):
     make_channel(db, 1, status="rejected", error="Канал не найден в Telegram")
 
-    html = client.get("/channels").text
+    html = client.get("/channels?tab=rejected").text
 
     assert "отклонён" in html and "Канал не найден в Telegram" in html
 

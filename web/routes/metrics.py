@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from core.db.models import (
+    CHANNEL_IDLE_STATUSES,
     METRIC_STATUSES,
     METRIC_TYPES,
     Channel,
@@ -638,6 +639,17 @@ def parse_run_channels(raw: list[str] | None) -> list[int]:
         raise ValueError("Некорректный id канала.") from None
 
 
+def _run_channels(session: Session) -> list[Channel]:
+    """Channels of the recompute form: idle ones (`CHANNEL_IDLE_STATUSES`) are never recomputed."""
+    return list(
+        session.scalars(
+            select(Channel)
+            .where(Channel.status.notin_(CHANNEL_IDLE_STATUSES))
+            .order_by(Channel.title, Channel.id)
+        )
+    )
+
+
 def _runs_context(session: Session, metric: Metric, view: str, **extra: object) -> dict:
     runs = list(
         session.scalars(
@@ -652,7 +664,7 @@ def _runs_context(session: Session, metric: Metric, view: str, **extra: object) 
         "runs_view": view,
         "run_rows": run_rows(session, runs),
         "polling": any(r.status in ACTIVE_RUN_STATUSES for r in runs),
-        "run_channels": _trial_channels(session),
+        "run_channels": _run_channels(session),
         "run_since": "",
         "run_selected": [],
         **extra,

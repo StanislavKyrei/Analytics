@@ -17,7 +17,8 @@ Details: `docs/architecture/digests.md`.
 7. `theses_step` first checks `get_setting(session, "theses_enabled", False) is True`; else `0`, no reads, no LLM.
 
 ## Traps
-- `deleted_at IS NULL` and `origin_post_id IS NULL` are in both `collect_input` and `expired_without_digest`. Trial (`digest=`) takes posts by `digest_id` without them.
+- `deleted_at IS NULL`, `origin_post_id IS NULL`, `Channel.status.notin_(CHANNEL_IDLE_STATUSES)` are in both `collect_input` and `expired_without_digest`. Trial (`digest=`) takes posts by `digest_id` without them.
+- `_story_claims` (theses) skips idle channels too.
 - Any digest at or after a slot closes it; a manual build neither notifies nor counts attempts.
 - `MAX_AGE` counts from `posts.created_at`, not `posts.date`.
 

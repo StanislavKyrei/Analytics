@@ -19,7 +19,16 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from core.db.models import Channel, Digest, Extraction, Post, Story, Thesis, ThesisClaim
+from core.db.models import (
+    CHANNEL_IDLE_STATUSES,
+    Channel,
+    Digest,
+    Extraction,
+    Post,
+    Story,
+    Thesis,
+    ThesisClaim,
+)
 from core.db.settings import get_setting
 from core.llm_gateway import LLMBadResponse, LLMRejected, LLMResult, call_llm
 from core.prompts import active_prompt
@@ -125,14 +134,17 @@ def build_theses_input(session: Session, digest: Digest) -> dict[str, Any]:
 
 
 def _story_claims(session: Session, post_ids: set[int]) -> list[dict[str, Any]]:
-    """Confirmed-quote claims of the current extractions of the posts, newest posts first."""
+    """Confirmed-quote claims of the current extractions of the posts, newest posts first.
+
+    Posts of idle channels (`CHANNEL_IDLE_STATUSES`) give no claims.
+    """
     if not post_ids:
         return []
     rows = session.execute(
         select(Post.id, Post.channel_id, Channel.side_code, Extraction.data)
         .join(Extraction, (Extraction.post_id == Post.id) & Extraction.is_current)
         .join(Channel, Channel.id == Post.channel_id)
-        .where(Post.id.in_(post_ids))
+        .where(Post.id.in_(post_ids), Channel.status.notin_(CHANNEL_IDLE_STATUSES))
         .order_by(Post.date.desc(), Post.id.desc())
     ).all()
     claims: list[dict[str, Any]] = []

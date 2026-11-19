@@ -2,6 +2,7 @@
 
 `queue_channel` only creates a `channels` row with status 'new' (no Telegram); the worker
 resolves it and loads the history. Shared by the CLI and the admin form.
+Admin status transitions (review decision, pause/resume, archive) only `flush`; the route commits.
 
 This module must not import `core.collector.telegram` (the web process does not need Telethon
 to queue a channel).
@@ -141,6 +142,66 @@ def reject_review(session: Session, channel: Channel) -> Channel:
         raise ValueError("Канал не ожидает решения после быстрого анализа.")
     channel.status = "rejected"
     channel.error = "Отклонён после быстрого анализа"
+    session.flush()
+    return channel
+
+
+def history_finished(channel: Channel) -> bool:
+    """The history backfill is over: the worker sets last_polled_at only when it finishes it."""
+    return channel.status == "active" or (
+        channel.status == "paused" and channel.last_polled_at is not None
+    )
+
+
+def pause_channel(session: Session, channel: Channel) -> Channel:
+    """'Pause': a 'backfill' or 'active' channel becomes 'paused'.
+
+    Raises ValueError (Russian text) for another status. The caller commits.
+    """
+    if channel.status not in ("backfill", "active"):
+        raise ValueError("Поставить на паузу можно только канал в загрузке или в работе.")
+    channel.status = "paused"
+    session.flush()
+    return channel
+
+
+def resume_channel(session: Session, channel: Channel) -> Channel:
+    """'Resume': a 'paused' channel goes to 'active' if its history is finished, else back
+    to 'backfill'.
+
+    Raises ValueError (Russian text) for another status. The caller commits.
+    """
+    if channel.status != "paused":
+        raise ValueError("Возобновить можно только канал на паузе.")
+    channel.status = "active" if history_finished(channel) else "backfill"
+    session.flush()
+    return channel
+
+
+def archive_channel(session: Session, channel: Channel) -> Channel:
+    """'To archive': a 'review', 'backfill', 'active' or 'paused' channel becomes 'archived'.
+
+    The data stays; the username stays taken. Raises ValueError (Russian text) for another
+    status ('new' is still being resolved by the worker). The caller commits.
+    """
+    if channel.status not in ("review", "backfill", "active", "paused"):
+        raise ValueError(
+            "В архив можно убрать только канал на проверке, в загрузке, в работе или на паузе."
+        )
+    channel.status = "archived"
+    session.flush()
+    return channel
+
+
+def unarchive_channel(session: Session, channel: Channel) -> Channel:
+    """'From archive': an 'archived' channel becomes 'paused'; one archived from 'review'
+    (`analyze_only`, no history period chosen) goes back to 'review'.
+
+    Raises ValueError (Russian text) for another status. The caller commits.
+    """
+    if channel.status != "archived":
+        raise ValueError("Канал не в архиве.")
+    channel.status = "review" if channel.analyze_only else "paused"
     session.flush()
     return channel
 

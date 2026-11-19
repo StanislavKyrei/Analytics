@@ -1,17 +1,14 @@
 # Migrations
 
-Files: `core/db/migrations/versions/`, a linear chain `0001` → `0024`; each has a `downgrade`. `web` runs `alembic upgrade head` on start (`make migrate` — by hand). How to write a new one: `core/db/migrations/CLAUDE.md`.
+Files: `core/db/migrations/versions/`, a linear chain `0001` → `0025`; each has a `downgrade`. `web` runs `alembic upgrade head` on start (`make migrate` — by hand). How to write a new one: `core/db/migrations/CLAUDE.md`.
 
 | No. | File | What it changes |
 |---|---|---|
-| 0022 | `0022_questions.py` | extension `pg_trgm`; `questions` (canonical question: `text`, `criterion`, `deadline`, `outcome` with CHECK `ck_questions_outcome`, `resolved_at`, `hint` JSONB, `hint_at`, `merged_into_id` — self FK `ON DELETE SET NULL`; |
-| | | `ix_questions_deadline`, GIN `ix_questions_text_trgm` on `text` for `similarity()`); `forecasts.question_id` (FK `questions.id`, `ix_forecasts_question_id`), `polarity` (CHECK `ck_forecasts_polarity`: `same`, `opposite`), `link_attempts` (default 0); |
-| | | CHECK `ck_forecasts_question_polarity` (`question_id IS NULL OR polarity IS NOT NULL`); `ck_prompts_kind` + `forecast_link`. MCP reads `questions`; |
-| | | `downgrade` drops the table and columns (with forecast links), `forecast_link` prompts before re-creating the CHECK; keeps `pg_trgm` |
 | 0023 | `0023_question_edges.py` | `question_edges` (question graph edges: `from_id`, `to_id` — FK `questions.id`, `kind` with CHECK `ck_question_edges_kind`, `channel_id`, `post_id` — FK, NULL for logical edges; |
 | | | `status` with CHECK `ck_question_edges_status` (default `suggested`), `decided_at`; CHECK `ck_question_edges_not_self`; |
 | | | partial unique `uq_question_edges_author` and `uq_question_edges_logic`; `ix_question_edges_to_id`); `forecasts.condition_void` (Boolean NOT NULL, default false). MCP reads `question_edges`; `downgrade` drops the table and the column |
 | 0024 | `0024_outcome_hint_kind.py` | `ck_prompts_kind` + `outcome_hint`. No tables or columns; `downgrade` deletes `outcome_hint` prompts (snapshots get `prompt_id` NULL) before re-creating the CHECK |
+| 0025 | `0025_channel_archived.py` | `ck_channels_status` + `archived`. No tables or columns; `uq_channels_username_live` unchanged (an archived channel is live); `downgrade` moves `archived` channels to `paused` before re-creating the CHECK |
 
 Older migrations: `ls core/db/migrations/versions` and the file itself.
 

@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from core.db.models import Channel, Extraction, Forecast, Post, Question
+from core.db.models import CHANNEL_IDLE_STATUSES, Channel, Extraction, Forecast, Post, Question
 
 CANDIDATE_MIN_SIMILARITY = 0.15  # `similarity(question text, forecast text)` threshold
 CANDIDATE_LIMIT = 5
@@ -61,7 +61,8 @@ def question_candidates(
 def pending_forecasts(session: Session, limit: int, backfill: bool) -> list[Forecast]:
     """Forecasts waiting to be linked to a question, newest posts first.
 
-    Forecasts of current extractions of posts in channels that were not rejected, without a
+    Forecasts of current extractions of posts in channels that are not idle (`paused`,
+    `archived`, `rejected`: `CHANNEL_IDLE_STATUSES`), without a
     question and with fewer than `MAX_LINK_ATTEMPTS` attempts. `backfill` picks history posts
     (`is_backfill = true`) or the current flow; the step asks for the flow first.
     """
@@ -76,7 +77,7 @@ def pending_forecasts(session: Session, limit: int, backfill: bool) -> list[Fore
                 Forecast.question_id.is_(None),
                 Forecast.link_attempts < MAX_LINK_ATTEMPTS,
                 Post.is_backfill == backfill,
-                Channel.status != "rejected",
+                Channel.status.notin_(CHANNEL_IDLE_STATUSES),
             )
             .order_by(Post.date.desc(), Forecast.id.desc())
             .limit(limit)

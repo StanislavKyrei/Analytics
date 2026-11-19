@@ -2,6 +2,7 @@ import json
 import logging
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from sqlalchemy import select
 
 from core.db.models import Channel, Digest, Extraction, Post, PromptSnapshot, Story
@@ -17,7 +18,8 @@ def _channel(db, **kwargs) -> Channel:
     _counter["n"] += 1
     kwargs.setdefault("title", f"Канал {_counter['n']}")
     kwargs.setdefault("username", f"chan{_counter['n']}")
-    channel = Channel(status="active", **kwargs)
+    kwargs.setdefault("status", "active")
+    channel = Channel(**kwargs)
     db.add(channel)
     db.flush()
     return channel
@@ -303,6 +305,31 @@ def test_deleted_post_is_not_waiting(db):
     assert left == 0
 
 
+@pytest.mark.parametrize("status", ["paused", "archived", "rejected"])
+def test_post_of_idle_channel_is_not_waiting(db, status):
+    idle = _channel(db)
+    _post(db, idle, data=_data())
+    idle.status = status
+    waiting = _post(db, _channel(db), data=_data())
+    db.flush()
+
+    data, ids, left = collect_input(db, NOW)
+
+    assert ids == [waiting.id]
+    assert list(data["channels"]) == [str(waiting.channel_id)]
+    assert left == 0
+
+
+def test_trial_run_keeps_posts_of_idle_channels(db):
+    channel = _channel(db)
+    digest = _digest(db, NOW - timedelta(hours=6), [])
+    post = _post(db, channel, data=_data(), digest_id=digest.id)
+    channel.status = "archived"
+    db.flush()
+
+    assert _ids(db, digest=digest) == [post.id]
+
+
 def test_post_older_than_72_hours_is_not_waiting(db):
     channel = _channel(db)
     _post(db, channel, created_at=NOW - MAX_AGE - timedelta(seconds=1), data=_data())
@@ -457,6 +484,8 @@ def test_expired_without_digest_ignores_posts_that_never_wait_for_a_digest(db):
     _post(db, channel, created_at=created, data=_data(), deleted_at=NOW - timedelta(hours=1))
     origin = _post(db, channel, created_at=_expired_ago(10), data=_data(), is_backfill=True)
     _post(db, channel, created_at=created, data=_data(), origin_post_id=origin.id)  # a repeat
+    for status in ("paused", "archived", "rejected"):  # idle channels
+        _post(db, _channel(db, status=status), created_at=created, data=_data())
     assert expired_without_digest(db, NOW) == 0
 
     _post(db, channel, created_at=created, data=_data(skip=False))

@@ -16,7 +16,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from core.db.models import Channel, Digest, Extraction, Post
+from core.db.models import CHANNEL_IDLE_STATUSES, Channel, Digest, Extraction, Post
 from core.digest.stories import previous_stories
 
 logger = logging.getLogger(__name__)
@@ -71,13 +71,14 @@ def expired_without_digest(session: Session, now: datetime) -> int:
 
     The posts that `collect_input` would have taken (status `done`, `is_backfill = false`, a
     current extraction without `skip`, `digest_id IS NULL`, `deleted_at IS NULL`,
-    `origin_post_id IS NULL` - own posts only, repeats never wait) whose
-    `created_at + MAX_AGE` falls into `[now - EXPIRED_WINDOW, now)`.
+    `origin_post_id IS NULL` - own posts only, repeats never wait; the channel is not idle,
+    `CHANNEL_IDLE_STATUSES`) whose `created_at + MAX_AGE` falls into `[now - EXPIRED_WINDOW, now)`.
     """
     skipped = func.coalesce(Extraction.data["skip"].astext, "false") == "true"
     query = (
         select(func.count(Post.id))
         .join(Extraction, (Extraction.post_id == Post.id) & Extraction.is_current)
+        .join(Channel, Channel.id == Post.channel_id)
         .where(
             Post.status == "done",
             ~skipped,
@@ -85,6 +86,7 @@ def expired_without_digest(session: Session, now: datetime) -> int:
             Post.digest_id.is_(None),
             Post.deleted_at.is_(None),
             Post.origin_post_id.is_(None),
+            Channel.status.notin_(CHANNEL_IDLE_STATUSES),
             Post.created_at >= now - EXPIRED_WINDOW - MAX_AGE,
             Post.created_at < now - MAX_AGE,
         )
@@ -103,10 +105,11 @@ def collect_input(
     Without `digest`: the waiting posts - status `done`, `is_backfill = false`, a current
     extraction without `skip`, `digest_id IS NULL`, `deleted_at IS NULL` (not deleted in
     Telegram), `origin_post_id IS NULL` (own posts only: a repeat of a post that is in the
-    base never goes to a digest), `created_at >= now - MAX_AGE`. The date of
-    publication does not take part. With `digest` (a trial run): the posts marked with
-    `digest.id`. `previous_stories` are the active stories (`core.digest.stories`); for a trial
-    run - as of `digest.created_at`.
+    base never goes to a digest), the channel is not idle (`CHANNEL_IDLE_STATUSES`),
+    `created_at >= now - MAX_AGE`. The date of publication does not take part. With `digest`
+    (a trial run): the posts marked with `digest.id`, whatever the channel status.
+    `previous_stories` are the active stories (`core.digest.stories`); for a trial run - as of
+    `digest.created_at`.
     The data holds at most `MAX_POSTS` newest posts, ordered by date ascending; the ids cover
     exactly these posts (the caller marks only them with `digest_id`). The older posts that did
     not fit stay unmarked and wait for the next digest; their number is the third value
@@ -119,11 +122,12 @@ def collect_input(
         .where(Post.status == "done", ~skipped)
     )
     if digest is None:
-        base = base.where(
+        base = base.join(Channel, Channel.id == Post.channel_id).where(
             Post.is_backfill.is_(False),
             Post.digest_id.is_(None),
             Post.deleted_at.is_(None),
             Post.origin_post_id.is_(None),
+            Channel.status.notin_(CHANNEL_IDLE_STATUSES),
             Post.created_at >= now - MAX_AGE,
         )
         period_from, period_to = period_for(session, now)

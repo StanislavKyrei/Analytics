@@ -44,6 +44,7 @@ STATUS_LABELS = {
     "backfill": "загрузка истории",
     "active": "активен",
     "paused": "на паузе",
+    "archived": "архив",
     "rejected": "отклонён",
 }
 
@@ -62,6 +63,7 @@ STATUS_TONES = {
     "backfill": "info",
     "active": "ok",
     "paused": "muted",
+    "archived": "muted",
     "rejected": "fail",
     # drafts
     "draft": "muted",

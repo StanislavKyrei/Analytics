@@ -14,10 +14,12 @@ Collection internals (client, FloodWait, accounts, re-check): `docs/architecture
    - Without connecting: no active account → `no_account`; status not `authorized` → `not_authorized`; secrets unreadable → `secret_unreadable`; `settings.telegram_flood_until` in the future → `flood_wait`.
    - Then: resolve `new` channels (`analyze_only` too); one history batch per `backfill` channel (including those just resolved); poll `active` channels whose `last_polled_at` is older than `poll_interval_hours`.
    - Then re-check `active` channels with empty `last_recheck_at` or older than `recheck_interval_hours` (`recheck_step`, no LLM; `TickResult.rechecked` = posts asked).
+   - Idle channels (`paused`, `archived`, `rejected`) are never collected, `force_poll` included; only they left → no connection.
    - One channel's error is rolled back, the others go on.
    - FloodWait up to `FLOOD_WAIT_INLINE_MAX` (30 s) is waited out inside the tick; longer → `FloodWaitTooLong` aborts the tick's collection (rollback, `telegram_flood_until = now + seconds + 5 s`, code `flood_wait`).
      Following ticks skip the Telegram part until then, with no connection and no requests (root Hard rules 5). LLM steps, digest and alerts run as usual.
 2. LLM steps `LLM_STEPS` in order: `channel_quick` → `extraction` → `forecast_link` → `metric_runs` → `digest` → `theses` → `outcome_hint` → `profile`, each in its own session and `try`.
+   No step takes posts or channels of idle channels, except `outcome_hint` (history as evidence); the list of selections: `docs/architecture/statuses.md`, section "Idle statuses".
    Paid steps with a flag in `settings` (`forecast_link`, `theses`, `outcome_hint`) return 0 with the flag off, reading no data and calling no LLM.
 3. `record_status` — writes the system state.
 4. Urgent alerts: `_send_alerts(status)` — `core/alerts.check_and_send` on the status just written, own session with `commit`.

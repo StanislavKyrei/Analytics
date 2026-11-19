@@ -1,0 +1,17 @@
+{% import "_ui.html" as ui %}
+{#- Status buttons of a channel. Variables: `ch`, `htmx` (true: list row, swaps the row;
+    false: plain form of the card, back to the card via `next`). htmx asks `hx-confirm` only
+    before its own request, so the plain form asks it in `onsubmit` (no CSP in `web/security.py`). -#}
+{% macro action(ch, htmx, name, label, confirm="") -%}
+<form method="post" action="/channels/{{ ch.id }}/{{ name }}" class="inline"
+  {%- if htmx %} hx-post="/channels/{{ ch.id }}/{{ name }}" hx-target="closest tr" hx-swap="outerHTML"{% endif %}
+  {%- if confirm %} hx-confirm="{{ confirm }}"{% endif %}
+  {%- if confirm and not htmx %} onsubmit="return confirm(this.getAttribute('hx-confirm'))"{% endif %}>
+  {%- if not htmx %}<input type="hidden" name="next" value="/channels/{{ ch.id }}">{% endif %}
+  <button type="submit" class="ghost">{{ label }}</button>
+</form>
+{%- endmacro %}
+{% if ch.status in ("backfill", "active") %}{{ action(ch, htmx, "pause", "Пауза") }}{% endif %}
+{% if ch.status == "paused" %}{{ action(ch, htmx, "resume", "Возобновить") }}{% endif %}
+{% if ch.status in ("review", "backfill", "active", "paused") %}{{ action(ch, htmx, "archive", "В архив", "Канал перестанет собираться и анализироваться. Данные сохранятся") }}{% endif %}
+{% if ch.status == "archived" %}{{ action(ch, htmx, "unarchive", "Из архива") }}{% endif %}

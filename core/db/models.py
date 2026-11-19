@@ -24,7 +24,9 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from core.db.base import Base
 
-CHANNEL_STATUSES = ("new", "review", "backfill", "active", "paused", "rejected")
+CHANNEL_STATUSES = ("new", "review", "backfill", "active", "paused", "archived", "rejected")
+# Idle channels: their posts go into no paid worker step (filter `Channel.status.notin_(...)`).
+CHANNEL_IDLE_STATUSES = ("paused", "archived", "rejected")
 CHANNEL_VERDICTS = ("confirmed", "partial", "not_confirmed")
 POST_STATUSES = ("new", "skipped", "done", "error")
 LLM_PRIORITIES = ("daily", "backfill")

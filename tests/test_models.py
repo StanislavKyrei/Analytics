@@ -10,6 +10,8 @@ from sqlalchemy.exc import IntegrityError
 
 from core.collector.store import text_hash
 from core.db.models import (
+    CHANNEL_IDLE_STATUSES,
+    CHANNEL_STATUSES,
     DRAFT_STATUSES,
     LLM_PROVIDER_KINDS,
     PROMPT_KINDS,
@@ -131,6 +133,47 @@ def test_channel_username_reusable_after_reject(db):
 def test_channel_status_check(db):
     with pytest.raises(IntegrityError):
         _channel(db, status="weird")
+
+
+def test_channel_status_check_accepts_every_status(db):
+    for i, status in enumerate(CHANNEL_STATUSES):
+        assert _channel(db, tg_id=200 + i, status=status).status == status
+    assert set(CHANNEL_IDLE_STATUSES) <= set(CHANNEL_STATUSES)
+
+
+def test_archived_channel_keeps_username_taken(db):
+    db.add(Channel(username="durov", status="archived"))
+    db.flush()
+
+    db.add(Channel(username="Durov"))
+    with pytest.raises(IntegrityError, match="uq_channels_username_live"):
+        db.flush()
+
+
+def test_migration_0025_downgrades_archived_to_paused():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0025")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO channels (username, status) "
+                    "VALUES ('arch', 'archived'), ('live', 'active')"
+                )
+            )
+
+        command.downgrade(config, "0024")
+        with engine.connect() as conn:
+            rows = dict(conn.execute(text("SELECT username, status FROM channels")).all())
+        assert rows == {"arch": "paused", "live": "active"}
+        with pytest.raises(IntegrityError, match="ck_channels_status"), engine.begin() as conn:
+            conn.execute(text("INSERT INTO channels (username, status) VALUES ('x', 'archived')"))
+
+        command.upgrade(config, "head")
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE channels SET status = 'archived' WHERE username = 'arch'"))
+        engine.dispose()
 
 
 def test_post_defaults_and_status_check(db):

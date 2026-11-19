@@ -237,6 +237,16 @@ def test_step_processes_only_review_channels_without_suggestion(ready):
     assert len(llm.calls) == 1
 
 
+def test_step_skips_archived_channel_without_calling_the_model(ready):
+    archived = _channel(ready, status="archived")  # archived from review before the analysis
+    llm = FakeLLM()
+
+    assert quick_analysis_step(ready, llm=llm) == 0
+
+    ready.refresh(archived)
+    assert archived.quick["suggestion"] is None and llm.calls == []
+
+
 def test_step_repeat_does_nothing_and_no_sample_not_repeated(ready):
     _channel(ready)
     _channel(ready, quick={"counts": {}, "sample": [], "suggestion": None})

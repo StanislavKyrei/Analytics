@@ -974,6 +974,60 @@ def test_recheck_skips_channels_that_are_not_active(db):
     assert asked_ids(client) == [] and env.connects == 0
 
 
+@pytest.mark.parametrize("analyze_only", [False, True])
+def test_archived_channels_are_not_resolved_backfilled_polled_or_rechecked(db, analyze_only):
+    client = FakeClient(recent([1, 2]))
+    env = Env(db, client)
+    unresolved = new_channel(db, "ghost", analyze_only=analyze_only)
+    unresolved.status = "archived"
+    unfinished = add_channel(db, tg_id=2, username="unfinished", status="archived")
+    stale = add_channel(db, tg_id=3, username="stale", status="archived", last_msg_id=1)
+    add_post(db, stale, 1, 1)
+    db.commit()
+
+    result = tick_result(db, env, force_poll=True)
+
+    assert result == (0, 0, 0, 0, "ok", 0)
+    assert env.connects == 0 and client.calls == []
+    for channel in (unresolved, unfinished, stale):
+        db.refresh(channel)
+        assert channel.status == "archived"
+        assert channel.last_polled_at is None and channel.last_recheck_at is None
+    assert unresolved.tg_id is None and unfinished.backfill_done == 0
+    assert count_posts(db, unfinished) == 0 and count_posts(db, stale) == 1
+
+
+class NamedClient(RoutingClient):
+    """`RoutingClient` that remembers which channels were looked up."""
+
+    def __init__(self, by_name):
+        super().__init__(by_name)
+        self.names = []
+
+    async def get_entity(self, name):
+        self.names.append(name)
+        return await super().get_entity(name)
+
+
+def test_archived_channel_is_skipped_while_live_ones_are_collected(db):
+    client = NamedClient({"live": recent([1, 2]), "gone": recent([1, 2, 3])})
+    env = Env(db, client)
+    live = active_channel(db, tg_id=1, username="live")
+    gone = add_channel(
+        db, tg_id=2, username="gone", status="archived", last_polled_at=None, last_msg_id=0
+    )
+
+    result = tick_result(db, env, force_poll=True)
+
+    assert (result.polled, result.errors) == (1, 0)
+    assert set(client.names) == {"live"}
+    db.refresh(live)
+    db.refresh(gone)
+    assert live.last_polled_at == NOW and live.last_recheck_at == NOW
+    assert gone.status == "archived" and gone.last_polled_at is None
+    assert gone.last_recheck_at is None and count_posts(db, gone) == 0
+
+
 def test_recheck_error_in_one_channel_does_not_stop_the_others(db):
     client = RoutingClient({"bad": [], "good": recent([1])}, broken=["bad"])
     env = Env(db, client)

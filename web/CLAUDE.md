@@ -11,7 +11,7 @@ Routes: `web/routes/CLAUDE.md`; templates and UI: `web/templates/CLAUDE.md`; pro
 - No Telegram calls except on an explicit press: on `/dev` — login of an account that is not the active collector (web and worker never share a session), Bot API `getMe` on bot save, `getChat` + `getChatMember` on target check, a test message;
   on a draft — `POST /drafts/{draft_id}/publish` after `approve` (chat and token from the DB, not `.env`).
 - Time is shown only via `local_dt` (root Hard rules 13), money via `usd`.
-- `Добавить канал` only sets `channels.status = 'new'` (`core.collector.channels`, no Telethon); the worker does the rest.
+- `Добавить канал` only sets `channels.status = 'new'` (`core.collector.channels`; an invite link → `queue_invite_channel` in `core.collector.subscriptions`, invite encrypted, never echoed back; no Telethon); the worker does the rest.
 
 ## Traps
 - `nav_counts`, `budget_meter`, `budget_banner`, `worker_banner` hit the DB on every page via `session_factory` and swallow errors (`{}` / `None`): a page never fails on them. `budget_banner(meter)` with a ready meter makes no query (`base.html` calls it so).

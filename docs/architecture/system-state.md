@@ -16,6 +16,8 @@ Everything comes from DB tables, not from `.env`. No secret value gets into the 
 - Disk and DB: `disk_free_pct` (free, %, 1 decimal), `disk_free_gb` (GB, 1 decimal) — `shutil.disk_usage('/')` inside the worker container (`build_status(..., disk_usage=...)` is replaced in tests); `db_size_bytes` — `pg_database_size(current_database())`.
   A failed measurement gives `None`, the status is still written.
   The admin shows `Диск` (`свободно N% (M ГБ)`, `ok` at ≥ `DISK_FREE_MIN_PCT` = 15, below — tone `warn`) and `Размер базы` (MB/GB, plain tone); an old status without the fields (or with `None`) has no rows.
+- Not a status field: the row `Ошибки подписки на каналы` (`_subscription_row`) is a live count of `channels.subscription = 'error'` on every page load (any age; the urgent alert waits 24 h, `alerts.md`).
+  `0` — `ok`; N > 0 — tone `warn`, value `N — см. «Каналы» (/channels)`. Shown whenever the status exists, an old one too.
 
 ## Codes
 - `telegram` — the code from `run_tick`: `ok`, `no_account`, `not_authorized`, `secret_unreadable`, `flood_wait` (pause until `telegram_flood_until`; not an urgent notification event).

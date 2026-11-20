@@ -9,8 +9,23 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from core.collector.subscriptions import (
+    SUB_ERR_INVITE,
+    SUB_ERR_PRIVATE,
+    read_invite,
+    save_invite,
+)
 from core.config import Settings
-from core.db.models import Channel, Extraction, Forecast, LlmUsage, Post, Prompt, PromptSnapshot
+from core.db.models import (
+    Channel,
+    ChannelInvite,
+    Extraction,
+    Forecast,
+    LlmUsage,
+    Post,
+    Prompt,
+    PromptSnapshot,
+)
 from core.db.settings import set_setting
 from core.llm_gateway import BudgetExceeded, LLMError, LLMResult, PeakHoursDeferred
 from tests.test_forecasts import calibrated_channel
@@ -18,7 +33,14 @@ from tests.test_llm_registry import seed_model_id
 from web.app import app
 from web.deps import get_app_settings, get_llm, get_session
 from web.routes.channels import CHANNEL_PURPOSE_MAX, channel_costs, progress_percent
-from web.templating import budget_banner, clip, local_dt, status_label, usd
+from web.templating import (
+    budget_banner,
+    clip,
+    local_dt,
+    status_label,
+    subscription_label,
+    usd,
+)
 
 SETTINGS = Settings(
     database_url="postgresql://x/x", tg_api_id=1, tg_api_hash="h", tg_session_path="/nonexistent/s"
@@ -668,8 +690,8 @@ def test_rejected_channel_shows_error(client, db):
 @pytest.mark.parametrize(
     ("data", "text"),
     [
-        ({"username": "  @ ", "months": "12"}, "Неверный username"),
-        ({"username": "bad-name", "months": "12"}, "Неверный username"),
+        ({"username": "  @ ", "months": "12"}, "Не удалось разобрать канал"),
+        ({"username": "bad-name", "months": "12"}, "Не удалось разобрать канал"),
         ({"username": "@Chan", "months": "2"}, "Период должен быть"),
         ({"username": "@Chan", "months": "12", "role": "Нет такой роли"}, "Такой роли нет"),
     ],
@@ -698,6 +720,203 @@ def test_add_channel_purpose_length_limit(client, db):
     assert response.status_code == 400
     assert "Цель не длиннее" in response.text
     assert db.scalars(select(Channel.username)).all() == ["chan"]
+
+
+INVITE = "AbCdEf_12-xyZ9"
+INVITE_ADDED = "Канал по ссылке добавлен, воркер подпишется и прочитает его"
+
+
+@pytest.mark.parametrize("text", ["@Chan", "t.me/chan", "https://t.me/Chan/123"])
+def test_add_channel_by_username_forms(client, db, text):
+    response = client.post("/channels", data={"username": text, "months": "6"})
+
+    assert response.status_code == 303 and response.headers["location"] == "/channels"
+    ch = db.scalar(select(Channel))
+    assert (ch.username, ch.status, ch.backfill_months) == ("chan", "new", 6)
+    assert db.scalar(select(ChannelInvite)) is None
+
+
+@pytest.mark.parametrize("text", [f"t.me/+{INVITE}", f"https://t.me/joinchat/{INVITE}"])
+def test_add_channel_by_invite_link(client, db, text):
+    response = client.post(
+        "/channels", data={"username": text, "months": "3", "role": "Аналитик", "purpose": "x"}
+    )
+
+    assert response.status_code == 200 and INVITE_ADDED in response.text
+    assert INVITE not in response.text
+    ch = db.scalar(select(Channel))
+    assert (ch.username, ch.status, ch.subscription, ch.backfill_months) == (
+        None,
+        "new",
+        "want_join",
+        3,
+    )
+    assert (ch.role_main, ch.purpose, ch.analyze_only) == ("Аналитик", "x", False)
+    stored = db.scalar(select(ChannelInvite.invite_enc).where(ChannelInvite.channel_id == ch.id))
+    assert stored and INVITE not in stored
+    assert read_invite(db, ch) == INVITE
+    assert INVITE not in client.get("/channels").text
+    assert INVITE not in client.get(f"/channels/{ch.id}").text
+
+
+def test_add_channel_by_invite_quick_analysis_opens_channel(client, db):
+    response = client.post("/channels", data={"username": f"t.me/+{INVITE}", "mode": "analyze"})
+
+    ch = db.scalar(select(Channel))
+    assert response.status_code == 303 and response.headers["location"] == f"/channels/{ch.id}"
+    assert (ch.username, ch.analyze_only, ch.subscription) == (None, True, "want_join")
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"username": f"t.me/+{INVITE}", "months": "2"},
+        {"username": f"t.me/+{INVITE}", "months": "12", "role": "Нет такой роли"},
+        {"username": "t.me/+AbC$def!ghij", "months": "12"},
+        {"username": "t.me/+79991234567", "months": "12"},
+    ],
+)
+def test_add_channel_invite_error_does_not_echo_link(client, db, data):
+    response = client.post("/channels", data=data)
+
+    assert response.status_code == 400 and 'class="status fail"' in response.text
+    secret = data["username"].split("+", 1)[1]
+    assert secret not in response.text
+    assert 'name="username" value=""' in response.text
+    assert db.scalar(select(Channel)) is None and db.scalar(select(ChannelInvite)) is None
+
+
+def test_add_form_placeholder_mentions_links(client):
+    assert 'placeholder="@channel или t.me/+…"' in client.get("/channels").text
+
+
+# --- subscription badge and retry ---
+
+SUB_LABELS = {
+    "none": "нет",
+    "want_join": "подписываюсь…",
+    "joined": "подписан",
+    "pending": "заявка отправлена",
+    "want_leave": "отписываюсь…",
+    "error": f"ошибка: {SUB_ERR_INVITE}",
+}
+RETRY = ">Повторить</button>"
+
+
+def private_channel(db: Session, tg_id=1, invite: str | None = INVITE, **kw) -> Channel:
+    values = {"username": None, "subscription": "error", "subscription_error": SUB_ERR_INVITE}
+    ch = make_channel(db, tg_id, **(values | kw))
+    if invite is not None:
+        save_invite(db, ch, invite)
+        db.commit()
+    return ch
+
+
+@pytest.mark.parametrize(("state", "label"), SUB_LABELS.items())
+def test_subscription_label_in_list_and_card(client, db, state, label):
+    error = SUB_ERR_INVITE if state == "error" else None
+    ch = make_channel(db, 1, subscription=state, subscription_error=error)
+
+    assert subscription_label(state, error) == label
+    for html in (client.get("/channels").text, client.get(f"/channels/{ch.id}").text):
+        assert f">{label}</span>" in html
+        assert (RETRY in html) == (state == "error")
+        assert "ссылка:" not in html  # public channel
+
+
+def test_list_has_subscription_column(client, db):
+    make_channel(db, 1)
+
+    assert "<th>Подписка</th>" in client.get("/channels").text
+
+
+def test_private_channel_shows_link_state_never_the_link(client, db):
+    ok = private_channel(db, 1, title="Закрытый 1")
+    broken = private_channel(db, 2, invite=None, title="Закрытый 2")
+    db.add(ChannelInvite(channel_id=broken.id, invite_enc="not-a-fernet-token"))
+    db.commit()
+
+    pages = [
+        client.get("/channels").text,
+        client.get(f"/channels/{ok.id}").text,
+        client.get(f"/channels/{broken.id}").text,
+    ]
+
+    assert "ссылка: задана" in pages[0] and "ссылка: не читается" in pages[0]
+    assert "ссылка: задана" in pages[1] and "ссылка: не читается" in pages[2]
+    for html in pages:
+        assert INVITE not in html and "not-a-fernet-token" not in html
+        assert '<input type="password" name="invite"' in html
+        assert 'name="invite" value' not in html
+
+
+def test_retry_htmx_returns_the_row(client, db):
+    ch = make_channel(db, 1, subscription="error", subscription_error=SUB_ERR_PRIVATE)
+
+    response = client.post(f"/channels/{ch.id}/subscription/retry", headers=HTMX)
+
+    assert response.status_code == 200 and response.text.lstrip().startswith("<tr>")
+    assert ">подписываюсь…</span>" in response.text and RETRY not in response.text
+    db.refresh(ch)
+    assert (ch.subscription, ch.subscription_error) == ("want_join", None)
+
+
+def test_retry_form_with_new_link_redirects_to_the_card(client, db):
+    ch = private_channel(db, 1)
+    new = "NewHash_987-abc"
+
+    response = client.post(
+        f"/channels/{ch.id}/subscription/retry",
+        data={"invite": f"https://t.me/+{new}", "next": f"/channels/{ch.id}"},
+    )
+
+    assert response.status_code == 303 and response.headers["location"] == f"/channels/{ch.id}"
+    db.refresh(ch)
+    assert ch.subscription == "want_join" and read_invite(db, ch) == new
+    assert new not in client.get(f"/channels/{ch.id}").text
+    assert new not in client.get("/channels").text
+
+
+def test_retry_without_link_keeps_the_stored_one(client, db):
+    ch = private_channel(db, 1)
+
+    response = client.post(f"/channels/{ch.id}/subscription/retry", data={"invite": ""})
+
+    assert response.status_code == 303 and response.headers["location"] == "/channels"
+    db.refresh(ch)
+    assert ch.subscription == "want_join" and read_invite(db, ch) == INVITE
+
+
+@pytest.mark.parametrize("state", ["none", "want_join", "joined", "pending", "want_leave"])
+def test_retry_not_from_error_is_400(client, db, state):
+    ch = make_channel(db, 1, subscription=state)
+
+    row = client.post(f"/channels/{ch.id}/subscription/retry", headers=HTMX)
+    page = client.post(f"/channels/{ch.id}/subscription/retry")
+
+    for response in (row, page):
+        assert response.status_code == 400
+        assert "Повторить можно только подписку с ошибкой." in response.text
+    db.refresh(ch)
+    assert ch.subscription == state
+
+
+def test_retry_with_bad_link_is_400_and_not_echoed(client, db):
+    ch = private_channel(db, 1)
+    bad = "t.me/+AbC$def!ghij"
+
+    response = client.post(
+        f"/channels/{ch.id}/subscription/retry", data={"invite": bad}, headers=HTMX
+    )
+
+    assert response.status_code == 400 and 'class="status fail"' in response.text
+    assert "AbC$def" not in response.text and INVITE not in response.text
+    db.refresh(ch)
+    assert ch.subscription == "error" and read_invite(db, ch) == INVITE
+
+
+def test_retry_unknown_channel_is_404(client):
+    assert client.post("/channels/999999/subscription/retry").status_code == 404
 
 
 def test_web_app_does_not_import_telethon():

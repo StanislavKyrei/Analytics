@@ -32,6 +32,7 @@ from web.deps import LlmDep, SenderDep, SessionDep
 from web.templating import templates
 
 PAGE_SIZE = 50
+PRIVATE_LINK = "t.me/c/"
 
 STATUS_LABELS = {
     "draft": "черновик",
@@ -168,6 +169,8 @@ def draft_page(request: Request, draft_id: int, session: SessionDep, notice: str
         "max_text": MAX_TEXT,
         "notice": NOTICES.get(notice),
         "length": len((draft.text or "").strip()),
+        # post links of private channels (`post_url`) open only for members
+        "private_links": PRIVATE_LINK in (draft.text or ""),
     }
     return templates.TemplateResponse(request, "draft.html", context)
 

@@ -1,10 +1,10 @@
 """Urgent alerts: which events are bad right now, what the messages say, and sending them.
 
-`evaluate` is a pure evaluation of the worker status and the month's LLM spending. `check_and_send`
-compares it with `settings.alerts_state` and sends through the `urgent` route (anti-spam: one
-message per problem, a repeat no sooner than `ALERT_REPEAT`, one "recovered" message). Texts have
-1-3 lines, contain no secrets (`status["last_error"]["text"]` is already redacted) and end with a
-link to the admin. The caller commits.
+`evaluate` is a pure evaluation of the worker status, the month's LLM spending and old channel
+subscription errors. `check_and_send` compares it with `settings.alerts_state` and sends through
+the `urgent` route (anti-spam: one message per problem, a repeat no sooner than `ALERT_REPEAT`,
+one "recovered" message). Texts have 1-3 lines, contain no secrets (`status["last_error"]["text"]`
+is already redacted) and end with a link to the admin. The caller commits.
 """
 
 import logging
@@ -13,10 +13,12 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from core.bot import BotError, send_message
 from core.config import get_settings
+from core.db.models import Channel
 from core.db.settings import get_setting, set_setting
 from core.llm_gateway.stats import month_spent
 from core.secrets_box import SecretUnreadable
@@ -30,19 +32,23 @@ _logged: set[str] = set()  # failure reasons already logged in this process
 
 ALERT_REPEAT = timedelta(hours=6)  # the same bad event is repeated no sooner than this
 
-EVENTS = ("telegram", "deepseek", "budget", "disk", "step_error")
+EVENTS = ("telegram", "deepseek", "budget", "disk", "step_error", "subscription")
 DISK_FREE_MIN_PCT = 15  # free space below this (percent) is a bad `disk` event
 TELEGRAM_BAD = ("no_account", "not_authorized", "secret_unreadable")
 STEP_SIG_TEXT_LIMIT = 100
+# A channel subscription error older than this (by `subscription_at`) is a bad `subscription` event
+SUBSCRIPTION_ALERT_AFTER = timedelta(hours=24)
+SUBSCRIPTION_NAMES_LIMIT = 3  # channels named in the message; the rest are "…"
 
 # Admin page the message links to: Telegram problems are fixed in /dev, the LLM key in /llm,
-# the rest in /settings.
+# subscriptions in /channels, the rest in /settings.
 EVENT_PATH = {
     "telegram": "/dev",
     "deepseek": "/llm",
     "budget": "/settings",
     "disk": "/settings",
     "step_error": "/settings",
+    "subscription": "/channels",
 }
 
 TELEGRAM_TEXTS = {
@@ -57,6 +63,7 @@ RECOVERY_TEXTS = {
     "deepseek": "Восстановлено: ключ LLM снова принимается.",
     "budget": "Восстановлено: месячный бюджет LLM больше не исчерпан.",
     "disk": "Восстановлено: на диске снова достаточно места.",
+    "subscription": "Восстановлено: давних ошибок подписки на каналы больше нет.",
 }
 
 
@@ -139,6 +146,39 @@ def _step_error(status: dict[str, Any], admin_url: str) -> Check:
     return Check(True, f"{step}: {sig_detail}", text)
 
 
+def _channel_name(channel: Channel) -> str:
+    """`@username`, else the title, else `#id`: never the invite (it is not in `channels`)."""
+    if channel.username:
+        return f"@{channel.username}"
+    if channel.title:
+        return f"«{_one_line(channel.title)}»"
+    return f"#{channel.id}"
+
+
+def _subscription(session: Session, now: datetime, admin_url: str) -> Check:
+    channels = list(
+        session.scalars(
+            select(Channel)
+            .where(
+                Channel.subscription == "error",
+                Channel.subscription_at <= now - SUBSCRIPTION_ALERT_AFTER,
+            )
+            .order_by(Channel.id)
+        )
+    )
+    if not channels:
+        return Check(False, "", "")
+    names = ", ".join(_channel_name(ch) for ch in channels[:SUBSCRIPTION_NAMES_LIMIT])
+    if len(channels) > SUBSCRIPTION_NAMES_LIMIT:
+        names += ", …"
+    text = (
+        f"Подписка на каналы не удаётся больше суток: {len(channels)} ({names}). "
+        "Причина и кнопка «Повторить» — в списке каналов.\n"
+        f"{_link('subscription', admin_url)}"
+    )
+    return Check(True, ",".join(str(ch.id) for ch in channels), text)
+
+
 def evaluate(
     session: Session,
     status: dict[str, Any],
@@ -153,6 +193,7 @@ def evaluate(
         "budget": _budget(session, now, base),
         "disk": _disk(status, base),
         "step_error": _step_error(status, base),
+        "subscription": _subscription(session, now, base),
     }
 
 

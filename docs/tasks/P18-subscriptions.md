@@ -116,22 +116,22 @@
 
 ## Пункт 3. Админка, алерт, живая проверка
 Результат: канал добавляется по ссылке; в списке и карточке видна подписка с «Повторить»; состояние системы и алерт об ошибках подписки; автор проверил на живом аккаунте. | Проверка пункта: полный набор и lint зелёные, `docker compose up -d --build`, СТОП-проверка пройдена.
-- [ ] 3.1 Форма добавления: @username или ссылка
+- [x] 3.1 Форма добавления: @username или ссылка
   Файлы: `web/routes/channels.py`, `web/templates/channels.html`, `tests/test_web_channels.py` | Что сделать: `channels_add` → `parse_channel_ref`; username → `queue_channel` как сейчас; инвайт → `queue_invite_channel`, сообщение «Канал по ссылке добавлен, воркер подпишется и прочитает его»; неверный ввод → 400 с текстом; плейсхолдер «@channel или t.me/+…». Хеш инвайта не возвращается в форму при ошибке.
   Образец: `test_add_channel_queues_new_row_without_telegram`, `test_add_channel_already_exists` | Рецепт: 6 (изменяющее действие без `app.js`)
   Читать: `web/routes/CLAUDE.md`, `web/templates/CLAUDE.md`, `core/collector/subscriptions.py`
   Готово, когда: тесты (все 5 форм, неверный ввод 400, инвайт зашифрован, хеша нет в ответе — `assert_no_secrets` из `tests/test_web_dev.py`) и lint зелёные | Документация: `web/routes/CLAUDE.md`, если там описан `channels_add`
-- [ ] 3.2 Бейдж «Подписка» и «Повторить»
+- [x] 3.2 Бейдж «Подписка» и «Повторить»
   Файлы: `web/templating.py`, `web/templates/_channel_row.html`, `web/templates/channels.html`, `web/templates/channel.html`, `web/routes/channels.py`, `tests/test_web_channels.py`, `tests/test_web_ui.py` | Что сделать: `SUBSCRIPTION_LABELS` («нет», «подписываюсь…», «подписан», «заявка отправлена», «отписываюсь…», «ошибка: …») и `SUBSCRIPTION_TONES`; колонка в списке и строка в карточке; у закрытого «ссылка: задана / не читается» без значения; `POST /channels/{id}/subscription/retry` (поле `invite` необязательное, `type="password"` без `value`; HTMX → строка, форма → 303; `ValueError` → 400).
   Образец: `test_row_buttons_swap_the_row_and_archive_asks_to_confirm`, `_transition` в `web/routes/channels.py` | Рецепт: 6, 8 (шаблоны — только «задана»)
   Читать: `web/templates/_channel_actions.html`, `web/templates/CLAUDE.md`, `core/collector/subscriptions.py`
   Готово, когда: тесты (метка у каждого состояния, тест «у каждого состояния подписки есть тон», retry с новой ссылкой и без, retry не из `error` → 400, инвайта нет на страницах) и lint зелёные | Документация: `docs/architecture/statuses.md` (кто меняет `subscription` из админки)
-- [ ] 3.3 Состояние системы и алерт `subscription`
+- [x] 3.3 Состояние системы и алерт `subscription`
   Файлы: `web/routes/settings.py`, `core/alerts.py`, `tests/test_web_settings.py`, `tests/test_alerts.py`, `docs/architecture/alerts.md`, `docs/architecture/system-state.md` | Что сделать: строка «Ошибки подписки на каналы: N» в `system_state` (живой запрос, тон `warn` при N > 0, ссылка на `/channels`); событие `subscription` в `EVENTS`, `EVENT_PATH` `/channels`, проверка в `evaluate` (`error` и `subscription_at <= now − 24 ч`), `sig` — отсортированные id каналов, `RECOVERY_TEXTS`; текст 1–3 строки без инвайтов.
   Образец: `_budget` + `test_budget_over_limit`; `test_system_block_shows_labels_and_hints` | Рецепт: 11
   Читать: `core/alerts.py`, `docs/architecture/alerts.md`, `docs/architecture/system-state.md`
   Готово, когда: тесты `ok → bad`, повтор без спама, `bad → ok`, ошибка младше суток не алертит; строка на `/settings`; lint | Документация: `docs/architecture/alerts.md`, `docs/architecture/system-state.md`
-- [ ] 3.4 Подсказка на `/dev` и предупреждение в черновике
+- [x] 3.4 Подсказка на `/dev` и предупреждение в черновике
   Файлы: `web/templates/_dev_accounts.html` (или шаблон аккаунтов на `/dev`), `web/templates/draft.html`, `web/routes/drafts.py`, `tests/test_web_dev.py`, `tests/test_web_drafts.py` | Что сделать: при двух и более аккаунтах — подсказка «Подписки привязаны к активному аккаунту. При смене активного воркер подпишет новый на каналы в работе; старый останется подписан — отпишите его в приложении Telegram». В черновике со ссылкой `t.me/c/` — предупреждение «В тексте ссылки на закрытые каналы — читателям канала они не откроются».
   Образец: `test_create_from_story` (`tests/test_web_drafts.py`), соседние тесты страницы `/dev` | Рецепт: нет
   Читать: `web/templates/CLAUDE.md`, `docs/architecture/drafts-publishing.md`

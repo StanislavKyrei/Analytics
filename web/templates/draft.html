@@ -8,6 +8,7 @@
   создан: {{ draft.created_at|local_dt }} · изменён: {{ draft.updated_at|local_dt }}
   · <a href="/digests/{{ draft.digest_id }}">сводка</a></p>
 {% if notice %}<p class="status ok">{{ notice }}</p>{% endif %}
+{% if private_links %}<div class="banner warn">В тексте ссылки на закрытые каналы — читателям канала они не откроются.</div>{% endif %}
 
 {% if draft.status == "published" %}
 <section class="card">

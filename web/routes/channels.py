@@ -22,6 +22,12 @@ from core.collector.channels import (
     unarchive_channel,
     update_card,
 )
+from core.collector.subscriptions import (
+    parse_channel_ref,
+    queue_invite_channel,
+    read_invite,
+    retry_subscription,
+)
 from core.config import get_settings
 from core.db.models import Channel, Extraction, Forecast, Post, Setting
 from core.db.settings import get_setting
@@ -143,7 +149,16 @@ def _list_item(
         "progress": progress_percent(channel),
         "cost_month": month,
         "cost_total": total,
+        "invite": invite_state(session, channel),
     }
+
+
+def invite_state(session: Session, channel: Channel) -> str | None:
+    """State of a private channel's invite for the admin: 'задана' or 'не читается' (none
+    stored, or the key changed); None for a public channel. The value never leaves here."""
+    if channel.username is not None:
+        return None
+    return "задана" if read_invite(session, channel) is not None else "не читается"
 
 
 def _tab_url(tab: ChannelTab) -> str:
@@ -211,16 +226,26 @@ def channels_add(
 ):
     """Queue a channel (status 'new'); the worker resolves it in Telegram. No Telegram here.
 
+    The field takes @username, a t.me link or an invite link (`parse_channel_ref`); an invite
+    queues a private channel with the invite stored encrypted (`queue_invite_channel`).
     `mode=analyze` ("Быстрый анализ"): the worker only analyses the channel (status 'review');
     the period is chosen later on the channel page, so the one from the form is ignored.
     """
     analyze = mode == "analyze"
-    form = {"username": username, "months": months, "role": role, "purpose": purpose}
+    try:
+        kind, ref = parse_channel_ref(username)
+    except ValueError as e:
+        kind, ref, ref_error = None, "", str(e)
+    # Only a parsed username goes back into the form: an invite hash is never echoed.
+    shown = username if kind == "username" else ""
+    form = {"username": shown, "months": months, "role": role, "purpose": purpose}
 
     def fail(text: str):
         session.rollback()
         return _render_list(request, session, 400, form=form, error=text)
 
+    if kind is None:
+        return fail(ref_error)
     if analyze:
         months = DEFAULT_ANALYZE_MONTHS
     elif months not in {m for m, _ in PERIODS}:
@@ -230,13 +255,21 @@ def channels_add(
     if len(purpose.strip()) > CHANNEL_PURPOSE_MAX:
         return fail(f"Цель не длиннее {CHANNEL_PURPOSE_MAX} символов.")
 
+    queue = queue_invite_channel if kind == "invite" else queue_channel
     try:
-        result = queue_channel(
-            session, username, months, role or None, purpose.strip() or None, analyze_only=analyze
+        result = queue(
+            session, ref, months, role or None, purpose.strip() or None, analyze_only=analyze
         )
     except ValueError as e:
         return fail(str(e))
     session.commit()
+
+    if kind == "invite":
+        if analyze:
+            return RedirectResponse(f"/channels/{result.id}", status_code=303)
+        return _render_list(
+            request, session, message="Канал по ссылке добавлен, воркер подпишется и прочитает его"
+        )
 
     ch = result.channel
     if not result.created and ch.status == "archived":
@@ -328,6 +361,26 @@ def channel_unarchive(
 ):
     """Back from the archive: paused, or review for a quick-analysis channel."""
     return _transition(request, session, channel_id, unarchive_channel, next)
+
+
+@router.post("/channels/{channel_id}/subscription/retry", response_class=HTMLResponse)
+def channel_subscription_retry(
+    request: Request,
+    channel_id: int,
+    session: SessionDep,
+    invite: str = Form(""),
+    next: str = Form("/channels"),
+):
+    """«Повторить» a failed subscription, optionally with a new invite link (private only).
+
+    The link is stored encrypted and never echoed: the error texts of `retry_subscription`
+    are fixed.
+    """
+
+    def change(session: Session, channel: Channel) -> None:
+        retry_subscription(session, channel, invite or None)
+
+    return _transition(request, session, channel_id, change, next)
 
 
 def _parse_date(value: str) -> date | None:
@@ -583,6 +636,7 @@ def channel_page(
     context.update(retry_context(session, channel))
     context["card"] = card_context(session, channel)
     context["charts"] = channel_charts(session, channel_id)
+    context["invite"] = invite_state(session, channel)
     return templates.TemplateResponse(request, "channel.html", context)
 
 

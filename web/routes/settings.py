@@ -8,12 +8,12 @@ from typing import Annotated
 
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from core import worker_status
 from core.alerts import DISK_FREE_MIN_PCT
-from core.db.models import LlmUsage
+from core.db.models import Channel, LlmUsage
 from core.db.settings import get_setting, set_setting
 from core.forecasts import recompute_probabilities
 from core.llm_gateway.stats import (
@@ -93,6 +93,7 @@ FLAG_ROWS = (
     ("publish_chat", "Канал публикации"),
 )
 FLAG_HINT = f"Настройте {DEV_SECTION}"
+CHANNELS_SECTION = "«Каналы» (/channels)"
 KEY_FALLBACK_TEXT = (
     "запасной (из POSTGRES_PASSWORD) — задайте SECRETS_KEY и выполните перешифрование"
 )
@@ -140,6 +141,18 @@ def _disk_rows(status: dict) -> list[dict]:
             }
         )
     return rows
+
+
+def _subscription_row(session: Session) -> dict:
+    """Row 'Ошибки подписки на каналы': a live count (not from the status), `warn` when > 0."""
+    errors = session.scalar(select(func.count(Channel.id)).where(Channel.subscription == "error"))
+    return {
+        "label": "Ошибки подписки на каналы",
+        "value": f"{errors} — см. {CHANNELS_SECTION}" if errors else "0",
+        "ok": not errors,
+        "tone": "warn" if errors else None,
+        "hint": None,
+    }
 
 
 def system_state(session: Session) -> dict:
@@ -196,6 +209,7 @@ def system_state(session: Session) -> dict:
                 "hint": None,
             }
         )
+    rows.append(_subscription_row(session))
     rows.extend(_disk_rows(status))
     last_error = status.get("last_error")
     if isinstance(last_error, dict):

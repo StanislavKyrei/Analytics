@@ -10,8 +10,9 @@ from sqlalchemy import text
 from core import alerts
 from core.alerts import ALERT_REPEAT, EVENTS, check_and_send, evaluate, recovery_text
 from core.bot import BotError
+from core.collector.subscriptions import save_invite
 from core.config import Settings
-from core.db.models import LlmUsage, TgBot
+from core.db.models import Channel, LlmUsage, TgBot
 from core.db.settings import get_setting, set_setting
 from core.telegram_setup import create_bot, create_target, set_notify_route
 from core.worker_status import build_status
@@ -163,6 +164,52 @@ def test_step_error_changing_numbers_send_one_message(db, target):
     assert go(db, send, status(last_error=err2), NOW + 13 * H) == []
 
 
+def sub_error(db, username, at=NOW - 25 * timedelta(hours=1), title=None, state="error"):
+    channel = Channel(
+        username=username,
+        title=title,
+        status="active" if username else "new",
+        subscription=state,
+        subscription_error="Инвайт-ссылка истекла или неверна — нужна новая ссылка",
+        subscription_at=at,
+    )
+    db.add(channel)
+    db.flush()
+    return channel
+
+
+def test_subscription_error_older_than_a_day(db):
+    assert not run(db, status())["subscription"].bad
+    first = sub_error(db, "alpha")
+    second = sub_error(db, None, title="Закрытый\nканал")
+    check = run(db, status())["subscription"]
+    assert check.bad
+    assert check.sig == f"{first.id},{second.id}"
+    assert_text(check.text, "/channels")
+    assert "2 (@alpha, «Закрытый канал»)" in check.text
+    assert "«Повторить»" in check.text
+
+
+def test_subscription_error_younger_than_a_day_is_not_an_event(db):
+    sub_error(db, "fresh", at=NOW - timedelta(hours=23, minutes=59))
+    sub_error(db, "nodate", at=None)
+    sub_error(db, "fine", state="joined")
+    assert not run(db, status())["subscription"].bad
+    edge = sub_error(db, "edge", at=NOW - timedelta(hours=24))
+    assert run(db, status())["subscription"].sig == str(edge.id)
+
+
+def test_subscription_text_names_three_and_has_no_invite(db):
+    ids = [sub_error(db, f"ch{i}").id for i in range(4)]
+    private = sub_error(db, None)
+    save_invite(db, private, "SECRETinviteHASH")
+    check = run(db, status())["subscription"]
+    assert check.sig == ",".join(str(i) for i in sorted([*ids, private.id]))
+    assert "5 (@ch0, @ch1, @ch2, …)" in check.text
+    assert "SECRETinviteHASH" not in check.text
+    assert len(check.text.split("\n")) <= 3
+
+
 def test_step_error_absent(db):
     assert not run(db, status(last_error=None))["step_error"].bad
     assert not run(db, status(last_error="broken"))["step_error"].bad
@@ -183,6 +230,7 @@ def test_default_admin_url_from_settings(db, monkeypatch):
         ("deepseek", "/llm"),
         ("budget", "/settings"),
         ("disk", "/settings"),
+        ("subscription", "/channels"),
     ],
 )
 def test_recovery_text(event, path):
@@ -206,6 +254,7 @@ def test_texts_have_no_secrets(db):
     # the step text is already redacted by the worker; the alert adds only fixed words and the link
     err = {"step": "collector", "text": "bad ***", "at": NOW.isoformat()}
     set_setting(db, "monthly_limit_usd", 0)
+    sub_error(db, None)
     result = run(
         db,
         status(
@@ -371,6 +420,27 @@ def test_disk_event_antispam_and_recovery(db, target):
     assert go(db, send, status(disk_free_pct=40.0), NOW + 8 * H) == []
     # an unmeasured disk is not a problem and sends nothing
     assert go(db, send, status(disk_free_pct=None), NOW + 9 * H) == []
+    assert len(send.calls) == 3
+
+
+def test_subscription_event_antispam_and_recovery(db, target):
+    send = Sender()
+    channel = sub_error(db, "alpha")
+    assert go(db, send, status()) == ["subscription"]
+    assert_text(send.calls[0][1], "/channels")
+    assert state(db)["subscription"]["sig"] == str(channel.id)
+    # the same channels: no message until ALERT_REPEAT
+    assert go(db, send, status(), NOW + H) == []
+    assert go(db, send, status(), NOW + ALERT_REPEAT - timedelta(seconds=1)) == []
+    assert len(send.calls) == 1
+    # one more old error is another problem: a message at once
+    sub_error(db, "beta")
+    assert go(db, send, status(), NOW + 2 * H) == ["subscription"]
+    # "Повторить" moves both out of `error`: one recovery message
+    db.execute(text("UPDATE channels SET subscription = 'want_join' WHERE subscription = 'error'"))
+    assert go(db, send, status(), NOW + 3 * H) == ["subscription:recovered"]
+    assert send.calls[-1][1].startswith("Восстановлено")
+    assert go(db, send, status(), NOW + 4 * H) == []
     assert len(send.calls) == 3
 
 

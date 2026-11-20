@@ -7,6 +7,7 @@ Details of `core/drafts.py` and `core/bot.py`; the folder `CLAUDE.md` files keep
 - Answer `{"text"}` longer than `MAX_TEXT` (4000) is rejected, not cut (cutting would lose links).
 - Links only from the input (`parse_text(data, allowed_urls)`): a link is `https?://…` or `t.me/…` without a scheme; trailing `.,;:!?)»"'` is cut, `t.me/…` compares as `https://t.me/…`.
   Any link not in the input `posts[].url` → `ValueError` `В тексте ссылка не из постов сюжета: …`.
+- Private-channel post links (`t.me/c/…`) are kept; the draft page then shows the warning `В тексте ссылки на закрытые каналы — читателям канала они не откроются`.
 - The check lives in `generate_draft_text`, so it holds for the prompt trial too. `MAX_ATTEMPTS` (2) calls, then `DraftFailed`.
 - Statuses `DRAFT_STATUSES`: `draft` → `approved` → `publishing` → `published`. `update_text` on `approved` returns it to `draft` (approve again); on `publishing` and `published` → `DraftStateError`. `approve` — only from `draft` with non-empty text.
 

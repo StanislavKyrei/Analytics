@@ -30,6 +30,8 @@ Routes of pause/resume/archive/unarchive (`web/routes/channels.py`): HTMX gets t
 ## Subscription
 `channels.subscription` (`CHANNEL_SUBSCRIPTIONS`): `none`, `want_join`, `joined`, `pending`, `want_leave`, `error`; desired and actual membership of the collector account.
 The admin and channel transitions only set `want_join`/`want_leave`/`none` (`mark_join`, `mark_leave` in `core/collector/subscriptions.py`, no Telethon); the worker joins and leaves.
+From the admin: the channel transitions above and `Повторить` (`POST /channels/{id}/subscription/retry`, `retry_subscription`, only from `error`, else 400).
+Label and tone of each state: `SUBSCRIPTION_LABELS`, `SUBSCRIPTION_TONES` (`web/templating.py`); a private channel shows only `ссылка: задана` / `ссылка: не читается`, never the link.
 Needed (`wants_subscription`): status not `archived`/`rejected`, and private (`username IS NULL`) or `backfill`/`active`/`paused`. A public `new`/`review` channel is read without it.
 
 | Event | Before → after |

@@ -530,3 +530,18 @@ def test_save_of_publishing_is_400(client, db, digest):  # noqa: F811
     assert response.status_code == 400
     db.refresh(draft)
     assert (draft.status, draft.text) == ("publishing", "Старый")
+
+
+# --- links of private channels ---
+
+PRIVATE_WARNING = "В тексте ссылки на закрытые каналы — читателям канала они не откроются"
+
+
+def test_editor_warns_about_private_channel_links(client, db, digest):  # noqa: F811
+    draft = make_draft(db, digest, text="Читайте https://t.me/c/1234567/89 и t.me/news/5")
+    assert PRIVATE_WARNING in client.get(f"/drafts/{draft.id}").text
+
+
+def test_editor_has_no_warning_for_public_links(client, db, digest):  # noqa: F811
+    draft = make_draft(db, digest, text="Читайте https://t.me/news/5")
+    assert PRIVATE_WARNING not in client.get(f"/drafts/{draft.id}").text

@@ -95,6 +95,25 @@ STATUS_TONES = {
     "disabled": "muted",
 }
 
+# Collector account membership (`channels.subscription`): label and badge tone of each state.
+# `error` is shown as `ошибка: <subscription_error>` (a fixed `SUB_ERR_*` text).
+SUBSCRIPTION_LABELS = {
+    "none": "нет",
+    "want_join": "подписываюсь…",
+    "joined": "подписан",
+    "pending": "заявка отправлена",
+    "want_leave": "отписываюсь…",
+    "error": "ошибка",
+}
+SUBSCRIPTION_TONES = {
+    "none": "muted",
+    "want_join": "info",
+    "joined": "ok",
+    "pending": "warn",
+    "want_leave": "info",
+    "error": "fail",
+}
+
 # Factory of sessions for the banners and sidebar counters; tests replace it with the test database.
 session_factory = SessionLocal
 
@@ -139,6 +158,17 @@ def status_label(status: str) -> str:
 def status_tone(status: str) -> str:
     """Badge tone for a status; unknown -> 'muted'."""
     return STATUS_TONES.get(status, "muted")
+
+
+def subscription_label(state: str, error: str | None = None) -> str:
+    """Label of a subscription state; `error` gets its fixed text: 'ошибка: <text>'."""
+    label = SUBSCRIPTION_LABELS.get(state, state)
+    return f"{label}: {error}" if state == "error" and error else label
+
+
+def subscription_tone(state: str) -> str:
+    """Badge tone of a subscription state; unknown -> 'muted'."""
+    return SUBSCRIPTION_TONES.get(state, "muted")
 
 
 def menu_groups() -> list[tuple[str, list[tuple[str, str]]]]:
@@ -250,6 +280,8 @@ templates.env.globals["menu"] = MENU
 templates.env.globals["menu_groups"] = menu_groups()
 templates.env.globals["status_label"] = status_label
 templates.env.globals["status_tone"] = status_tone
+templates.env.globals["subscription_label"] = subscription_label
+templates.env.globals["subscription_tone"] = subscription_tone
 templates.env.globals["budget_banner"] = budget_banner
 templates.env.globals["budget_meter"] = budget_meter
 templates.env.globals["nav_counts"] = nav_counts

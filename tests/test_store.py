@@ -38,6 +38,9 @@ def _get(db: Session, ch: Channel, msg_id: int) -> Post:
 
 def test_post_url():
     assert post_url("news", 5) == "https://t.me/news/5"
+    assert post_url("news", 5, tg_id=1001) == "https://t.me/news/5"  # public wins
+    assert post_url(None, 5, tg_id=1001) == "https://t.me/c/1001/5"
+    assert post_url("", 5, 1001) == "https://t.me/c/1001/5"
     assert post_url(None, 5) is None
     assert post_url("", 5) is None
 
@@ -72,8 +75,16 @@ def test_no_text_is_skipped(db: Session):
     assert _get(db, ch, 3).status == "new"
 
 
-def test_no_username_gives_null_url(db: Session):
+def test_private_channel_gets_t_me_c_url(db: Session):
     ch = _channel(db, username=None)
+    save_posts(db, ch, [_msg(1)], is_backfill=False)
+    assert _get(db, ch, 1).url == "https://t.me/c/1001/1"
+
+
+def test_no_username_and_no_tg_id_gives_null_url(db: Session):
+    ch = Channel(tg_id=None, username=None)
+    db.add(ch)
+    db.flush()
     save_posts(db, ch, [_msg(1)], is_backfill=False)
     assert _get(db, ch, 1).url is None
 

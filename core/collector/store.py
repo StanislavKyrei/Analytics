@@ -29,11 +29,14 @@ def text_hash(body: str | None) -> str | None:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
-def post_url(username: str | None, tg_msg_id: int) -> str | None:
-    """Public link to a post; None when the channel has no username."""
-    if not username:
-        return None
-    return f"https://t.me/{username}/{tg_msg_id}"
+def post_url(username: str | None, tg_msg_id: int, tg_id: int | None = None) -> str | None:
+    """Link to a post: public `https://t.me/<username>/<id>`; a private channel (no username)
+    `https://t.me/c/<tg_id>/<id>` (opens only for members); None when neither is known."""
+    if username:
+        return f"https://t.me/{username}/{tg_msg_id}"
+    if tg_id is not None:
+        return f"https://t.me/c/{tg_id}/{tg_msg_id}"
+    return None
 
 
 def apply_text_change(
@@ -128,7 +131,7 @@ def save_posts(
                 "grouped_id": msg.get("grouped_id"),
                 "media_kind": msg.get("media_kind"),
                 "reactions": msg.get("reactions"),
-                "url": post_url(channel.username, msg_id),
+                "url": post_url(channel.username, msg_id, channel.tg_id),
                 "is_backfill": is_backfill,
                 "status": "new" if has_text else "skipped",
             }

@@ -140,6 +140,21 @@ def test_readable_secret_has_no_unreadable_label(client, db):
     assert "сессия задана" in html
 
 
+SUBSCRIPTION_HINT = "Подписки привязаны к активному аккаунту."
+
+
+def test_subscription_hint_needs_two_accounts(client, db):
+    make_account(db, is_active=True)
+    db.commit()
+    assert SUBSCRIPTION_HINT not in client.get("/dev").text
+
+    make_account(db, title="Запасной", phone="+995555000001")
+    db.commit()
+    html = client.get("/dev").text
+    assert SUBSCRIPTION_HINT in html
+    assert "старый останется подписан — отпишите его в приложении Telegram" in html
+
+
 def test_unknown_notice_is_ignored(client):
     html = client.get("/dev?notice=<script>").text
 

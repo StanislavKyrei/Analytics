@@ -16,6 +16,8 @@ Everything comes from DB tables, not from `.env`. No secret value gets into the 
 - Disk and DB: `disk_free_pct` (free, %, 1 decimal), `disk_free_gb` (GB, 1 decimal) — `shutil.disk_usage('/')` inside the worker container (`build_status(..., disk_usage=...)` is replaced in tests); `db_size_bytes` — `pg_database_size(current_database())`.
   A failed measurement gives `None`, the status is still written.
   The admin shows `Диск` (`свободно N% (M ГБ)`, `ok` at ≥ `DISK_FREE_MIN_PCT` = 15, below — tone `warn`) and `Размер базы` (MB/GB, plain tone); an old status without the fields (or with `None`) has no rows.
+- Not a status field: the row `Ошибки подписки на каналы` (`_subscription_row`) is a live count of `channels.subscription = 'error'` on every page load (any age; the urgent alert waits 24 h, `alerts.md`).
+  `0` — `ok`; N > 0 — tone `warn`, value `N — см. «Каналы» (/channels)`. Shown whenever the status exists, an old one too.
 
 ## Codes
 - `telegram` — the code from `run_tick`: `ok`, `no_account`, `not_authorized`, `secret_unreadable`, `flood_wait` (pause until `telegram_flood_until`; not an urgent notification event).
@@ -28,7 +30,7 @@ Everything comes from DB tables, not from `.env`. No secret value gets into the 
 - `redact(text, settings, extra=())` replaces with `***`, **before** cutting to `ERROR_TEXT_LIMIT` (300) characters (a cut secret cannot leak):
   `DEEPSEEK_API_KEY`, `POSTGRES_PASSWORD`, `MCP_DB_PASSWORD`, `SECRETS_KEY`, `HEALTHCHECK_URL`; derived secrets — the encryption key material `core.secrets_box.key_material` (also when derived from `POSTGRES_PASSWORD`),
   the `DATABASE_URL` password as is, via `quote(safe="")` and `quote_plus`, the `mcp_reader` role password (`reader_password`); and `extra`.
-- `build_status` passes `extra=[*known_secrets(session), *provider_secrets(session)]`: `api_hash`, session strings, login states and bot tokens from the DB; LLM provider keys (`registry.provider_secrets`); unreadable ones are skipped.
+- `build_status` passes `extra=[*known_secrets(session), *provider_secrets(session)]`: `api_hash`, session strings, login states, bot tokens and channel invites from the DB; LLM provider keys (`registry.provider_secrets`); unreadable ones are skipped.
   `TG_API_HASH` and `BOT_TOKEN` from the environment are not redacted — nobody reads them.
 - New secret from `.env` → add to `_secret_values`; a secret from the DB → to `known_secrets`.
 - `last_error` lives until a new step error replaces it: a healthy tick doesn't clear it. Budget and peak errors don't go there.

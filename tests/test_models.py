@@ -12,12 +12,14 @@ from core.collector.store import text_hash
 from core.db.models import (
     CHANNEL_IDLE_STATUSES,
     CHANNEL_STATUSES,
+    CHANNEL_SUBSCRIPTIONS,
     DRAFT_STATUSES,
     LLM_PROVIDER_KINDS,
     PROMPT_KINDS,
     QUESTION_EDGE_KINDS,
     QUESTION_EDGE_STATUSES,
     Channel,
+    ChannelInvite,
     Digest,
     Draft,
     Extraction,
@@ -86,10 +88,137 @@ def test_channel_defaults(db):
     assert channel.created_at.tzinfo is not None
 
 
-def test_channel_tg_id_unique(db):
-    _channel(db, tg_id=1)
+def test_channel_tg_id_unique_among_live(db):
+    db.add_all(
+        [
+            Channel(tg_id=1, username="a", status="rejected"),
+            Channel(tg_id=1, username="b", status="rejected"),
+            Channel(tg_id=1, username="c", status="archived"),
+        ]
+    )
+    db.flush()  # rejected rows never conflict; one live row next to them is fine
+
+    db.add(Channel(tg_id=1, username="d", status="active"))
+    with pytest.raises(IntegrityError, match="uq_channels_tg_id_live"):
+        db.flush()
+
+
+def test_channel_subscription_defaults(db):
+    channel = _channel(db)
+    db.refresh(channel)
+
+    assert channel.subscription == "none"
+    assert channel.subscription_error is None
+    assert channel.subscription_at is None
+    assert channel.subscribed_account_id is None
+    assert channel.access_hash is None
+
+
+def test_channel_subscription_check(db):
+    for i, value in enumerate(CHANNEL_SUBSCRIPTIONS):
+        assert _channel(db, tg_id=300 + i, subscription=value).subscription == value
+    with pytest.raises(IntegrityError, match="ck_channels_subscription"):
+        _channel(db, tg_id=399, subscription="weird")
+
+
+def test_channel_subscribed_account_set_null_on_delete(db):
+    account = TgAccount(title="acc", api_id=1, api_hash_enc="x")
+    db.add(account)
+    db.flush()
+    channel = _channel(db, subscribed_account_id=account.id, access_hash=2**62)
+
+    db.delete(account)
+    db.flush()
+    db.refresh(channel)
+    assert channel.subscribed_account_id is None
+    assert channel.access_hash == 2**62
+
+
+def test_channel_invite_one_per_channel_and_cascade(db):
+    channel = _channel(db)
+    db.add(ChannelInvite(channel_id=channel.id, invite_enc="enc"))
+    db.flush()
+
+    db.add(ChannelInvite(channel_id=channel.id, invite_enc="other"))
     with pytest.raises(IntegrityError):
-        _channel(db, tg_id=1)
+        db.flush()
+    db.rollback()
+
+    channel = _channel(db)
+    invite = ChannelInvite(channel_id=channel.id, invite_enc="enc")
+    db.add(invite)
+    db.flush()
+    db.refresh(invite)
+    assert invite.updated_at.tzinfo is not None
+
+    db.execute(text("DELETE FROM channels WHERE id = :id"), {"id": channel.id})
+    assert db.scalar(select(func.count()).select_from(ChannelInvite)) == 0
+
+
+def test_migration_0026_subscription_state_and_downgrade():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0025")
+        engine = create_engine(url)
+        statuses = ("new", "review", "backfill", "active", "paused", "archived", "rejected")
+        with engine.begin() as conn:
+            for i, status in enumerate(statuses):
+                conn.execute(
+                    text("INSERT INTO channels (tg_id, username, status) VALUES (:t, :s, :s)"),
+                    {"t": 10 + i, "s": status},
+                )
+
+        command.upgrade(config, "0026")
+        with engine.connect() as conn:
+            rows = dict(conn.execute(text("SELECT username, subscription FROM channels")).all())
+        assert rows == {
+            "new": "none",
+            "review": "none",
+            "backfill": "want_join",
+            "active": "want_join",
+            "paused": "want_join",
+            "archived": "none",
+            "rejected": "none",
+        }
+
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO channel_invites (channel_id, invite_enc) "
+                    "SELECT id, 'enc' FROM channels WHERE username = 'new'"
+                )
+            )
+            # Two rejected duplicates of a live row and a pair of rejected-only duplicates.
+            conn.execute(
+                text(
+                    "INSERT INTO channels (tg_id, username, status) VALUES "
+                    "(12, 'dup1', 'rejected'), (12, 'dup2', 'rejected'), "
+                    "(99, 'rej1', 'rejected'), (99, 'rej2', 'rejected')"
+                )
+            )
+
+        command.downgrade(config, "0025")
+        inspector = inspect(engine)
+        assert "channel_invites" not in inspector.get_table_names()
+        columns = {c["name"] for c in inspector.get_columns("channels")}
+        assert not {"subscription", "subscription_error", "subscription_at"} & columns
+        assert not {"subscribed_account_id", "access_hash"} & columns
+        assert "uq_channels_tg_id_live" not in {
+            i["name"] for i in inspector.get_indexes("channels")
+        }
+        with engine.connect() as conn:
+            ids = dict(conn.execute(text("SELECT username, tg_id FROM channels")).all())
+        assert ids["backfill"] == 12
+        assert ids["dup1"] is None and ids["dup2"] is None
+        assert ids["rej1"] == 99 and ids["rej2"] is None
+        assert ids["rejected"] == 16
+        with pytest.raises(IntegrityError, match="channels_tg_id_key"), engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO channels (tg_id, username, status) VALUES (12, 'x', 'rejected')")
+            )
+
+        command.upgrade(config, "head")
+        engine.dispose()
 
 
 def test_channels_without_tg_id_allowed(db):

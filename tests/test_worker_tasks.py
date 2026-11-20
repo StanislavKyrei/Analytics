@@ -6,10 +6,17 @@ from types import SimpleNamespace as NS
 
 import pytest
 from sqlalchemy import func, select, update
-from telethon.errors import FloodWaitError, UsernameInvalidError, UsernameNotOccupiedError
+from telethon.errors import (
+    ChannelPrivateError,
+    FloodWaitError,
+    UsernameInvalidError,
+    UsernameNotOccupiedError,
+)
+from telethon.tl.types import ChatInvite, InputPeerChannel
 
 from core.collector import worker_tasks
 from core.collector.store import text_hash
+from core.collector.subscriptions import SUB_ERR_PRIVATE, queue_invite_channel
 from core.collector.telegram import TelegramCollector
 from core.collector.worker_tasks import (
     ERROR_NOT_AUTHORIZED,
@@ -25,7 +32,7 @@ from core.db.models import Channel, Post, PostVersion
 from core.db.settings import get_setting, set_setting
 from core.secrets_box import encrypt
 from core.telegram_setup import active_account, create_account, set_active_account
-from tests.test_telegram import FakeClient, msg
+from tests.test_telegram import SECRET, FakeClient, PrivateClient, msg
 
 NOW = datetime(2025, 6, 1, 12, 0, tzinfo=UTC)
 
@@ -294,7 +301,7 @@ def test_status_no_account_does_not_build_the_collector(db):
     env = Env(db, FakeClient(messages([1])), account=False)
     add_channel(db)
     result = tick_result(db, env)
-    assert result == (0, 0, 0, 0, "no_account", 0)
+    assert result == (0, 0, 0, 0, "no_account", 0, 0)
     assert env.connects == 0
 
 
@@ -311,7 +318,7 @@ def test_status_not_authorized_for_an_account_that_is_not_authorized(db, status)
     env = Env(db, FakeClient(messages([1])), account=False)
     account = add_account(db, status=status, last_error="old")
     add_channel(db)
-    assert tick_result(db, env) == (0, 0, 0, 0, "not_authorized", 0)
+    assert tick_result(db, env) == (0, 0, 0, 0, "not_authorized", 0, 0)
     assert env.connects == 0
     db.refresh(account)
     assert (account.status, account.last_error) == (status, "old")  # untouched
@@ -333,7 +340,7 @@ def test_status_secret_unreadable_marks_the_account(db, caplog):
     add_channel(db)
 
     with caplog.at_level(logging.WARNING):
-        assert tick_result(db, env) == (0, 0, 0, 0, "secret_unreadable", 0)
+        assert tick_result(db, env) == (0, 0, 0, 0, "secret_unreadable", 0, 0)
     assert env.connects == 0
     assert "unreadable" in caplog.text
     db.refresh(account)
@@ -355,7 +362,7 @@ def test_status_not_authorized_on_connect_marks_the_account(db):
     client.authorized = False
     env = Env(db, client)
     add_channel(db)
-    assert tick_result(db, env) == (0, 0, 0, 0, "not_authorized", 0)
+    assert tick_result(db, env) == (0, 0, 0, 0, "not_authorized", 0, 0)
     assert env.connects == 1
     db.refresh(env.account)
     assert env.account.status == "error"
@@ -376,7 +383,7 @@ def test_status_ok_with_work(db):
 
 def test_status_ok_without_work_does_not_connect(db):
     env = Env(db, FakeClient([]))
-    assert tick_result(db, env) == (0, 0, 0, 0, "ok", 0)
+    assert tick_result(db, env) == (0, 0, 0, 0, "ok", 0, 0)
     assert env.connects == 0
     db.refresh(env.account)
     assert env.account.last_check_at is None
@@ -512,7 +519,7 @@ def test_long_flood_wait_sets_the_key_and_stops_the_tick(db):
     second = add_channel(db, tg_id=2, username="two")
 
     result = tick_result(db, env)
-    assert result == (0, 0, 0, 0, "flood_wait", 0)
+    assert result == (0, 0, 0, 0, "flood_wait", 0, 0)
     until = get_setting(db, FLOOD_KEY)
     assert datetime.fromisoformat(until) == NOW + timedelta(seconds=3600 + 5)
     requests = [c for c in client.calls if c[0] == "get_messages"]
@@ -531,7 +538,7 @@ def test_flood_until_in_the_future_skips_telegram_without_connecting(db):
     calls = len(client.calls)
 
     later = NOW + timedelta(minutes=30)
-    assert tick_result(db, env, later) == (0, 0, 0, 0, "flood_wait", 0)
+    assert tick_result(db, env, later) == (0, 0, 0, 0, "flood_wait", 0, 0)
     assert env.connects == 1  # no collector was created
     assert len(client.calls) == calls  # and no request was made
 
@@ -545,7 +552,7 @@ def test_work_resumes_after_the_flood_until_time(db):
     client.seconds = None
     after = NOW + timedelta(seconds=3600 + 6)
     result = tick_result(db, env, after)
-    assert result == (0, 1, 0, 0, "ok", 0)
+    assert result == (0, 1, 0, 0, "ok", 0, 0)
     assert env.connects == 2
     db.refresh(channel)
     assert channel.backfill_done == 2
@@ -556,7 +563,7 @@ def test_short_flood_wait_is_waited_out_inside_the_tick(db):
     env = Env(db, client)
     add_channel(db)
     result = tick_result(db, env)
-    assert result == (0, 1, 0, 0, "ok", 0)
+    assert result == (0, 1, 0, 0, "ok", 0, 0)
     assert get_setting(db, FLOOD_KEY) is None
 
 
@@ -566,7 +573,7 @@ def test_garbage_flood_key_is_ignored(db, junk):
     db.commit()
     env = Env(db, FakeClient(messages([1, 2])))
     add_channel(db)
-    assert tick_result(db, env) == (0, 1, 0, 0, "ok", 0)
+    assert tick_result(db, env) == (0, 1, 0, 0, "ok", 0, 0)
 
 
 def test_flood_until_without_timezone_is_read_as_utc(db):
@@ -588,7 +595,7 @@ def test_flood_until_is_checked_after_the_account_checks(db):
 def test_long_flood_wait_while_resolving_a_new_channel(db):
     env = Env(db, FloodClient([]))
     channel = add_channel(db, status="new")
-    assert tick_result(db, env) == (0, 0, 0, 0, "flood_wait", 0)
+    assert tick_result(db, env) == (0, 0, 0, 0, "flood_wait", 0, 0)
     db.refresh(channel)
     assert channel.status == "new"
     assert get_setting(db, FLOOD_KEY) is not None
@@ -597,7 +604,7 @@ def test_long_flood_wait_while_resolving_a_new_channel(db):
 def test_long_flood_wait_while_polling(db):
     env = Env(db, FloodClient([]))
     channel = add_channel(db, status="active", last_msg_id=5)
-    assert tick_result(db, env) == (0, 0, 0, 0, "flood_wait", 0)
+    assert tick_result(db, env) == (0, 0, 0, 0, "flood_wait", 0, 0)
     db.refresh(channel)
     assert channel.last_polled_at is None
     assert get_setting(db, FLOOD_KEY) is not None
@@ -782,6 +789,306 @@ def test_resolve_step_skips_analyze_only_channels(db):
     ch = new_channel(db, analyze_only=True)
     assert asyncio.run(resolve_step(db, collector, ch, NOW)) == "new"
     assert (ch.tg_id, ch.status) == (None, "new")
+
+
+def test_resolve_marks_a_public_channel_for_joining(db):
+    collector = TelegramCollector(FakeClient(messages([1])), pause=0, sleep=_no_sleep)
+    ch = new_channel(db)
+    assert ch.subscription == "none"
+    assert asyncio.run(resolve_step(db, collector, ch, NOW)) == "backfill"
+    assert (ch.subscription, ch.subscription_error) == ("want_join", None)
+
+
+def private_channel(db, status="new", **kw):
+    """A private channel joined by the active account: no username, read by tg_id +
+    access_hash."""
+    account = active_account(db)
+    fields = {
+        "tg_id": 555,
+        "access_hash": 999,
+        "backfill_months": 3,
+        "subscription": "joined",
+        "subscribed_account_id": account.id if account else None,
+    }
+    ch = Channel(username=None, status=status, **(fields | kw))
+    db.add(ch)
+    db.commit()
+    return ch
+
+
+def test_joined_private_channel_is_resolved_and_backfilled_by_ref(db):
+    client = PrivateClient(messages(range(1, 4)))
+    env = Env(db, client)
+    ch = private_channel(db)
+
+    assert tick(db, env) == (1, 1, 0, 0)
+    db.refresh(ch)
+    assert ch.status == "backfill" and ch.error is None
+    assert (ch.tg_id, ch.username, ch.title, ch.description) == (555, None, "Secret", "Hidden")
+    assert (ch.subscription, ch.access_hash) == ("joined", 999)
+    assert ch.backfill_total == 3
+    assert not [c for c in client.calls if c[0] == "get_entity"]
+    assert client.entities and all(e == InputPeerChannel(555, 999) for e in client.entities)
+    urls = db.scalars(select(Post.url).where(Post.channel_id == ch.id).order_by(Post.tg_msg_id))
+    assert list(urls) == [f"https://t.me/c/555/{i}" for i in (1, 2, 3)]
+
+
+def test_private_channel_with_a_username_in_telegram_keeps_username_null(db):
+    chat = NS(id=555, username="leaked", title="Secret", broadcast=True, access_hash=999)
+    env = Env(db, PrivateClient(messages([1]), chat=chat))
+    ch = private_channel(db)
+    tick(db, env)
+    db.refresh(ch)
+    assert (ch.status, ch.username, ch.title) == ("backfill", None, "Secret")
+
+
+def test_joined_private_channel_is_polled_and_rechecked_by_ref(db):
+    client = PrivateClient(recent([1, 2, 3]))
+    env = Env(db, client)
+    ch = private_channel(db, status="active", last_msg_id=2)
+    add_post(db, ch, 1, 1)
+    add_post(db, ch, 2, 2)
+
+    result = tick_result(db, env)
+    assert (result.polled, result.rechecked, result.errors) == (1, 3, 0)
+    assert asked_ids(client) == [[1, 2, 3]]
+    assert not [c for c in client.calls if c[0] == "get_entity"]
+    assert client.entities and all(e == InputPeerChannel(555, 999) for e in client.entities)
+    db.refresh(ch)
+    assert ch.last_msg_id == 3
+    new_post = db.scalars(select(Post).where(Post.channel_id == ch.id, Post.tg_msg_id == 3)).one()
+    assert new_post.url == "https://t.me/c/555/3"
+
+
+def test_quick_fetch_of_a_private_channel_uses_the_ref(db):
+    client = PrivateClient(aged([5, 60]))
+    env = Env(db, client)
+    ch = private_channel(db, analyze_only=True)
+    assert tick(db, env) == (1, 0, 0, 0)
+    db.refresh(ch)
+    assert (ch.status, ch.username, ch.subscription) == ("review", None, "joined")
+    assert ch.quick["counts"]["12"] == 2
+    assert not [c for c in client.calls if c[0] == "get_entity"]
+
+
+@pytest.mark.parametrize("subscription", ["want_join", "pending", "error", "want_leave"])
+def test_private_channel_not_joined_is_not_read(db, subscription):
+    set_setting(db, "subscribe_per_tick", 0)  # the subscription queue is not work either
+    db.commit()
+    client = PrivateClient(messages([1]))
+    env = Env(db, client)
+    ch = private_channel(db, subscription=subscription, tg_id=None, access_hash=None)
+    active = private_channel(db, status="active", subscription=subscription, tg_id=556)
+    assert tick_result(db, env) == (0, 0, 0, 0, "ok", 0, 0)
+    assert env.connects == 0 and client.calls == []
+    db.refresh(ch)
+    db.refresh(active)
+    assert (ch.status, ch.subscription, ch.error) == ("new", subscription, None)
+    assert active.last_polled_at is None and active.last_recheck_at is None
+
+
+def test_private_channel_joined_by_another_account_is_not_read(db):
+    other = add_account(db, title="Old", active=False)
+    set_setting(db, "subscribe_per_tick", 0)
+    db.commit()
+    env = Env(db, PrivateClient(recent([1])))
+    ch = private_channel(db, status="active", subscribed_account_id=other.id)
+    assert tick_result(db, env).polled == 0
+    assert env.connects == 0
+    db.refresh(ch)
+    assert ch.subscription == "want_join" and ch.last_polled_at is None
+
+
+# Subscriptions in the tick.
+
+
+class JoiningClient(PrivateClient):
+    """`PrivateClient` that also answers write requests by class name (`answers`): a result,
+    an exception, or a FloodWait of `flood` seconds for every write."""
+
+    def __init__(self, messages, answers=None, flood=None):
+        super().__init__(messages)
+        self.answers = dict(answers or {})
+        self.write_flood = flood
+        self.writes = []
+
+    async def __call__(self, request):
+        name = type(request).__name__
+        if name not in self.answers and name != "JoinChannelRequest":
+            return await super().__call__(request)
+        self.writes.append(name)
+        if self.write_flood:
+            raise FloodWaitError(request=None, capture=self.write_flood)
+        answer = self.answers.get(name, NS(chats=[self.entity]))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+INVITE = "SecretInviteHash42"
+
+
+def test_account_change_rebinds_subscriptions_to_want_join(db):
+    old = add_account(db, title="Old", active=False)
+    set_setting(db, "subscribe_per_tick", 0)
+    db.commit()
+    env = Env(db, JoiningClient([]))
+    mine = add_channel(
+        db,
+        tg_id=1,
+        username="mine",
+        status="paused",
+        subscription="joined",
+        subscribed_account_id=env.account.id,
+    )
+    theirs = add_channel(
+        db,
+        tg_id=2,
+        username="theirs",
+        status="paused",
+        subscription="joined",
+        subscribed_account_id=old.id,
+    )
+    asked = private_channel(db, tg_id=3, subscription="pending", subscribed_account_id=old.id)
+    gone = add_channel(
+        db,
+        tg_id=4,
+        username="gone",
+        status="archived",
+        subscription="joined",
+        subscribed_account_id=old.id,
+    )
+    in_review = add_channel(
+        db,
+        tg_id=5,
+        username="fresh",
+        status="review",
+        subscription="pending",
+        subscribed_account_id=old.id,
+    )
+
+    assert tick_result(db, env) == (0, 0, 0, 0, "ok", 0, 0)
+    assert env.connects == 0  # no Telegram for the rebinding
+    for ch in (mine, theirs, asked, gone, in_review):
+        db.refresh(ch)
+    assert mine.subscription == "joined"
+    assert (theirs.subscription, asked.subscription) == ("want_join", "want_join")
+    assert (gone.subscription, in_review.subscription) == ("joined", "pending")  # not wanted
+
+
+def test_only_subscription_work_connects_and_joins(db):
+    client = JoiningClient([])
+    env = Env(db, client)
+    ch = add_channel(db, tg_id=777, username="chan", status="paused", subscription="want_join")
+
+    result = tick_result(db, env)
+    assert result == (0, 0, 0, 0, "ok", 0, 1)
+    assert env.connects == 1 and client.writes == ["JoinChannelRequest"]
+    db.refresh(ch)
+    assert (ch.subscription, ch.subscribed_account_id) == ("joined", env.account.id)
+    assert ch.subscription_at == NOW and ch.last_polled_at is None
+
+
+@pytest.mark.parametrize("limit", [{"subscribe_per_tick": 0}, {"subscribe_per_hour": 1}])
+def test_used_up_subscription_limit_is_no_work(db, limit):
+    for key, value in limit.items():
+        set_setting(db, key, value)
+    db.commit()
+    client = JoiningClient([])
+    env = Env(db, client)
+    add_channel(
+        db,
+        tg_id=1,
+        username="done",
+        status="paused",
+        subscription="joined",
+        subscribed_account_id=env.account.id,
+        subscription_at=NOW - timedelta(minutes=10),
+    )
+    ch = add_channel(db, tg_id=2, username="chan", status="paused", subscription="want_join")
+
+    assert tick_result(db, env) == (0, 0, 0, 0, "ok", 0, 0)
+    assert env.connects == 0 and client.writes == []
+    db.refresh(ch)
+    assert ch.subscription == "want_join"
+
+
+def test_private_new_channel_is_joined_and_resolved_in_one_tick(db):
+    invite = ChatInvite(title="Secret", photo=None, participants_count=10, color=0, broadcast=True)
+    client = JoiningClient(
+        messages(range(1, 4)),
+        {"CheckChatInviteRequest": invite, "ImportChatInviteRequest": NS(chats=[SECRET])},
+    )
+    env = Env(db, client)
+    ch = queue_invite_channel(db, INVITE, 3)
+    db.commit()
+
+    result = tick_result(db, env)
+    assert (result.subscribed, result.resolved, result.backfilled, result.errors) == (1, 1, 1, 0)
+    assert client.writes == ["CheckChatInviteRequest", "ImportChatInviteRequest"]
+    db.refresh(ch)
+    assert (ch.subscription, ch.subscribed_account_id) == ("joined", env.account.id)
+    assert (ch.status, ch.tg_id, ch.access_hash, ch.title) == ("backfill", 555, 999, "Secret")
+    assert ch.backfill_done == 3
+
+
+def test_long_flood_wait_while_joining(db):
+    client = JoiningClient([], flood=3600)
+    env = Env(db, client)
+    ch = add_channel(db, tg_id=777, username="chan", status="paused", subscription="want_join")
+
+    assert tick_result(db, env) == (0, 0, 0, 0, "flood_wait", 0, 0)
+    assert client.writes == ["JoinChannelRequest"]
+    assert datetime.fromisoformat(get_setting(db, FLOOD_KEY)) == NOW + timedelta(seconds=3605)
+    db.refresh(ch)
+    assert (ch.subscription, ch.subscription_at) == ("want_join", None)
+
+
+def test_network_error_while_joining_is_rolled_back_and_counted(db):
+    client = JoiningClient([], {"JoinChannelRequest": ConnectionError("down")})
+    env = Env(db, client)
+    ch = add_channel(db, tg_id=777, username="chan", status="paused", subscription="want_join")
+
+    result = tick_result(db, env)
+    assert (result.subscribed, result.errors, result.telegram) == (0, 1, "ok")
+    db.refresh(ch)
+    assert (ch.subscription, ch.subscription_at) == ("want_join", None)
+
+
+@pytest.mark.parametrize("status", ["new", "backfill", "active"])
+def test_lost_access_to_a_private_channel_marks_the_subscription(db, status):
+    client = PrivateClient(recent([1]), error=ChannelPrivateError(request=None))
+    env = Env(db, client)
+    ch = private_channel(db, status=status, last_msg_id=0)
+    add_post(db, ch, 1, 1)
+
+    result = tick_result(db, env)
+    assert (result.errors, result.telegram) == (1, "ok")  # one read, then the channel is skipped
+    db.refresh(ch)
+    assert (ch.subscription, ch.subscription_error) == ("error", SUB_ERR_PRIVATE)
+    assert ch.status == status and ch.last_polled_at is None
+
+    tick_result(db, env)
+    assert env.connects == 1  # not readable any more: no work
+
+
+def test_rejected_private_channel_is_marked_for_leaving(db):
+    group = NS(id=555, username=None, title="Group", broadcast=False, access_hash=999)
+    env = Env(db, PrivateClient([], chat=group))
+    ch = private_channel(db)
+    assert tick(db, env) == (1, 0, 0, 0)
+    db.refresh(ch)
+    assert (ch.status, ch.error) == ("rejected", "Это не канал (чат или пользователь)")
+    assert ch.subscription == "want_leave"
+
+
+def test_rejected_public_channel_drops_a_pending_join(db):
+    client = FailingEntityClient([], {"ghost": ValueError("no such")})
+    env = Env(db, client)
+    ch = new_channel(db, "ghost", subscription="want_join")
+    tick(db, env)
+    db.refresh(ch)
+    assert (ch.status, ch.subscription) == ("rejected", "none")
 
 
 def test_quick_fetch_rejections(db):
@@ -987,7 +1294,7 @@ def test_archived_channels_are_not_resolved_backfilled_polled_or_rechecked(db, a
 
     result = tick_result(db, env, force_poll=True)
 
-    assert result == (0, 0, 0, 0, "ok", 0)
+    assert result == (0, 0, 0, 0, "ok", 0, 0)
     assert env.connects == 0 and client.calls == []
     for channel in (unresolved, unfinished, stale):
         db.refresh(channel)
@@ -1048,7 +1355,7 @@ def test_long_flood_wait_while_rechecking(db):
     env = Env(db, FloodClient([]))
     channel = active_channel(db)
     post = add_post(db, channel, 1, 1)
-    assert tick_result(db, env) == (0, 0, 0, 0, "flood_wait", 0)
+    assert tick_result(db, env) == (0, 0, 0, 0, "flood_wait", 0, 0)
     db.refresh(channel)
     db.refresh(post)
     assert channel.status == "active" and channel.last_recheck_at is None

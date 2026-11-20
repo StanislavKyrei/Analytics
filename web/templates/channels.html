@@ -9,7 +9,7 @@
     <div class="card-body">
       <form method="post" action="/channels" class="stack">
         <label>@username или ссылка
-          <input type="text" name="username" value="{{ form.username }}" placeholder="@channel" required>
+          <input type="text" name="username" value="{{ form.username }}" placeholder="@channel или t.me/+…" required>
         </label>
         <label>За какой период загрузить историю
           <select name="months">
@@ -65,7 +65,7 @@
 <table>
   <thead>
     <tr>
-      <th>Название</th><th>Роль</th><th>Статус</th>
+      <th>Название</th><th>Роль</th><th>Статус</th><th>Подписка</th>
       <th class="num">Постов</th><th class="num">Разбор</th><th class="num">Расход</th><th>Последний опрос</th><th></th>
     </tr>
   </thead>

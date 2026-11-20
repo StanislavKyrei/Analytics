@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from core.db.models import (
     CHANNEL_STATUSES,
+    CHANNEL_SUBSCRIPTIONS,
     DRAFT_STATUSES,
     METRIC_RUN_STATUSES,
     METRIC_STATUSES,
@@ -53,10 +54,13 @@ from web.templating import (
     MENU,
     MENU_GROUPS,
     STATUS_TONES,
+    SUBSCRIPTION_LABELS,
+    SUBSCRIPTION_TONES,
     budget_banner,
     budget_meter,
     nav_counts,
     status_tone,
+    subscription_tone,
     templates,
 )
 
@@ -118,6 +122,14 @@ def test_unknown_status_is_muted():
 
 def test_status_tone_is_a_template_global():
     assert templates.env.globals["status_tone"] is status_tone
+
+
+def test_every_subscription_state_has_a_tone_and_label():
+    assert set(SUBSCRIPTION_TONES) == set(CHANNEL_SUBSCRIPTIONS) == set(SUBSCRIPTION_LABELS)
+    assert set(SUBSCRIPTION_TONES.values()) <= TONES
+    assert subscription_tone("error") == "fail" and subscription_tone("joined") == "ok"
+    assert subscription_tone("no-such-state") == "muted"
+    assert templates.env.globals["subscription_tone"] is subscription_tone
 
 
 @pytest.mark.parametrize("path", [path for path, _ in MENU])

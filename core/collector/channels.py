@@ -3,6 +3,7 @@
 `queue_channel` only creates a `channels` row with status 'new' (no Telegram); the worker
 resolves it and loads the history. Shared by the CLI and the admin form.
 Admin status transitions (review decision, pause/resume, archive) only `flush`; the route commits.
+They also set the desired subscription (`core/collector/subscriptions.py`); pause/resume don't.
 
 This module must not import `core.collector.telegram` (the web process does not need Telethon
 to queue a channel).
@@ -17,6 +18,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from core.collector.subscriptions import mark_join, mark_leave, wants_subscription
 from core.db.models import Channel
 from core.db.settings import get_setting
 
@@ -129,6 +131,8 @@ def approve_review(
     channel.analyze_only = False
     channel.status = "backfill"
     channel.error = None
+    if channel.username is not None:  # a private one already asked to join when added
+        mark_join(channel)
     session.flush()
     return channel
 
@@ -142,7 +146,7 @@ def reject_review(session: Session, channel: Channel) -> Channel:
         raise ValueError("Канал не ожидает решения после быстрого анализа.")
     channel.status = "rejected"
     channel.error = "Отклонён после быстрого анализа"
-    session.flush()
+    mark_leave(session, channel)
     return channel
 
 
@@ -189,7 +193,7 @@ def archive_channel(session: Session, channel: Channel) -> Channel:
             "В архив можно убрать только канал на проверке, в загрузке, в работе или на паузе."
         )
     channel.status = "archived"
-    session.flush()
+    mark_leave(session, channel)
     return channel
 
 
@@ -202,6 +206,8 @@ def unarchive_channel(session: Session, channel: Channel) -> Channel:
     if channel.status != "archived":
         raise ValueError("Канал не в архиве.")
     channel.status = "review" if channel.analyze_only else "paused"
+    if wants_subscription(channel):
+        mark_join(channel)
     session.flush()
     return channel
 

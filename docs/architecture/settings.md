@@ -26,6 +26,8 @@ The default lives in the reader's code: a key may be missing. Initial values com
 | `recheck_window_days` | re-check depth: posts not older than this many days | 3 (`DEFAULT_RECHECK_WINDOW_DAYS`; also for a non-number or ≤ 0) |
 | `request_pause_seconds` | pause between Telegram requests | 1.0 (`DEFAULT_REQUEST_PAUSE_SECONDS`; also for a non-number or < 0) |
 | `telegram_flood_until` | no Telegram requests until this time after a long FloodWait (ISO UTC) | no key (`None`); not a string or not a date — ignored |
+| `subscribe_per_tick` | channel subscription operations (join, leave, join-request check) per worker tick | 1 (`DEFAULT_SUBSCRIBE_PER_TICK`; also for a non-integer or < 0; 0 stops them) |
+| `subscribe_per_hour` | channels with a subscription call (`channels.subscription_at`) in the last hour, at most | 20 (`DEFAULT_SUBSCRIBE_PER_HOUR`; same) |
 | `worker_status` | state after a tick; fields: `docs/architecture/system-state.md` | none (`None`) |
 | `digest_attempts` | build attempts of the current digest slot (`DIGEST_ATTEMPTS_KEY`) | none (`None`) |
 | `env_import` | mark of the one-time import of Telegram variables from `.env`: `{"done_at": ISO, "imported": [labels without values]}` | none (`None`) |
@@ -54,6 +56,7 @@ Writes `save_*` are `/settings` sections in `web/routes/settings.py` (Admin page
 | `poll_interval_hours`, `recheck_interval_hours`, `recheck_window_days` | `poll_interval`, `recheck_interval`, `recheck_window` (`core/collector/worker_tasks.py`) | — |
 | `request_pause_seconds` | `request_pause` (`core/collector/channels.py`) | — |
 | `telegram_flood_until` | `flood_until` (`core/collector/worker_tasks.py`, `FLOOD_UNTIL_KEY`) | `run_tick` (same file): `now + seconds + 5 s` |
+| `subscribe_per_tick`, `subscribe_per_hour` | `subscription_limits` for `due_subscription_ids` (`core/collector/subscriptions.py`, `SUBSCRIBE_PER_TICK_KEY`, `SUBSCRIBE_PER_HOUR_KEY`) | — |
 | `worker_status` | `build_status` (keeps the previous `last_error`), `system_state` (`web/routes/settings.py`), `worker_banner` (`web/templating.py`) | `write_status` (`core/worker_status.py`, `SETTING_KEY`) from `record_status` (`worker/main.py`) |
 | `digest_attempts` | `_slot_attempts` (`core/digest/schedule.py`) | `digest_step` writes and resets it; `docs/architecture/digests.md` |
 | `env_import` | `import_from_env` (`core/env_import.py`, at worker start), `web/routes/dev.py` | `import_from_env`; `docs/architecture/telegram.md` |

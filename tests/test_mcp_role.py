@@ -108,6 +108,10 @@ def test_reader_tables_list():
     )
 
 
+def test_channel_invites_not_readable_by_mcp():
+    assert "channel_invites" not in db_role.READER_TABLES
+
+
 def test_only_listed_tables_are_readable(reader_role):
     closed = ("tg_accounts", "tg_bots", "settings", "llm_usage", "prompts", "tg_targets")
     with temp_database() as url:
@@ -149,7 +153,8 @@ def test_real_schema_reader_sees_only_listed_tables(reader_role):
                     "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
                 ).fetchall()
             ]
-        for must_be_closed in ("tg_accounts", "tg_bots", "settings", "llm_usage", "prompts"):
+        closed = ("tg_accounts", "tg_bots", "settings", "llm_usage", "prompts", "channel_invites")
+        for must_be_closed in closed:
             assert must_be_closed in tables
 
         with psycopg.connect(_dsn(url, username=reader_role, password="pw-one")) as reader:

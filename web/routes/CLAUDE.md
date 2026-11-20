@@ -5,7 +5,7 @@
 - Paid action: `estimate_cost` (`core/llm_gateway/stats.py`) in the page context, a `.paid` button with the price and `hx-confirm`. `BudgetExceeded`, `PeakHoursDeferred`, `LLMError` → `session.rollback()` and 400 with the text (`docs/architecture/llm-gateway.md`).
 - Trial run with a model: `model_choices(session, purpose)` in the context (`<select name="model_id">`), `model_id: int | None = Form(None)`, `trial_llm` in the route, `Модель: label (model_name)` and the price in the result. The estimate is for the routed model, not redone on select change.
 - HTMX (`HX-Request`): a `_*.html` partial, success → `HX-Redirect`; a plain form → `RedirectResponse(303)` or the full page. `base.html` swaps only 2xx/3xx and 400. Form error → `rollback`, 400 (`p.status.fail`); unknown id in the path → 404.
-- Channel transitions (`/channels/{id}/pause|resume|archive|unarchive`, `_transition`): core function, HTMX → the row `_channel_row.html` (data `_list_item`), a form → 303 `_safe_next`; invalid → `rollback`, 400 row / list page.
+- Channel transitions (`/channels/{id}/pause|resume|archive|unarchive|subscription/retry`, `_transition`): core function, HTMX → row `_channel_row.html` (`_list_item`), form → 303 `_safe_next`; invalid → `rollback`, 400 row / list page.
 - Lists, pages and partials alike: `page: Annotated[int, Query(ge=1, le=10_000)]` (`page=0`, `10**20` → 422, not 500); 50 rows (`PAGE_SIZE`, `DEFAULT_PAGE_SIZE` in `core/forecasts.py`).
 - Mutating requests pass the `Origin`/`Host` check (`docs/architecture/admin-security.md`); a secret never goes to a template.
 

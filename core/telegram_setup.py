@@ -15,7 +15,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from core.bot import BotError, send_message
-from core.db.models import TG_TARGET_KINDS, TgAccount, TgBot, TgTarget
+from core.db.models import TG_TARGET_KINDS, ChannelInvite, TgAccount, TgBot, TgTarget
 from core.db.settings import get_setting, set_setting
 from core.secrets_box import SecretUnreadable, decrypt, encrypt
 
@@ -409,7 +409,8 @@ def send_via_target(
 
 
 def known_secrets(session: Session) -> list[str]:
-    """All readable secret values (api_hash, sessions, login states, tokens) for `redact`.
+    """All readable secret values (api_hash, sessions, login states, tokens, channel invites)
+    for `redact`.
 
     Unreadable ones are skipped. The login state JSON is added both whole and by its parts.
     """
@@ -440,4 +441,6 @@ def known_secrets(session: Session) -> list[str]:
         add(row.login_state_enc, state=True)
     for (token_enc,) in session.execute(select(TgBot.token_enc)):
         add(token_enc)
+    for (invite_enc,) in session.execute(select(ChannelInvite.invite_enc)):
+        add(invite_enc)
     return list(dict.fromkeys(values))

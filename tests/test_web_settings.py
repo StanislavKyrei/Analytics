@@ -685,6 +685,7 @@ def test_hints_point_to_dev_section(client: TestClient, db: Session):
         "Срочные уведомления",
         "Уведомление о сводке",
         "Канал публикации",
+        "Ошибки подписки на каналы",
     }
     assert hints["LLM"] is None
     for label in ("Telegram", "Бот", "Срочные уведомления", "Уведомление о сводке"):
@@ -872,6 +873,38 @@ def test_old_status_without_expired_field_has_no_expired_row(client: TestClient,
     put_status(db, status_dict(datetime.now(UTC)))
     assert expired_row(db) is None
     assert "Посты без сводки за 7 дней" not in client.get("/settings").text
+
+
+def subscription_row(db: Session) -> dict | None:
+    rows = {r["label"]: r for r in build_context(db)["system"]["rows"]}
+    return rows.get("Ошибки подписки на каналы")
+
+
+def test_system_block_subscription_errors_none_is_ok(client: TestClient, db: Session):
+    put_status(db, status_dict(datetime.now(UTC)))
+    db.add(Channel(username="fine", status="active", subscription="joined"))
+    db.commit()
+    row = subscription_row(db)
+    assert row["value"] == "0" and row["tone"] is None and row["ok"] is True
+
+
+def test_system_block_counts_subscription_errors_live(client: TestClient, db: Session):
+    # the status has no such field: the row is a live query and appears for an old status too
+    put_status(db, status_dict(datetime.now(UTC)))
+    db.add_all(
+        [
+            Channel(username="a", status="active", subscription="error", subscription_error="x"),
+            Channel(username=None, status="new", subscription="error", subscription_error="y"),
+            Channel(username="b", status="active", subscription="joined"),
+        ]
+    )
+    db.commit()
+    row = subscription_row(db)
+    assert row["value"].startswith("2 ") and "«Каналы» (/channels)" in row["value"]
+    assert row["tone"] == "warn" and row["ok"] is False
+    text = client.get("/settings").text
+    assert "Ошибки подписки на каналы" in text and "внимание" in text
+    assert "(/channels)" in text
 
 
 # --- topics ---

@@ -1,10 +1,12 @@
 from contextlib import nullcontext
 
 import pytest
+from sqlalchemy import select
 
 from core import secrets_rekey
+from core.collector.subscriptions import queue_invite_channel
 from core.config import Settings
-from core.db.models import TgAccount, TgBot
+from core.db.models import ChannelInvite, TgAccount, TgBot
 from core.secrets_box import SecretUnreadable, decrypt, encrypt, rekey_value
 from core.secrets_rekey import RekeyError, main, rekey_all
 
@@ -14,7 +16,8 @@ API_HASH = "fake-api-hash-123"
 SESSION = "fake-session-string-456"
 LOGIN_STATE = '{"session": "fake-login-state-789"}'
 BOT_TOKEN = "123456:fake-bot-token-abc"
-SECRET_VALUES = (API_HASH, SESSION, LOGIN_STATE, BOT_TOKEN, NEW_KEY, OLD_PASSWORD)
+INVITE = "FakeInviteHash_42"
+SECRET_VALUES = (API_HASH, SESSION, LOGIN_STATE, BOT_TOKEN, INVITE, NEW_KEY, OLD_PASSWORD)
 
 
 def _settings(**overrides) -> Settings:
@@ -72,6 +75,27 @@ def test_rekey_all_makes_secrets_readable_by_new_key(db):
     assert decrypt(account.session_enc, NEW) == SESSION
     assert decrypt(account.login_state_enc, NEW) == LOGIN_STATE
     assert decrypt(bot.token_enc, NEW) == BOT_TOKEN
+
+
+def test_rekey_all_covers_channel_invites(db):
+    channel = queue_invite_channel(db, INVITE, 1)
+    invite = db.scalar(select(ChannelInvite).where(ChannelInvite.channel_id == channel.id))
+    invite.invite_enc = encrypt(INVITE, OLD)
+    db.flush()
+    assert rekey_all(db, NEW) == {"rekeyed": 1, "already": 0, "empty": 0}
+    assert decrypt(invite.invite_enc, NEW) == INVITE
+
+
+def test_rekey_all_unreadable_invite_names_table(db):
+    channel = queue_invite_channel(db, INVITE, 1)
+    invite = db.scalar(select(ChannelInvite).where(ChannelInvite.channel_id == channel.id))
+    invite.invite_enc = encrypt(INVITE, _settings(postgres_password="some-other-password"))
+    db.flush()
+    with pytest.raises(RekeyError) as exc_info:
+        rekey_all(db, NEW)
+    assert exc_info.value.table == "channel_invites"
+    assert exc_info.value.row_id == invite.id
+    assert INVITE not in str(exc_info.value)
 
 
 def test_rekey_all_counts_empty_values(db):

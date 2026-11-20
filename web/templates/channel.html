@@ -21,6 +21,15 @@
         <dl class="info">
           <dt>Username</dt>
           <dd>{% if ch.username %}<a href="https://t.me/{{ ch.username }}">@{{ ch.username }}</a>{% else %}—{% endif %}</dd>
+          <dt>Подписка</dt>
+          <dd>{{ ui.badge(subscription_label(ch.subscription, ch.subscription_error), subscription_tone(ch.subscription)) }}{% if invite %}<br><span class="meta">ссылка: {{ invite }}</span>{% endif %}
+            {%- if ch.subscription == "error" %}
+            <form method="post" action="/channels/{{ ch.id }}/subscription/retry" class="inline">
+              <input type="hidden" name="next" value="/channels/{{ ch.id }}">
+              {%- if ch.username is none %}<input type="password" name="invite" placeholder="новая ссылка t.me/+…" autocomplete="off" aria-label="Новая инвайт-ссылка (необязательно)">{% endif %}
+              <button type="submit" class="ghost">Повторить</button>
+            </form>
+            {%- endif %}</dd>
           <dt>Описание</dt><dd class="text">{{ ch.description or "—" }}</dd>
           <dt>Последний опрос</dt><dd>{{ ch.last_polled_at|local_dt }}</dd>
           <dt>Прогресс</dt><dd>{% include "_progress.html" %}</dd>

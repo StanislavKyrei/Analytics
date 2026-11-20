@@ -5,6 +5,7 @@ from sqlalchemy import select, text
 
 from core import secrets_box
 from core.bot import BotError
+from core.collector.subscriptions import queue_invite_channel
 from core.config import Settings
 from core.db.models import TgAccount, TgBot, TgTarget
 from core.secrets_box import SecretUnreadable, decrypt, encrypt
@@ -444,9 +445,11 @@ def test_known_secrets(db, monkeypatch):
     account = _account(db, authorized=True)
     account.login_state_enc = encrypt('{"session": "login-sess", "phone_code_hash": "hash-code"}')
     _bot(db)
+    queue_invite_channel(db, "InviteHash_secret1", 1)
     db.flush()
     values = known_secrets(db)
-    for secret in ("hash-secret-1", "session-string-1", "111:bot-token", "login-sess", "hash-code"):
+    secrets = ("hash-secret-1", "session-string-1", "111:bot-token", "login-sess", "hash-code")
+    for secret in (*secrets, "InviteHash_secret1"):
         assert secret in values
     assert len(values) == len(set(values))
 
@@ -454,6 +457,7 @@ def test_known_secrets(db, monkeypatch):
 def test_known_secrets_skips_unreadable(db, monkeypatch):
     _account(db, authorized=True)
     _bot(db)
+    queue_invite_channel(db, "InviteHash_secret1", 1)
     other = Settings(
         database_url="postgresql+psycopg://u:p@h:5432/d", postgres_password=None, secrets_key="x"
     )

@@ -43,13 +43,24 @@ Everything about Telegram lives in the database (`core/telegram_setup.py` — no
 ## Collector client (`core/collector/telegram.py`)
 - The only file with `import telethon` (`telethon>=1.42,<1.43` in `pyproject.toml`; the client API breaks between versions, a version change is a separate task).
 - `TelegramCollector` (`get_channel_info`, `count_since`, `fetch_sample`, `iter_history`, `iter_new`, `fetch_by_ids`, `whoami`) returns plain `dict`s, not Telethon objects. The client and `sleep` are injected (that's how tests work).
+- Channel reads take `str | ChannelRef` (`ChannelKey`; `ChannelRef` from `core/collector/subscriptions.py`): a string or a ref with `username` → `get_entity` (one request).
+- A ref without `username` → `InputPeerChannel(tg_id, access_hash)` without a request (no `access_hash` → `TypeError`). Entities are cached per collector by username or `tg_id`.
+- `get_channel_info` → `tg_id`, `access_hash`, `username` (`None` for a private one), `title`, `description`, `total_messages`; by id the title and `broadcast` come from `GetFullChannelRequest` `chats`.
+- `ChannelPrivateError` on any channel read → `ChannelAccessLost` (fixed text, no Telethon message, not a `ValueError`); `whoami` is not mapped.
 - `make_client(api_id, api_hash, session_string="")` builds a string-session client without connecting; no file clients or console login in this file. `session_from_file` turns a file session into a string without connecting; `describe_me` → `Имя Фамилия (@username)` form.
-- Read-only: the collector account sends nothing, joins nothing, replies to nothing; no write methods may be added. The only exception is login (`send_code`, `sign_in_code`, `sign_in_password` and their `get_me`): they bypass `_request` and read no channels. `whoami` is a read through `_request`.
-- Every read goes through `TelegramCollector._request`: pause `request_pause_seconds` (via `request_pause`; in `run_tick` — `lambda: request_pause(session)`) before each request except the first of the collector session.
+- The collector account sends nothing, replies to nothing, writes to no chat. Login (`send_code`, `sign_in_code`, `sign_in_password` and their `get_me`) bypasses `_request` and reads no channels. `whoami` is a read through `_request`.
+- Exactly four write calls (root Hard rules 5), all through `_write` → `_request` (same pause and FloodWait as reads); no other write method may be added:
+  `join_public(username)` (`JoinChannelRequest`), `check_invite(hash)` (`CheckChatInviteRequest`), `join_invite(hash)` (`ImportChatInviteRequest`), `leave(ref)` (`LeaveChannelRequest`).
+- Each returns `{tg_id, access_hash, title, broadcast, member}`; unknown fields are `None`. `member` False after a join = a join request was sent (`InviteRequestSentError`, not an error); a join request by invite returns all fields `None`.
+- `check_invite`: `ChatInviteAlready` → `member` True with the chat; `ChatInvite` → `member` False, `tg_id`/`access_hash` `None`, `title`, `broadcast` (False = chat or group); `ChatInvitePeek` → `member` False with the chat.
+- `join_invite`: `UserAlreadyParticipantError` → the `check_invite` result. `leave`: `UserNotParticipantError` or `ChannelPrivateError` (on lookup too) → success, `member` False.
+- Errors → `SubscriptionFailed` (`core/collector/subscriptions.py`): `InviteHashExpired`/`Invalid`/`Empty` → `invite`, `ChannelsTooMuch` → `too_many`, `ChannelPrivate` → `private`, other Telethon errors → `other` + class name.
+- A failed username lookup → `SubscriptionFailed` too. `FloodWaitError`, `FloodWaitTooLong`, network errors pass through. The invite hash never gets into logs, exceptions or results.
+- Every read and write goes through `TelegramCollector._request`: pause `request_pause_seconds` (via `request_pause`; in `run_tick` — `lambda: request_pause(session)`) before each request except the first of the collector session.
 - `FloodWaitError` up to `FLOOD_WAIT_INLINE_MAX` (30 s): sleep `seconds + FLOOD_WAIT_EXTRA_SECONDS`, retry up to `MAX_FLOOD_RETRIES` (2), then re-raise. Longer: `FloodWaitTooLong(seconds)` at once, no sleep, no retry.
 - Root Hard rules 5 ("wait the given time") is met either by a sleep inside the tick or by pausing all Telegram requests until `settings.telegram_flood_until`; bypassing `_request` breaks it.
 - `normalize_message` also gives `edit_date`, `reply_to_msg_id`, `grouped_id`, `media_kind` (`photo`, `video`, `document`, `audio`, `voice`, `poll`, `webpage`, `other`; no media — `None`) and `reactions` (sum of `count`; none — `None`).
-- `fetch_by_ids(username, ids)` (re-check): `{id: dict | None}`, `None` — message missing, empty or service. Ids in chunks of `RECHECK_CHUNK` (100), one `_request` per chunk; empty list — no requests; duplicate ids collapse.
+- `fetch_by_ids(ref, ids)` (re-check): `{id: dict | None}`, `None` — message missing, empty or service. Ids in chunks of `RECHECK_CHUNK` (100), one `_request` per chunk; empty list — no requests; duplicate ids collapse.
 - `iter_history` counts `limit` in raw messages and skips service ones: a short batch doesn't mean the history ended. `iter_new` yields oldest to newest.
 - `count_since` is an approximation (`total - older_total` from `limit=0`, two requests); `fetch_sample` scans up to `SAMPLE_SCAN` messages. Both feed only the quick analysis and create no posts.
 
@@ -64,12 +75,20 @@ Tick order and limits: `docs/architecture/worker-tick.md`; channel statuses and 
 - `tg_accounts.last_error` holds only fixed Russian texts (`ERROR_NOT_AUTHORIZED`, `ERROR_SECRET_UNREADABLE`), never exception text.
 - An account in `error` stays active: the collector doesn't connect and the `telegram` event holds until a person activates another account or disables this one.
 - Per-channel steps: `resolve_step` (`new` → `backfill`), `quick_fetch_step` (`new` → `review`, writes `channels.quick` read by `core/profile/quick.py`), `_reject` in `_fetch_info` (`new` → `rejected`), `backfill_step` (`backfill` → `active`), `poll_step`, `recheck_step`.
+- Steps address a channel by `_ref(channel)` → `ChannelRef(username, tg_id, access_hash)`: public by username, private (no username) by `tg_id` + `access_hash`.
+- A private row without `tg_id`/`access_hash` → `ValueError` (a guard: such rows are not read). `_fetch_info` of a private channel refreshes `title`/`description`, never `username`.
+- `resolve_step` of a public channel → `mark_join` (`want_join`); `_reject` → `mark_leave` (`core/collector/subscriptions.py`).
+- Subscriptions in `run_tick` (order: `docs/architecture/worker-tick.md`): after the account checks `_rebind_subscriptions` (no Telegram) moves `joined`/`pending` rows of another account that still need the subscription to `want_join`.
+- Then, before any read, `subscription_step` per channel of `due_subscription_ids`, commit per channel.
+- A failed subscription operation (network) → rollback, `errors`, log with the class name only (no traceback: the invite must not leak); `FloodWaitTooLong` → as in the other loops. `TickResult.subscribed` = operations done.
+- Reads: a private channel only when `subscription = 'joined'` and `subscribed_account_id` = the active account (`_readable`, `_readable_clause`); the read lists are taken after the subscription loop.
+- `ChannelAccessLost` in any read step → rollback, `subscription = error`, `subscription_error = SUB_ERR_PRIVATE`, commit (`_access_lost`), counted in `errors`; the tick goes on.
 - `approve_review` / `reject_review` are in `core/collector/channels.py`. Pause and resume are done by the admin, not this folder.
 - `backfill_step` moves `backfill_offset_id` and ends only on an empty batch or when the oldest message is older than `backfill_since` (older posts aren't saved); a finished channel gets `last_recheck_at = now`.
 - `backfill_step` switches to `active` by a conditional `UPDATE … WHERE status = 'backfill'` with `refresh`: an admin pause mid-batch isn't overwritten, batch cursors are kept.
 - `poll_step` moves `last_msg_id` after saving. Both cursors let collection resume after a failure.
 - A network error or short FloodWait in a step doesn't change status: `run_tick` rolls the channel back, counts `errors`, other channels go on, retry next tick.
-- `FloodWaitTooLong` (re-raised in the four channel loops and in `_record_connection`, not a channel error) aborts the tick's collection: rollback, `settings.telegram_flood_until = now + seconds + 5 s` (`FLOOD_UNTIL_MARGIN_SECONDS`), `TickResult.telegram = "flood_wait"`.
+- `FloodWaitTooLong` (re-raised in the five channel loops (subscriptions included) and in `_record_connection`, not a channel error) aborts the tick's collection: rollback, `settings.telegram_flood_until = now + seconds + 5 s` (`FLOOD_UNTIL_MARGIN_SECONDS`), `TickResult.telegram = "flood_wait"`.
 - LLM steps, digest and notifications don't depend on Telegram flood waits.
 - Re-check: `recheck_step(session, collector, channel, now) -> int`. Posts of the channel with `date >= now - recheck_window(session)` (`recheck_window_days`, 3) and `deleted_at IS NULL` go to `fetch_by_ids`.
 - Found → `views`, `forwards`, `reactions` and text via `apply_text_change`; missing (`None`) → `deleted_at = now` (the row stays and is not asked again). Sets `channel.last_recheck_at = now`; returns the number of posts asked (`TickResult.rechecked`).
@@ -83,7 +102,8 @@ Tick order and limits: `docs/architecture/worker-tick.md`; channel statuses and 
 - Before the upsert the batch's existing posts are read; each with a different `text_hash` goes through `apply_text_change` (version, `text_changed_at`); repeating the same text adds no versions. `error` is not reset; `skipped` with new text → `new`.
 - `apply_text_change(session, post, new_text, edit_date, now) -> bool` (shared with re-check): another `text_hash` → `PostVersion` with the old text and `edit_date`, new text, `text_changed_at`.
 - `done` with similarity below `TEXT_CHANGE_THRESHOLD` (95, `fuzz.ratio` on normalized texts) → `new` and re-extracted (the old extraction stays in `extractions`); a small edit stays `done`. Case, quotes and spaces don't count as an edit.
-- `text_hash(text)` — sha256 of `normalize(text)` (`core/extraction/quotes.py`); empty after normalization → `None`. `post_url` builds the post link.
+- `text_hash(text)` — sha256 of `normalize(text)` (`core/extraction/quotes.py`); empty after normalization → `None`.
+- `post_url(username, tg_msg_id, tg_id=None)`: public `https://t.me/<username>/<id>`, private `https://t.me/c/<tg_id>/<id>` (members only), neither → `None`; `save_posts` passes `channel.tg_id`.
 - After the upsert, inserted and text-changed posts go to `link_origins` (the returned count of new rows doesn't change).
 
 ## Origins (`core/collector/origins.py`)

@@ -7,12 +7,14 @@ caller commits. The invite hash is a secret: stored encrypted in `channel_invite
 """
 
 import re
-from typing import NamedTuple
+from datetime import datetime, timedelta
+from typing import Any, NamedTuple, Protocol
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from core.db.models import Channel, ChannelInvite
+from core.db.settings import get_setting
 from core.secrets_box import SecretUnreadable, decrypt, encrypt
 
 # Rows in these states hold (or are about to hold) the account's membership.
@@ -26,6 +28,16 @@ SUB_ERR_TOO_MANY = "У аккаунта слишком много каналов
 SUB_ERR_PRIVATE = "Канал закрыт для аккаунта (удалили или заблокировали)"
 SUB_ERR_NO_INVITE = "Ссылка не читается — вставьте её заново"
 SUB_ERR_OTHER = "Не удалось подписаться: {}"
+REJECT_NOT_A_CHANNEL = "Это не канал (чат или группа)"
+REJECT_DUPLICATE = "Уже добавлен как {}"
+
+# Limits of the worker's subscription calls (`settings` keys; defaults when missing or bad).
+SUBSCRIBE_PER_TICK_KEY = "subscribe_per_tick"
+SUBSCRIBE_PER_HOUR_KEY = "subscribe_per_hour"
+DEFAULT_SUBSCRIBE_PER_TICK = 1
+DEFAULT_SUBSCRIBE_PER_HOUR = 20
+# A 'pending' join request is re-checked this often.
+PENDING_CHECK_INTERVAL = timedelta(hours=1)
 
 FAILURE_TEXTS = {"invite": SUB_ERR_INVITE, "too_many": SUB_ERR_TOO_MANY, "private": SUB_ERR_PRIVATE}
 FAILURE_CODES = (*FAILURE_TEXTS, "other")
@@ -149,6 +161,22 @@ def _set_none(channel: Channel) -> None:
     channel.subscribed_account_id = None
 
 
+def _held_elsewhere(session: Session, channel: Channel) -> bool:
+    """Another row with the same `tg_id` holds the subscription (joined/pending/want_join)."""
+    if channel.tg_id is None:
+        return False
+    other = session.scalar(
+        select(Channel.id)
+        .where(
+            Channel.tg_id == channel.tg_id,
+            Channel.id != channel.id,
+            Channel.subscription.in_(HOLDING_SUBSCRIPTION),
+        )
+        .limit(1)
+    )
+    return other is not None
+
+
 def mark_leave(session: Session, channel: Channel) -> None:
     """Ask the worker to leave: 'joined'/'pending' -> 'want_leave'; 'want_join'/'error' -> 'none'.
 
@@ -158,16 +186,7 @@ def mark_leave(session: Session, channel: Channel) -> None:
     if channel.subscription in ("want_join", "error"):
         _set_none(channel)
     elif channel.subscription in ("joined", "pending"):
-        shared = channel.tg_id is not None and session.scalar(
-            select(Channel.id)
-            .where(
-                Channel.tg_id == channel.tg_id,
-                Channel.id != channel.id,
-                Channel.subscription.in_(HOLDING_SUBSCRIPTION),
-            )
-            .limit(1)
-        )
-        if shared:
+        if _held_elsewhere(session, channel):
             _set_none(channel)
         else:
             channel.subscription = "want_leave"
@@ -226,3 +245,183 @@ def queue_invite_channel(
     session.flush()
     save_invite(session, channel, invite_hash)
     return channel
+
+
+# --- worker: one subscription operation per channel ----------------------------------------
+
+
+class SubscriptionCollector(Protocol):
+    """The four write calls of `TelegramCollector` (`core/collector/telegram.py`)."""
+
+    async def join_public(self, username: str) -> dict[str, Any]: ...
+    async def check_invite(self, invite_hash: str) -> dict[str, Any]: ...
+    async def join_invite(self, invite_hash: str) -> dict[str, Any]: ...
+    async def leave(self, ref: ChannelRef) -> dict[str, Any]: ...
+
+
+def _limit_value(session: Session, key: str, default: int) -> int:
+    value: Any = get_setting(session, key, default)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return default
+    return value
+
+
+def subscription_limits(session: Session) -> tuple[int, int]:
+    """`(per_tick, per_hour)`: `subscribe_per_tick` (1) and `subscribe_per_hour` (20).
+
+    A missing key, a non-integer or a negative value -> the default; 0 stops subscriptions.
+    """
+    return (
+        _limit_value(session, SUBSCRIBE_PER_TICK_KEY, DEFAULT_SUBSCRIBE_PER_TICK),
+        _limit_value(session, SUBSCRIBE_PER_HOUR_KEY, DEFAULT_SUBSCRIBE_PER_HOUR),
+    )
+
+
+def due_subscription_ids(session: Session, now: datetime) -> list[int]:
+    """Channel ids for this tick's `subscription_step`, in order: 'want_leave', then
+    'want_join', then 'pending' not checked for PENDING_CHECK_INTERVAL (each by id).
+
+    At most `per_tick` ids and no more than the hourly room: `per_hour` minus the channels
+    with `subscription_at` in the last hour (approximate: the latest call per channel).
+    Empty when a limit is used up.
+    """
+    per_tick, per_hour = subscription_limits(session)
+    used = session.scalar(
+        select(func.count(Channel.id)).where(Channel.subscription_at >= now - timedelta(hours=1))
+    )
+    room = min(per_tick, per_hour - (used or 0))
+    ids: list[int] = []
+    pending_due = Channel.subscription_at.is_(None) | (
+        Channel.subscription_at <= now - PENDING_CHECK_INTERVAL
+    )
+    for condition in (
+        Channel.subscription == "want_leave",
+        Channel.subscription == "want_join",
+        (Channel.subscription == "pending") & pending_due,
+    ):
+        left = room - len(ids)
+        if left <= 0:
+            break
+        ids += session.scalars(select(Channel.id).where(condition).order_by(Channel.id).limit(left))
+    return ids
+
+
+def _reject(session: Session, channel: Channel, reason: str) -> None:
+    """-> 'rejected' with a Russian `error`, the subscription dropped (as `_reject` in
+    `worker_tasks.py`, which is not imported: it imports this module)."""
+    channel.status = "rejected"
+    channel.error = reason
+    mark_leave(session, channel)
+
+
+def _apply_membership(
+    session: Session, channel: Channel, info: dict[str, Any], account_id: int
+) -> None:
+    """A join/check result: `member` -> 'joined', else 'pending'; `subscribed_account_id`,
+    `tg_id`/`access_hash` when known. The `tg_id` of another live row -> this row is
+    'rejected' (`REJECT_DUPLICATE`); the account leaves only if no other row holds it."""
+    tg_id = info.get("tg_id")
+    other = None
+    if tg_id is not None:
+        other = session.scalar(
+            select(Channel).where(
+                Channel.tg_id == tg_id, Channel.id != channel.id, Channel.status != "rejected"
+            )
+        )
+    if other is not None:
+        # In the same UPDATE as the tg_id: the row leaves the live tg_id index first.
+        channel.status = "rejected"
+    if tg_id is not None:
+        channel.tg_id = tg_id
+    if info.get("access_hash") is not None:
+        channel.access_hash = info["access_hash"]
+    channel.subscription = "joined" if info.get("member") else "pending"
+    channel.subscription_error = None
+    channel.subscribed_account_id = account_id
+    if other is not None:
+        label = f"@{other.username}" if other.username else str(other.tg_id)
+        _reject(session, channel, REJECT_DUPLICATE.format(label))
+
+
+async def _join(
+    session: Session,
+    collector: SubscriptionCollector,
+    channel: Channel,
+    account_id: int,
+    now: datetime,
+) -> None:
+    """'want_join' or a 'pending' re-check. Public: `join_public` (repeating it re-checks a
+    public 'pending'). Private: `check_invite` (a group -> rejected without joining; already
+    a member -> joined), then for 'want_join' `join_invite`."""
+    if channel.username:
+        info = await collector.join_public(channel.username)
+        channel.subscription_at = now
+        _apply_membership(session, channel, info, account_id)
+        return
+    invite = read_invite(session, channel)
+    if invite is None:
+        channel.subscription = "error"
+        channel.subscription_error = SUB_ERR_NO_INVITE
+        return
+    info = await collector.check_invite(invite)
+    channel.subscription_at = now
+    if info.get("broadcast") is False:
+        _reject(session, channel, REJECT_NOT_A_CHANNEL)
+        return
+    if not info.get("member") and channel.subscription == "want_join":
+        info = await collector.join_invite(invite)
+        channel.subscription_at = now
+    _apply_membership(session, channel, info, account_id)
+
+
+async def _leave(
+    session: Session,
+    collector: SubscriptionCollector,
+    channel: Channel,
+    account_id: int,
+    now: datetime,
+) -> None:
+    """'want_leave' -> 'none'. No call when another account holds it (it cannot be left from
+    here), another row with the tg_id holds the subscription, or a private channel has no
+    tg_id + access_hash (only a join request was sent: no membership)."""
+    unaddressable = not channel.username and (channel.tg_id is None or channel.access_hash is None)
+    if (
+        channel.subscribed_account_id != account_id
+        or unaddressable
+        or _held_elsewhere(session, channel)
+    ):
+        _set_none(channel)
+        return
+    await collector.leave(ChannelRef(channel.username or None, channel.tg_id, channel.access_hash))
+    channel.subscription_at = now
+    _set_none(channel)
+
+
+async def subscription_step(
+    session: Session,
+    collector: SubscriptionCollector,
+    channel: Channel,
+    account_id: int,
+    now: datetime,
+) -> str:
+    """One subscription operation of the active account on one channel; returns the new
+    `channel.subscription`.
+
+    'want_join' -> 'joined' / 'pending' (or a 'rejected' row: a group invite, a duplicate
+    `tg_id`); 'pending' -> re-checked; 'want_leave' -> 'none'; other states: nothing.
+    No readable invite of a private channel -> 'error' `SUB_ERR_NO_INVITE` without a call.
+    `subscription_at = now` after each Telegram call. SubscriptionFailed -> 'error' with its
+    fixed text. Any other exception (network, FloodWaitTooLong) propagates; the caller rolls
+    back. Only flushes.
+    """
+    try:
+        if channel.subscription == "want_leave":
+            await _leave(session, collector, channel, account_id, now)
+        elif channel.subscription in ("want_join", "pending"):
+            await _join(session, collector, channel, account_id, now)
+    except SubscriptionFailed as e:
+        channel.subscription = "error"
+        channel.subscription_error = e.text
+        channel.subscription_at = now
+    session.flush()
+    return channel.subscription

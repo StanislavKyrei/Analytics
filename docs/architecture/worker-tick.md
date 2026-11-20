@@ -11,11 +11,15 @@ Collection internals (client, FloodWait, accounts, re-check): `docs/architecture
 ## Order
 1. Collection: `run_tick` (`core/collector/worker_tasks.py`).
    - Reads the **active account** from `tg_accounts` on every tick: an account change in the admin applies from the next tick.
-   - Without connecting: no active account → `no_account`; status not `authorized` → `not_authorized`; secrets unreadable → `secret_unreadable`; `settings.telegram_flood_until` in the future → `flood_wait`.
+   - Without connecting: no active account → `no_account`; status not `authorized` → `not_authorized`; secrets unreadable → `secret_unreadable`.
+   - Rebinding (no Telegram, commit): `joined`/`pending` rows of another account (or none) that still need the subscription (`wants_subscription`) → `want_join`. Then `settings.telegram_flood_until` in the future → `flood_wait`.
+   - Then the subscription loop: one `subscription_step` per channel of `due_subscription_ids` (`want_leave`, then `want_join`, then due `pending`; at most `subscribe_per_tick`, within `subscribe_per_hour`), commit per channel; `TickResult.subscribed` = operations done.
+     A failure (network) → rollback, `errors`, class name only in the log. A queue emptied by the limits is no work: with nothing else → no connection.
    - Then: resolve `new` channels (`analyze_only` too); one history batch per `backfill` channel (including those just resolved); poll `active` channels whose `last_polled_at` is older than `poll_interval_hours`.
+   - The read lists are taken after the subscription loop: a private `new` joined in this tick is resolved in it. A private channel is read only when `subscription = 'joined'` and `subscribed_account_id` = the active account.
    - Then re-check `active` channels with empty `last_recheck_at` or older than `recheck_interval_hours` (`recheck_step`, no LLM; `TickResult.rechecked` = posts asked).
-   - Idle channels (`paused`, `archived`, `rejected`) are never collected, `force_poll` included; only they left → no connection.
-   - One channel's error is rolled back, the others go on.
+   - Idle channels (`paused`, `archived`, `rejected`) are never read, `force_poll` included; only they left → no connection, unless their subscription is due (join a `paused`, leave an `archived`/`rejected`).
+   - One channel's error is rolled back, the others go on. `ChannelAccessLost` on a read → the subscription becomes `error` `SUB_ERR_PRIVATE` (commit, counted in `errors`); a private channel is then no longer read.
    - FloodWait up to `FLOOD_WAIT_INLINE_MAX` (30 s) is waited out inside the tick; longer → `FloodWaitTooLong` aborts the tick's collection (rollback, `telegram_flood_until = now + seconds + 5 s`, code `flood_wait`).
      Following ticks skip the Telegram part until then, with no connection and no requests (root Hard rules 5). LLM steps, digest and alerts run as usual.
 2. LLM steps `LLM_STEPS` in order: `channel_quick` → `extraction` → `forecast_link` → `metric_runs` → `digest` → `theses` → `outcome_hint` → `profile`, each in its own session and `try`.

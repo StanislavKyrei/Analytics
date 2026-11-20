@@ -30,7 +30,7 @@ No make or Python on host. Tests and lint run in `dev` (repo at `/app`, no rebui
    Telegram secrets, LLM keys: DB, encrypted (`core/secrets_box.py`); never shown in admin, logs, `worker_status`, MCP, errors.
 3. Schema: Alembic migrations only.
 4. New deps only if the prompt allows.
-5. Telegram read only: pauses, wait out FloodWait; the account sends nothing except login (code, 2FA, `get_me`).
+5. Telegram: reads with pauses, waits out FloodWait; the account sends, replies, writes to chats nothing (login: code, 2FA, `get_me`). Only 4 write calls: join by username, by invite, check invite, leave; only in `core/collector/telegram.py`, via `_request`. Add no others.
 6. Reruns create no duplicates (unique keys + upsert).
 7. An extraction stores the prompt hash and model; old prompt and metric versions are kept.
 8. No schedulers or queues: the worker loop picks work by status.

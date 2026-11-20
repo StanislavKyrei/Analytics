@@ -6,18 +6,31 @@ import pytest
 from telethon.crypto import AuthKey
 from telethon.errors import (
     ApiIdInvalidError,
+    ChannelInvalidError,
+    ChannelPrivateError,
+    ChannelsTooMuchError,
     FloodWaitError,
+    InviteHashEmptyError,
+    InviteHashExpiredError,
+    InviteHashInvalidError,
+    InviteRequestSentError,
     PasswordHashInvalidError,
     PhoneCodeExpiredError,
     PhoneCodeInvalidError,
     PhoneNumberBannedError,
     PhoneNumberInvalidError,
     SessionPasswordNeededError,
+    UserAlreadyParticipantError,
     UsernameInvalidError,
     UsernameNotOccupiedError,
+    UserNotParticipantError,
 )
 from telethon.sessions import SQLiteSession, StringSession
 from telethon.tl.types import (
+    ChatInvite,
+    ChatInviteAlready,
+    ChatInvitePeek,
+    InputPeerChannel,
     MessageMediaDocument,
     MessageMediaGeo,
     MessageMediaPhoto,
@@ -25,9 +38,11 @@ from telethon.tl.types import (
     MessageMediaWebPage,
 )
 
+from core.collector.subscriptions import ChannelRef, SubscriptionFailed
 from core.collector.telegram import (
     FLOOD_WAIT_INLINE_MAX,
     RECHECK_CHUNK,
+    ChannelAccessLost,
     ChannelNotFound,
     CodeExpired,
     CodeSent,
@@ -224,6 +239,7 @@ def test_get_channel_info():
     info = asyncio.run(col.get_channel_info("@Chan"))
     assert info == {
         "tg_id": 777,
+        "access_hash": None,
         "username": "Chan",
         "title": "Title",
         "description": "About text",
@@ -646,3 +662,434 @@ def test_session_from_file_without_auth_key(tmp_path):
     s.close()
     with pytest.raises(TelegramNotAuthorized):
         session_from_file(str(tmp_path / "empty.session"), 1, "h")
+
+
+SECRET = NS(id=555, username=None, title="Secret", broadcast=True, access_hash=999)
+PRIVATE = ChannelRef(None, 555, 999)
+
+
+class PrivateClient(FakeClient):
+    """A joined private channel: no get_entity, the channel object comes with the full info."""
+
+    def __init__(self, messages, chat=SECRET, error=None):
+        super().__init__(messages)
+        self.chat = chat
+        self.error = error  # raised by every channel read
+        self.entities = []
+
+    async def get_entity(self, name):
+        if self.error:
+            raise self.error
+        return await super().get_entity(name)
+
+    async def __call__(self, request):
+        if self.error:
+            raise self.error
+        self.entities.append(request.channel)
+        self.calls.append(("full", None))
+        return NS(full_chat=NS(about="Hidden"), chats=[NS(id=1), self.chat])
+
+    async def get_messages(self, entity, **kw):
+        if self.error:
+            raise self.error
+        self.entities.append(entity)
+        return await super().get_messages(entity, **kw)
+
+
+def test_get_channel_info_private_ref_without_get_entity():
+    client = PrivateClient([msg(i) for i in range(1, 4)])
+    col, _ = make(client)
+    info = asyncio.run(col.get_channel_info(PRIVATE))
+    assert info == {
+        "tg_id": 555,
+        "access_hash": 999,
+        "username": None,
+        "title": "Secret",
+        "description": "Hidden",
+        "total_messages": 3,
+    }
+    assert not [c for c in client.calls if c[0] == "get_entity"]
+    assert client.entities == [InputPeerChannel(555, 999)] * 2
+
+
+def test_get_channel_info_public_has_access_hash():
+    client = FakeClient(
+        [], entity=NS(id=7, username="Chan", title="T", broadcast=True, access_hash=5)
+    )
+    col, _ = make(client)
+    info = asyncio.run(col.get_channel_info(ChannelRef("@Chan", 7, None)))
+    assert (info["tg_id"], info["access_hash"], info["username"]) == (7, 5, "Chan")
+    assert ("get_entity", "Chan") in client.calls
+
+
+def test_get_channel_info_private_ref_not_a_channel():
+    group = NS(id=555, username=None, title="Group", broadcast=False, access_hash=999)
+    col, _ = make(PrivateClient([], chat=group))
+    with pytest.raises(NotAChannel):
+        asyncio.run(col.get_channel_info(PRIVATE))
+
+
+def test_private_ref_reads_use_input_peer_and_one_cache_entry():
+    client = PrivateClient([msg(i) for i in range(1, 6)])
+    col, _ = make(client, pause=0)
+    assert [m["tg_msg_id"] for m in asyncio.run(collect(col.iter_history(PRIVATE, 0, 10)))] == [
+        5,
+        4,
+        3,
+        2,
+        1,
+    ]
+    assert [m["tg_msg_id"] for m in asyncio.run(collect(col.iter_new(PRIVATE, min_id=3)))] == [4, 5]
+    assert sorted(asyncio.run(col.fetch_by_ids(PRIVATE, [1, 2]))) == [1, 2]
+    assert asyncio.run(col.count_since(PRIVATE, datetime(2020, 1, 1, tzinfo=UTC))) == 5
+    assert len(asyncio.run(col.fetch_sample(PRIVATE, limit=2))) == 2
+    assert not [c for c in client.calls if c[0] == "get_entity"]
+    assert set(map(type, client.entities)) == {InputPeerChannel}
+    assert len({id(e) for e in client.entities}) == 1  # cached by tg_id
+    assert list(col._entities) == [555]
+
+
+def test_ref_with_username_shares_cache_with_string():
+    client = FakeClient([msg(1)])
+    col, _ = make(client, pause=0)
+    asyncio.run(collect(col.iter_history("@chan", 0, 10)))
+    asyncio.run(collect(col.iter_new(ChannelRef("chan", None, None))))
+    assert [c for c in client.calls if c[0] == "get_entity"] == [("get_entity", "chan")]
+
+
+def test_private_ref_without_access_hash_is_rejected():
+    col, _ = make(FakeClient([]))
+    with pytest.raises(TypeError):
+        asyncio.run(col.get_channel_info(ChannelRef(None, 555, None)))
+
+
+@pytest.mark.parametrize("ref", [PRIVATE, "chan"])
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda col, ref: col.get_channel_info(ref),
+        lambda col, ref: collect(col.iter_history(ref)),
+        lambda col, ref: collect(col.iter_new(ref)),
+        lambda col, ref: col.fetch_by_ids(ref, [1]),
+        lambda col, ref: col.count_since(ref, datetime(2020, 1, 1, tzinfo=UTC)),
+        lambda col, ref: col.fetch_sample(ref),
+    ],
+)
+def test_channel_private_error_is_channel_access_lost(read, ref):
+    col, _ = make(PrivateClient([], error=ChannelPrivateError(request=None)))
+    with pytest.raises(ChannelAccessLost) as caught:
+        asyncio.run(read(col, ref))
+    assert str(caught.value) == "Channel is private for this account"
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    assert not isinstance(caught.value, ValueError)  # not a ChannelNotFound: no rejection
+
+
+# The four write calls of the subscription.
+
+INVITE = "SecretInviteHash42"
+CHANNEL = NS(id=777, username="chan", title="Title", broadcast=True, access_hash=42)
+
+
+class WriteClient(FakeClient):
+    """Answers write requests: `answers` maps a request class name to a result or an error."""
+
+    def __init__(self, answers=None, entity=CHANNEL, flood=None, entity_error=None):
+        super().__init__([], entity=entity)
+        self.answers = dict(answers or {})
+        self.write_flood = list(flood or [])  # FloodWait seconds for the next write requests
+        self.entity_error = entity_error
+        self.requests = []
+
+    async def get_entity(self, name):
+        if self.entity_error:
+            raise self.entity_error
+        return await super().get_entity(name)
+
+    async def __call__(self, request):
+        self.requests.append(request)
+        if self.write_flood:
+            raise FloodWaitError(request=None, capture=self.write_flood.pop(0))
+        answer = self.answers[type(request).__name__]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def _names(client):
+    return [type(r).__name__ for r in client.requests]
+
+
+def _failed(coro):
+    with pytest.raises(SubscriptionFailed) as caught:
+        asyncio.run(coro)
+    exc = caught.value
+    assert INVITE not in str(exc) and INVITE not in exc.text
+    assert exc.__cause__ is None and exc.__suppress_context__
+    return exc
+
+
+def test_join_public_joins_through_request_with_pause():
+    updates = NS(chats=[NS(id=1, title="Other"), CHANNEL])
+    client = WriteClient({"JoinChannelRequest": updates})
+    col, sleeps = make(client, pause=lambda: 2.5)
+    info = asyncio.run(col.join_public("@Chan"))
+    assert info == {
+        "tg_id": 777,
+        "access_hash": 42,
+        "title": "Title",
+        "broadcast": True,
+        "member": True,
+    }
+    assert ("get_entity", "Chan") in client.calls
+    assert _names(client) == ["JoinChannelRequest"]
+    assert client.requests[0].channel is CHANNEL
+    assert sleeps == [2.5]  # get_entity, then the join after a pause
+
+
+def test_join_public_join_request_sent_is_not_an_error():
+    client = WriteClient({"JoinChannelRequest": InviteRequestSentError(request=None)})
+    col, _ = make(client)
+    info = asyncio.run(col.join_public("chan"))
+    assert (info["tg_id"], info["access_hash"], info["member"]) == (777, 42, False)
+
+
+@pytest.mark.parametrize(
+    "exc, code, cls_name",
+    [
+        (ChannelsTooMuchError(request=None), "too_many", None),
+        (ChannelPrivateError(request=None), "private", None),
+        (ChannelInvalidError(request=None), "other", "ChannelInvalidError"),
+    ],
+)
+def test_join_public_errors_are_subscription_failed(exc, code, cls_name):
+    col, _ = make(WriteClient({"JoinChannelRequest": exc}))
+    failed = _failed(col.join_public("chan"))
+    assert (failed.code, failed.cls_name) == (code, cls_name)
+
+
+@pytest.mark.parametrize(
+    "exc, code",
+    [
+        (UsernameNotOccupiedError(request=None), "other"),
+        (ValueError("No user has chan as username"), "other"),
+        (ChannelPrivateError(request=None), "private"),
+    ],
+)
+def test_join_public_failed_lookup_is_subscription_failed(exc, code):
+    client = WriteClient(entity_error=exc)
+    col, _ = make(client)
+    assert _failed(col.join_public("chan")).code == code
+    assert client.requests == []
+
+
+def test_join_public_network_error_passes_through():
+    col, _ = make(WriteClient({"JoinChannelRequest": ConnectionError("net down")}))
+    with pytest.raises(ConnectionError):
+        asyncio.run(col.join_public("chan"))
+
+
+def test_check_invite_already_member():
+    client = WriteClient({"CheckChatInviteRequest": ChatInviteAlready(chat=CHANNEL)})
+    col, _ = make(client)
+    info = asyncio.run(col.check_invite(INVITE))
+    assert info == {
+        "tg_id": 777,
+        "access_hash": 42,
+        "title": "Title",
+        "broadcast": True,
+        "member": True,
+    }
+    assert _names(client) == ["CheckChatInviteRequest"]
+    assert client.requests[0].hash == INVITE
+
+
+@pytest.mark.parametrize("broadcast", [True, False])
+def test_check_invite_not_member_knows_title_and_kind(broadcast):
+    invite = ChatInvite(
+        title="Secret", photo=None, participants_count=10, color=0, broadcast=broadcast
+    )
+    col, _ = make(WriteClient({"CheckChatInviteRequest": invite}))
+    assert asyncio.run(col.check_invite(INVITE)) == {
+        "tg_id": None,
+        "access_hash": None,
+        "title": "Secret",
+        "broadcast": broadcast,
+        "member": False,
+    }
+
+
+def test_check_invite_peek_is_not_member():
+    peek = ChatInvitePeek(chat=CHANNEL, expires=None)
+    col, _ = make(WriteClient({"CheckChatInviteRequest": peek}))
+    info = asyncio.run(col.check_invite(INVITE))
+    assert (info["tg_id"], info["member"]) == (777, False)
+
+
+@pytest.mark.parametrize(
+    "exc, code, cls_name",
+    [
+        (InviteHashExpiredError(request=None), "invite", None),
+        (InviteHashInvalidError(request=None), "invite", None),
+        (InviteHashEmptyError(request=None), "invite", None),
+        (ChannelPrivateError(request=None), "private", None),
+        (ChannelInvalidError(request=None), "other", "ChannelInvalidError"),
+    ],
+)
+def test_check_invite_errors_are_subscription_failed(exc, code, cls_name):
+    col, _ = make(WriteClient({"CheckChatInviteRequest": exc}))
+    failed = _failed(col.check_invite(INVITE))
+    assert (failed.code, failed.cls_name) == (code, cls_name)
+
+
+def test_join_invite_joins():
+    client = WriteClient({"ImportChatInviteRequest": NS(chats=[CHANNEL])})
+    col, _ = make(client)
+    info = asyncio.run(col.join_invite(INVITE))
+    assert (info["tg_id"], info["access_hash"], info["broadcast"], info["member"]) == (
+        777,
+        42,
+        True,
+        True,
+    )
+    assert _names(client) == ["ImportChatInviteRequest"]
+    assert client.requests[0].hash == INVITE
+
+
+def test_join_invite_request_sent_is_pending():
+    client = WriteClient({"ImportChatInviteRequest": InviteRequestSentError(request=None)})
+    col, _ = make(client)
+    assert asyncio.run(col.join_invite(INVITE)) == {
+        "tg_id": None,
+        "access_hash": None,
+        "title": None,
+        "broadcast": None,
+        "member": False,
+    }
+
+
+def test_join_invite_already_member_checks_the_invite():
+    client = WriteClient(
+        {
+            "ImportChatInviteRequest": UserAlreadyParticipantError(request=None),
+            "CheckChatInviteRequest": ChatInviteAlready(chat=CHANNEL),
+        }
+    )
+    col, sleeps = make(client, pause=1.5)
+    info = asyncio.run(col.join_invite(INVITE))
+    assert (info["tg_id"], info["member"]) == (777, True)
+    assert _names(client) == ["ImportChatInviteRequest", "CheckChatInviteRequest"]
+    assert sleeps == [1.5]
+
+
+@pytest.mark.parametrize(
+    "exc, code, cls_name",
+    [
+        (InviteHashExpiredError(request=None), "invite", None),
+        (InviteHashInvalidError(request=None), "invite", None),
+        (InviteHashEmptyError(request=None), "invite", None),
+        (ChannelsTooMuchError(request=None), "too_many", None),
+        (ChannelPrivateError(request=None), "private", None),
+        (ChannelInvalidError(request=None), "other", "ChannelInvalidError"),
+    ],
+)
+def test_join_invite_errors_are_subscription_failed(exc, code, cls_name):
+    col, _ = make(WriteClient({"ImportChatInviteRequest": exc}))
+    failed = _failed(col.join_invite(INVITE))
+    assert (failed.code, failed.cls_name) == (code, cls_name)
+
+
+def test_leave_public_channel():
+    client = WriteClient({"LeaveChannelRequest": NS(chats=[])})
+    col, _ = make(client)
+    info = asyncio.run(col.leave(ChannelRef("chan", 777, 42)))
+    assert info == {
+        "tg_id": 777,
+        "access_hash": 42,
+        "title": "Title",
+        "broadcast": True,
+        "member": False,
+    }
+    assert _names(client) == ["LeaveChannelRequest"]
+    assert client.requests[0].channel is CHANNEL
+
+
+def test_leave_private_channel_by_input_peer_without_lookup():
+    client = WriteClient({"LeaveChannelRequest": NS(chats=[])})
+    col, sleeps = make(client, pause=2.0)
+    info = asyncio.run(col.leave(PRIVATE))
+    assert (info["tg_id"], info["access_hash"], info["member"]) == (555, 999, False)
+    assert client.requests[0].channel == InputPeerChannel(555, 999)
+    assert not [c for c in client.calls if c[0] == "get_entity"]
+    assert sleeps == []  # the only request: no pause before the first
+
+
+@pytest.mark.parametrize(
+    "exc", [UserNotParticipantError(request=None), ChannelPrivateError(request=None)]
+)
+def test_leave_without_membership_is_success(exc):
+    col, _ = make(WriteClient({"LeaveChannelRequest": exc}))
+    assert asyncio.run(col.leave(PRIVATE))["member"] is False
+
+
+def test_leave_channel_private_on_lookup_is_success_without_write():
+    client = WriteClient(entity_error=ChannelPrivateError(request=None))
+    col, _ = make(client)
+    assert asyncio.run(col.leave("chan"))["member"] is False
+    assert client.requests == []
+
+
+def test_leave_other_error_is_subscription_failed():
+    col, _ = make(WriteClient({"LeaveChannelRequest": ChannelInvalidError(request=None)}))
+    failed = _failed(col.leave(PRIVATE))
+    assert (failed.code, failed.cls_name) == ("other", "ChannelInvalidError")
+
+
+WRITES = [
+    lambda col: col.join_public("chan"),
+    lambda col: col.check_invite(INVITE),
+    lambda col: col.join_invite(INVITE),
+    lambda col: col.leave(PRIVATE),
+]
+ANSWERS = {
+    "JoinChannelRequest": NS(chats=[CHANNEL]),
+    "CheckChatInviteRequest": ChatInviteAlready(chat=CHANNEL),
+    "ImportChatInviteRequest": NS(chats=[CHANNEL]),
+    "LeaveChannelRequest": NS(chats=[]),
+}
+
+
+@pytest.mark.parametrize("write", WRITES)
+def test_write_long_flood_wait_raises_without_sleeping(write):
+    client = WriteClient(ANSWERS, flood=[3600])
+    col, sleeps = make(client, pause=0)
+    with pytest.raises(FloodWaitTooLong) as info:
+        asyncio.run(write(col))
+    assert info.value.seconds == 3600
+    assert sleeps == []
+    assert len(client.requests) == 1  # no retry
+
+
+@pytest.mark.parametrize("write", WRITES)
+def test_write_short_flood_wait_is_waited_out(write):
+    client = WriteClient(ANSWERS, flood=[10])
+    col, sleeps = make(client, pause=0)
+    asyncio.run(write(col))
+    assert sleeps == [15]
+    assert len(client.requests) == 2
+
+
+@pytest.mark.parametrize("write", WRITES)
+def test_write_flood_wait_after_retries_is_not_subscription_failed(write):
+    client = WriteClient(ANSWERS, flood=[1] * 10)
+    col, _ = make(client, pause=0)
+    with pytest.raises(FloodWaitError):
+        asyncio.run(write(col))
+
+
+def test_writes_share_the_pause_with_reads():
+    client = WriteClient(ANSWERS)
+    col, sleeps = make(client, pause=lambda: 3.0)
+    asyncio.run(col.check_invite(INVITE))
+    asyncio.run(col.join_invite(INVITE))
+    asyncio.run(col.leave(PRIVATE))
+    assert sleeps == [3.0, 3.0]

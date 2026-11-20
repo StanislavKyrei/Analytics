@@ -88,27 +88,27 @@
 
 ## Пункт 2. Воркер: вступление, выход, заявки, закрытые каналы (Telegram замокан)
 Результат: воркер подписывает/отписывает в пределах лимита, читает закрытые каналы по `tg_id + access_hash`, ошибки фиксирует в строке канала. | Проверка пункта: полный набор и lint зелёные, `docker compose up -d --build`; в логе воркера нет ошибок тика.
-- [ ] 2.1 Чтение по «ссылке на канал»
+- [x] 2.1 Чтение по «ссылке на канал»
   Файлы: `core/collector/telegram.py`, `tests/test_telegram.py` | Что сделать: `_entity(ref: str | ChannelRef)`: строка или `ChannelRef` с username → `get_entity`; без username → `InputPeerChannel(tg_id, access_hash)` (без запроса); кеш по ключу username или `tg_id`. `get_channel_info`, `count_since`, `fetch_sample`, `iter_history`, `iter_new`, `fetch_by_ids` принимают `str | ChannelRef`; `get_channel_info` возвращает ещё `access_hash`. `ChannelPrivateError` при чтении → новое исключение `ChannelAccessLost` (без текста Telethon).
   Образец: `test_get_channel_info`, `test_fetch_by_ids_chunks_with_pauses`, `FakeClient` | Рецепт: нет
   Читать: `core/collector/subscriptions.py` (`ChannelRef`), `docs/architecture/telegram.md` (Collector client)
   Готово, когда: старые тесты `tests/test_telegram.py` без изменений и новые для закрытого `ChannelRef` и `ChannelAccessLost` зелёные; lint | Документация: `docs/architecture/telegram.md` (Collector client)
-- [ ] 2.2 Четыре записывающих вызова и Hard rule 5
+- [x] 2.2 Четыре записывающих вызова и Hard rule 5
   Файлы: `core/collector/telegram.py`, `tests/test_telegram.py`, `CLAUDE.md`, `core/collector/CLAUDE.md`, `docs/architecture/telegram.md` | Что сделать: `join_public`, `check_invite`, `join_invite`, `leave` (через `_request`) по «Модулям» из «Общих решений»; соответствие ошибок → `SubscriptionFailed`; `FloodWait` — как у чтения. Переписать Hard rule 5 по тексту постановки («Что меняется в правилах») в трёх документах; docstring модуля.
   Образец: `test_get_channel_info_unknown_username_is_channel_not_found` (`RaisingClient`), `test_flood_wait_over_threshold_raises_without_sleeping` | Рецепт: нет
   Читать: постановка, раздел «Что меняется в правилах»; `core/collector/subscriptions.py`
   Готово, когда: тесты на каждый вызов (успех, заявка, каждый класс ошибки, уже участник, выход без членства, длинный FloodWait → `FloodWaitTooLong`, пауза между запросами), lint зелёные; `grep` показывает, что новых `Request`, кроме 4, в `telegram.py` нет | Документация: корневой `CLAUDE.md` Hard rules 5, `core/collector/CLAUDE.md`, `docs/architecture/telegram.md`
-- [ ] 2.3 Закрытые каналы в сборе
+- [x] 2.3 Закрытые каналы в сборе
   Файлы: `core/collector/worker_tasks.py`, `core/collector/store.py`, `tests/test_worker_tasks.py`, `tests/test_store.py` | Что сделать: `_require_username` → `_ref(channel)` (`ChannelRef`) во всех шагах; `_fetch_info` для закрытого обновляет `title`/`description`, но не трогает `username`; `resolve_step` публичного → `mark_join`; `_reject` → `mark_leave`; `post_url` с `tg_id` для закрытого; `save_posts` передаёт `tg_id`.
   Образец: `test_new_channel_is_resolved_and_starts_backfill`, `test_resolve_step_skips_analyze_only_channels` | Рецепт: нет
   Читать: `core/collector/subscriptions.py`, `docs/architecture/telegram.md` (Collection tick, Saving posts)
   Готово, когда: тесты (закрытый `joined` разрешается/догружается/опрашивается по `ChannelRef`; публичный после resolve — `want_join`; ссылки `t.me/c/…`) и lint зелёные | Документация: `docs/architecture/telegram.md`
-- [ ] 2.4 `subscription_step`: одна операция по одному каналу
+- [x] 2.4 `subscription_step`: одна операция по одному каналу
   Файлы: `core/collector/subscriptions.py`, `tests/test_subscriptions.py`, `docs/architecture/settings.md` | Что сделать: `async subscription_step(session, collector, channel, account_id, now) -> str` (новое состояние): `want_join` публичного → `join_public`; закрытого → `read_invite` (`None` → `error` `SUB_ERR_NO_INVITE`) → `check_invite` (не канал → `rejected`; уже участник → `joined`) → `join_invite`; проверка дубля `tg_id` (Допущения); `pending` → `check_invite`; `want_leave` → `leave` (другой аккаунт → без вызова `none`). `SubscriptionFailed` → `error`; `subscription_at = now` после каждого вызова. Прочие исключения (сеть, `FloodWaitTooLong`) пробрасываются. Функции `subscription_limits(session)` и `due_subscription_ids(session, now)` (порядок и лимиты из «Общих решений»). Только `flush`.
   Образец: `resolve_step` (`worker_tasks.py`) + `test_new_channel_is_resolved_and_starts_backfill`; фейковый коллектор — простой класс в тесте | Рецепт: 3 (ключи `subscribe_per_tick`, `subscribe_per_hour`)
   Читать: «Общие решения» и «Допущения» плана, `core/collector/subscriptions.py`, `docs/architecture/settings.md`
   Готово, когда: тесты на каждую строку «воркер: …» таблицы переходов, дубль закрытого, инвайт группы, лимит в тик и в час, исключение сети не меняет состояние; lint | Документация: `docs/architecture/settings.md` (2 ключа)
-- [ ] 2.5 Подписки в `run_tick`
+- [x] 2.5 Подписки в `run_tick`
   Файлы: `core/collector/worker_tasks.py`, `tests/test_worker_tasks.py`, `docs/architecture/worker-tick.md`, `docs/architecture/telegram.md` | Что сделать: «Порядок в run_tick» из «Общих решений»: перепривязка при смене аккаунта; цикл подписок с commit по каналу, rollback + `errors` при сбое, `FloodWaitTooLong` → как в остальных циклах; очередь подписок (с учётом лимита) считается работой; закрытые читаются только `joined` текущим аккаунтом; `ChannelAccessLost` → `error` `SUB_ERR_PRIVATE`, commit, канал не ломает тик; `TickResult.subscribed` (число операций).
   Образец: `test_long_flood_wait_while_resolving_a_new_channel`, `test_archived_channels_are_not_resolved_backfilled_polled_or_rechecked` | Рецепт: нет
   Читать: `core/collector/worker_tasks.py` (`run_tick`), `core/collector/subscriptions.py`, `docs/architecture/worker-tick.md`

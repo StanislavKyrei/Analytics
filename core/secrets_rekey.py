@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from core.config import Settings, get_settings
-from core.db.models import TgAccount, TgBot
+from core.db.models import ChannelInvite, TgAccount, TgBot
 from core.db.session import SessionLocal
 from core.secrets_box import SecretUnreadable, rekey_value
 
@@ -20,6 +20,7 @@ from core.secrets_box import SecretUnreadable, rekey_value
 _TARGETS = (
     (TgAccount, "tg_accounts", ("api_hash_enc", "session_enc", "login_state_enc")),
     (TgBot, "tg_bots", ("token_enc",)),
+    (ChannelInvite, "channel_invites", ("invite_enc",)),
 )
 
 

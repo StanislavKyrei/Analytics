@@ -28,6 +28,8 @@ CHANNEL_STATUSES = ("new", "review", "backfill", "active", "paused", "archived",
 # Idle channels: their posts go into no paid worker step (filter `Channel.status.notin_(...)`).
 CHANNEL_IDLE_STATUSES = ("paused", "archived", "rejected")
 CHANNEL_VERDICTS = ("confirmed", "partial", "not_confirmed")
+# Collector account membership in the channel: desired (`want_*`) or actual state.
+CHANNEL_SUBSCRIPTIONS = ("none", "want_join", "joined", "pending", "want_leave", "error")
 POST_STATUSES = ("new", "skipped", "done", "error")
 LLM_PRIORITIES = ("daily", "backfill")
 PROMPT_KINDS = (
@@ -81,11 +83,14 @@ class Channel(Base):
             f"profile_verdict IS NULL OR {_in_list('profile_verdict', CHANNEL_VERDICTS)}",
             name="ck_channels_profile_verdict",
         ),
+        CheckConstraint(
+            _in_list("subscription", CHANNEL_SUBSCRIPTIONS), name="ck_channels_subscription"
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    # NULL until the worker resolves the username.
-    tg_id: Mapped[int | None] = mapped_column(BigInteger, unique=True)
+    # NULL until the worker resolves the username (or joins a private channel).
+    tg_id: Mapped[int | None] = mapped_column(BigInteger)
     username: Mapped[str | None] = mapped_column(String)
     title: Mapped[str | None] = mapped_column(String)
     description: Mapped[str | None] = mapped_column(Text)
@@ -121,6 +126,17 @@ class Channel(Base):
     profile_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Actual role versus the declared one (see CHANNEL_VERDICTS).
     profile_verdict: Mapped[str | None] = mapped_column(String)
+    # Collector account membership (see CHANNEL_SUBSCRIPTIONS); error text is a fixed phrase.
+    subscription: Mapped[str] = mapped_column(String, server_default="none")
+    subscription_error: Mapped[str | None] = mapped_column(Text)
+    # Last join/leave/invite-check call for this channel (hourly limit).
+    subscription_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Account that joined; NULL: none or the account was deleted.
+    subscribed_account_id: Mapped[int | None] = mapped_column(
+        ForeignKey("tg_accounts.id", ondelete="SET NULL", name="fk_channels_subscribed_account_id")
+    )
+    # Access hash from the account that joined or read the channel.
+    access_hash: Mapped[int | None] = mapped_column(BigInteger)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -131,6 +147,28 @@ Index(
     unique=True,
     postgresql_where=text("status <> 'rejected'"),
 )
+# One non-rejected channel per Telegram id; NULL never conflicts.
+Index(
+    "uq_channels_tg_id_live",
+    Channel.tg_id,
+    unique=True,
+    postgresql_where=text("status <> 'rejected'"),
+)
+
+
+class ChannelInvite(Base):
+    """Invite hash of a private channel, encrypted (core/secrets_box.py); closed to MCP."""
+
+    __tablename__ = "channel_invites"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    channel_id: Mapped[int] = mapped_column(
+        ForeignKey("channels.id", ondelete="CASCADE"), unique=True
+    )
+    invite_enc: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class Post(Base):

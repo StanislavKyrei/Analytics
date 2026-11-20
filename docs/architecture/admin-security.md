@@ -32,8 +32,9 @@ Editing rules — `mcp_server/CLAUDE.md`.
   `MCP_DB_PASSWORD` is required there: the container has no `POSTGRES_PASSWORD`. Without it `server.main` logs `NO_PASSWORD_MESSAGE` to stderr and exits with code 1, no traceback.
 - Read-only is enforced by the DB role, not by code: `mcp_reader` has only `SELECT` and only on `db_role.READER_TABLES`
   (`channels`, `posts`, `extractions`, `forecasts`, `metrics`, `metric_values`, `digests`, `stories`, `story_posts`, `theses`, `thesis_claims`, `questions`, `question_edges`).
-- Everything else is closed (`tg_accounts`, `tg_bots`, `tg_targets`, `settings`, `llm_usage`, `prompts`, `alembic_version`, …): on every run `ensure_reader_role` does `ALTER DEFAULT PRIVILEGES … REVOKE ALL`, `REVOKE ALL ON ALL TABLES`,
+- Everything else is closed (`tg_accounts`, `tg_bots`, `tg_targets`, `channel_invites`, `settings`, `llm_usage`, `prompts`, `alembic_version`, …): on every run `ensure_reader_role` does `ALTER DEFAULT PRIVILEGES … REVOKE ALL`, `REVOKE ALL ON ALL TABLES`,
   then `GRANT SELECT` on each existing table of `READER_TABLES`. No default privileges: a table created later is not readable.
+  `channel_invites` (invite hashes of private channels, encrypted) is a separate table so that MCP, which reads `channels` whole, never sees them.
   A query on a new table → add it to `READER_TABLES` (check model imports in `mcp_server/queries.py`, `core/forecasts.py`, `core/metrics/aggregate.py`) and restart `web`.
 - `default_session_factory` builds its own engine via `reader_url`: host, port and database from `DATABASE_URL`, user and password its own.
 - `db_role.py` runs from the `web` command in `docker-compose.yml` after migrations (`python -m mcp_server.db_role || true`); idempotent, can be run by hand.

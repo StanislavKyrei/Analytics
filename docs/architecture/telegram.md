@@ -18,7 +18,7 @@ Everything about Telegram lives in the database (`core/telegram_setup.py` — no
 - Key: `SECRETS_KEY`; if empty — a key derived from `POSTGRES_PASSWORD` (fallback; the «Состояние системы» block on `/settings` warns about it).
 - Re-encrypt from the fallback key to `SECRETS_KEY`: `python -m core.secrets_rekey` (`core/secrets_rekey.py`, `rekey_all`; `secrets_box.rekey_value` for one value).
 - Order: 1) set `SECRETS_KEY` in `.env`; 2) `docker compose up -d` (containers get the new key; secrets are still read with the fallback key — login and bots may report an unreadable secret); 3) `docker compose exec -T web python -m core.secrets_rekey`.
-- The command walks `tg_accounts.api_hash_enc`, `session_enc`, `login_state_enc`, `tg_bots.token_enc` (`_TARGETS`) in one transaction. A value already readable with the new key is left alone (rerun is safe).
+- The command walks `tg_accounts.api_hash_enc`, `session_enc`, `login_state_enc`, `tg_bots.token_enc`, `channel_invites.invite_enc` (`_TARGETS`) in one transaction. A value already readable with the new key is left alone (rerun is safe).
 - A value readable with neither key → everything rolled back, exit code 1, table and id named (values never printed). No `SECRETS_KEY` → exit code 1.
 - Prints only counters: re-encrypted / already under the new key / empty. A chain "old `SECRETS_KEY` → new" is not supported. LLM provider keys are not in `_TARGETS`: they are re-entered on `/llm`.
 

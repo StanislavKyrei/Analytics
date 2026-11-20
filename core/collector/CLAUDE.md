@@ -6,6 +6,7 @@ Client, FloodWait, tick codes, post upsert, origins, re-check, login: `docs/arch
 - `telegram.py`: the only `import telethon`; `TelegramCollector` (plain `dict`s), `make_client`, login calls.
 - `worker_tasks.py`: `run_tick`; steps `resolve_step`, `quick_fetch_step`, `backfill_step`, `poll_step`, `recheck_step`.
 - `store.py` (`save_posts`, `apply_text_change`), `origins.py` (`link_origins`), `channels.py` (queue, review, card; `pause_channel`, `resume_channel`, `archive_channel`, `unarchive_channel`, `history_finished`: flush, `ValueError` on a bad status), `accounts.py` (login state machine).
+- `subscriptions.py` (no Telethon): `parse_channel_ref`, `queue_invite_channel`, `save_invite`/`read_invite` (`channel_invites`, `secrets_box`), `wants_subscription`, `mark_join`/`mark_leave` (also `channels.py`), `retry_subscription`, `SubscriptionFailed`, `ChannelRef`, `SUB_ERR_*`.
 - `login.py`: fallback console login (`exec` without `-T`); `cli.py` `add-channel` only queues.
 
 ## Invariants
@@ -26,7 +27,7 @@ Client, FloodWait, tick codes, post upsert, origins, re-check, login: `docs/arch
 - `normalize` edited → also `migration_normalize` in `0019` (`core/db/CLAUDE.md`).
 
 ## Tests
-`test_telegram.py`, `test_worker_tasks.py`, `test_store.py`, `test_origins.py`, `test_channels.py`, `test_login.py`, `test_accounts_login.py`. Telegram only as `FakeClient` (`tests/test_telegram.py`) plus a replaced `sleep`.
+`test_telegram.py`, `test_worker_tasks.py`, `test_store.py`, `test_origins.py`, `test_channels.py`, `test_subscriptions.py`, `test_login.py`, `test_accounts_login.py`. Telegram only as `FakeClient` (`tests/test_telegram.py`) plus a replaced `sleep`.
 
 ## See also
 `core/telegram_setup.py` (`active_account`, `account_client_params`), `docs/architecture/statuses.md`, `docs/architecture/worker-tick.md`.

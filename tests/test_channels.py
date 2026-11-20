@@ -431,3 +431,111 @@ def test_update_card_new_role_changes_active_metrics(db: Session):
         side_code=None,
     )
     assert "card_news_only" in {m.code for m in active_metrics_for(db, ch)}
+
+
+# --- desired subscription in the admin transitions -----------------------------------------
+
+
+def private_channel(db: Session, status: str, subscription: str, **kw) -> Channel:
+    ch = Channel(username=None, status=status, backfill_months=1, subscription=subscription, **kw)
+    db.add(ch)
+    db.flush()
+    return ch
+
+
+def test_approve_review_public_wants_join(db: Session):
+    ch = review_channel(db)
+    assert ch.subscription == "none"
+    approve_review(db, ch, 3, None, None, NOW)
+    assert (ch.subscription, ch.subscription_error) == ("want_join", None)
+
+
+@pytest.mark.parametrize("subscription", ["joined", "pending", "want_join", "error"])
+def test_approve_review_private_keeps_subscription(db: Session, subscription):
+    ch = private_channel(db, "review", subscription, analyze_only=True)
+    approve_review(db, ch, 3, None, None, NOW)
+    assert (ch.status, ch.subscription) == ("backfill", subscription)
+
+
+LEAVE_CASES = [
+    ("joined", "want_leave"),
+    ("pending", "want_leave"),
+    ("want_join", "none"),
+    ("error", "none"),
+    ("none", "none"),
+]
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize(("before", "after"), LEAVE_CASES)
+def test_reject_review_leaves(db: Session, private, before, after):
+    if private:
+        ch = private_channel(db, "review", before, tg_id=1001, analyze_only=True)
+    else:
+        ch = review_channel(db, subscription=before, tg_id=1001)
+    if before == "error":
+        ch.subscription_error = "Канал закрыт для аккаунта (удалили или заблокировали)"
+    reject_review(db, ch)
+    assert ch.status == "rejected"
+    assert (ch.subscription, ch.subscription_error) == (after, None)
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize(("before", "after"), LEAVE_CASES)
+def test_archive_channel_leaves(db: Session, private, before, after):
+    if private:
+        ch = private_channel(db, "active", before, tg_id=1001)
+    else:
+        ch = status_channel(db, "active", subscription=before, tg_id=1001)
+    archive_channel(db, ch)
+    assert ch.status == "archived"
+    assert (ch.subscription, ch.subscription_error) == (after, None)
+
+
+def test_archive_channel_keeps_membership_held_by_another_row(db: Session):
+    other = private_channel(db, "rejected", "joined", tg_id=1001)
+    ch = status_channel(db, "active", subscription="joined", tg_id=1001)
+    archive_channel(db, ch)
+    assert (ch.subscription, other.subscription) == ("none", "joined")
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("before", ["none", "want_leave", "error"])
+def test_unarchive_channel_to_paused_wants_join(db: Session, private, before):
+    if private:
+        ch = private_channel(db, "archived", before)
+    else:
+        ch = status_channel(db, "archived", subscription=before)
+    unarchive_channel(db, ch)
+    assert (ch.status, ch.subscription, ch.subscription_error) == ("paused", "want_join", None)
+
+
+@pytest.mark.parametrize(("private", "expected"), [(False, "none"), (True, "want_join")])
+def test_unarchive_channel_to_review(db: Session, private, expected):
+    """A public 'review' channel is read without the subscription; a private one needs it."""
+    if private:
+        ch = private_channel(db, "archived", "none", analyze_only=True)
+    else:
+        ch = review_channel(db)
+        archive_channel(db, ch)
+    unarchive_channel(db, ch)
+    assert (ch.status, ch.subscription) == ("review", expected)
+
+
+def test_unarchive_channel_keeps_joined(db: Session):
+    ch = status_channel(db, "archived", subscription="joined")
+    unarchive_channel(db, ch)
+    assert ch.subscription == "joined"
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("subscription", ["none", "want_join", "joined", "pending", "error"])
+def test_pause_and_resume_keep_subscription(db: Session, private, subscription):
+    if private:
+        ch = private_channel(db, "active", subscription, last_polled_at=NOW)
+    else:
+        ch = status_channel(db, "active", subscription=subscription, last_polled_at=NOW)
+    pause_channel(db, ch)
+    assert ch.subscription == subscription
+    resume_channel(db, ch)
+    assert (ch.status, ch.subscription) == ("active", subscription)

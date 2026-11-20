@@ -27,6 +27,22 @@ Routes of pause/resume/archive/unarchive (`web/routes/channels.py`): HTMX gets t
 - Idle channels are neither resolved, backfilled, polled nor re-checked; posts of idle channels (`paused`, `archived`, `rejected`) are not extracted (`_live_posts`, `core/extraction/step.py`) and stay `new` while the channel is idle.
 - Collection details (cursors, conditional `UPDATE` to `active`, re-check): `docs/architecture/telegram.md`.
 
+## Subscription
+`channels.subscription` (`CHANNEL_SUBSCRIPTIONS`): `none`, `want_join`, `joined`, `pending`, `want_leave`, `error`; desired and actual membership of the collector account.
+The admin and channel transitions only set `want_join`/`want_leave`/`none` (`mark_join`, `mark_leave` in `core/collector/subscriptions.py`, no Telethon); the worker joins and leaves.
+Needed (`wants_subscription`): status not `archived`/`rejected`, and private (`username IS NULL`) or `backfill`/`active`/`paused`. A public `new`/`review` channel is read without it.
+
+| Event | Before → after |
+|---|---|
+| private channel added (`queue_invite_channel`) | → `want_join` |
+| `approve_review` (public) | → `want_join` (`mark_join`: `joined`/`pending` stay); a private one is unchanged |
+| `archive_channel`, `reject_review` | `joined`/`pending` → `want_leave` (→ `none` if another row with the same `tg_id` holds `joined`/`pending`/`want_join`); `want_join`/`error` → `none` |
+| `unarchive_channel` | → `want_join` if `wants_subscription` (public to `paused`, any private); a public one back to `review` stays as is |
+| `pause_channel`, `resume_channel` | unchanged |
+| `retry_subscription` (admin retry, optional new invite) | `error` → `want_join` (`want_leave` if no longer needed) |
+
+`subscription_error` holds only the fixed `SUB_ERR_*` texts; it is cleared on every move to `want_join`/`want_leave`/`none`.
+
 ## Idle statuses
 Every channel-status selection is one of two kinds. A new selection picks its kind; a new status → check both lists (`docs/RECIPES.md` 2).
 

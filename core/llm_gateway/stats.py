@@ -20,10 +20,11 @@ FALLBACK_COST_DIGEST = 0.0005  # per input post of a digest
 
 
 def fallback_cost(purpose: str) -> float:
-    """Price per post without history: metric_only runs are cheaper than extraction."""
+    """Price per item without history: metric_only runs are cheaper than extraction;
+    a channel view is priced as a digest."""
     if base_purpose(purpose) == "metric_run":
         return FALLBACK_COST_METRIC_ONLY
-    if base_purpose(purpose) == "digest":
+    if base_purpose(purpose) in ("digest", "channel_view"):
         return FALLBACK_COST_DIGEST
     return FALLBACK_COST_EXTRACTION
 

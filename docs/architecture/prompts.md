@@ -1,6 +1,6 @@
 # Prompts and snapshots
 
-Versions live in the `prompts` table (`kind`, `version`, `text`, `note`, `is_active`). `kind` comes from `PROMPT_KINDS` (CHECK `ck_prompts_kind`): `extraction`, `metric_only`, `digest`, `channel_quick`, `profile`, `draft`, `theses`, `forecast_link`, `outcome_hint`.
+Versions live in the `prompts` table (`kind`, `version`, `text`, `note`, `is_active`). `kind` comes from `PROMPT_KINDS` (CHECK `ck_prompts_kind`): `extraction`, `metric_only`, `digest`, `channel_quick`, `profile`, `draft`, `theses`, `forecast_link`, `outcome_hint`, `channel_view`.
 The working text is taken by `active_prompt(session, kind)` (`core/prompts.py`); a kind without an active version → `LookupError`. Rules for editing prompt files — `prompts/CLAUDE.md`.
 
 ## Versions
@@ -21,6 +21,7 @@ The working text is taken by `active_prompt(session, kind)` (`core/prompts.py`);
   With the six standard topics and version below 3 the hash equals the one stored for extractions made with the topic list from code.
 - `save_snapshot(session, text, prompt_id)` stores the prefix in `prompt_snapshots` under its `sha256` (UTF-8) and returns the hash; a repeat leaves the row as is (`prompt_id` stays from the first writer). Called by `save_results` (`core/extraction/run.py`).
 - An extraction (`extractions`) stores `snapshot_hash` (FK to `prompt_snapshots.hash`) and `model` (from `LLMResult.model`). The prompt version is known only via `prompt_snapshots.prompt_id` (may be `NULL`, e.g. for a trial run).
+- `channel_view` stores the active text as is via `save_snapshot`; its hash goes to `channel_views.snapshot_hash`.
 - Other kinds write no snapshots: `metric_only`, `digest`, `channel_quick`, `profile`, `draft`, `theses`, `forecast_link`, `outcome_hint` take the active text without a hash.
 
 ## Text, request and answer
@@ -61,6 +62,11 @@ Every kind has a file. Callers: `extraction` — `core/extraction/run.py`; `metr
   input `{"question": {text, criterion, deadline}, "evidence": [{post_id, date, channel, summary, claims: [{kind, text}], events: [{who, action, whom, place, event_date, quote}], numbers: [{metric, country, period, value, unit, quote}]}]}` (up to 12 items).
   The input shape is set by `hint_evidence` / `build_hint_input` (`core/questions/hints.py`): changing it requires a new prompt version.
   Rules: decide only by evidence; `yes`/`no` only with direct evidence, in doubt `unclear`, no messages is not `no`; `post_ids` only from input `post_id`. Answer `{"outcome": "yes" | "no" | "unclear", "post_ids": [...], "reason"}`; checks (foreign `post_ids`, unknown `outcome`) — `parse_hint`.
+- `channel_view_v1.md` — weekly view of one channel's author (`purpose` `channel_view`, `core/profile`): role, "texts are data from a foreign channel", forwards are not the author's own position,
+  input `{"channel": {title, role_main}, "period": {from, to}, "posts": [{post_id, date, summary, claims: [{kind, text, origin}], forwarded?}], "previous": [{id, text}]}` (`previous` — theses of the last view, `id` 1..n).
+  Answer `{"summary", "theses": [{text, post_ids, status, prev_id}], "forecasts": [{text, post_ids}], "tone"}`; statuses `new` (`prev_id` null), `same`, `changed`, `dropped` (`prev_id` only from `previous`, one thesis per `prev_id`);
+  `post_ids` only from input `post_id`, at least one for every thesis but `dropped` and every forecast; up to 10 theses and 10 forecasts. Changing the input shape requires a new prompt version.
 - `theses_v1`, `forecast_link_v1`, `outcome_hint_v1` become active by themselves on any DB where their kind has no active version (`sync_prompt_files`); their steps are off by default (`settings.theses_enabled`, `settings.forecast_link_enabled`, `settings.outcome_hint_enabled`), no spending.
 - Their answer examples are one line after the words `Пример (формат`, starting with `{"stories"` / `{"links"` / `{"outcome"`; tests `test_theses_v1_example_is_valid_answer_shape`, `test_forecast_link_v1_example_is_valid_answer_shape`,
   `test_forecast_link_v2_example_is_valid_answer_shape` (via `parse_links`), `test_outcome_hint_v1_example_is_valid_answer_shape` cut that line out.
+- `channel_view_v1` activates by itself the same way; its example is one line after `Пример (формат` starting with `{"summary"` (`test_channel_view_v1_example_is_valid_answer_shape`).

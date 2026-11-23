@@ -29,7 +29,7 @@ from core.collector.subscriptions import (
     retry_subscription,
 )
 from core.config import get_settings
-from core.db.models import Channel, Extraction, Forecast, Post, Setting
+from core.db.models import Channel, ChannelView, Extraction, Forecast, Post, Setting
 from core.db.settings import get_setting
 from core.extraction.step import retry_errors
 from core.forecasts import CALIBRATION_MIN, MIN_RATED, calibration, channel_ratings
@@ -37,10 +37,14 @@ from core.llm_gateway import BudgetExceeded, LLMBadResponse, LLMError, PeakHours
 from core.llm_gateway.pricing import month_start
 from core.llm_gateway.stats import estimate_cost
 from core.metrics.aggregate import channel_charts
+from core.profile.positions import POSITIONS_PAGE_SIZE, story_positions
 from core.profile.profile import build_profile
+from core.profile.trust import TRUST_DAYS, TRUST_MIN_CLAIMS, TRUST_MIN_POSTS, channel_trust
+from core.profile.view import VIEW_ATTEMPTS_KEY, VIEW_DAYS, ViewSchemaError, build_view
 from core.questions.graph import author_consistency
 from core.topics import load_topics
 from web.deps import LlmDep, SessionDep
+from web.routes.posts import ORIGIN_LABELS
 from web.templating import status_label, templates
 
 PAGE_SIZE = 50
@@ -62,6 +66,15 @@ TAB_STATUSES: dict[str, tuple[str, ...]] = {
     "rejected": ("rejected",),
 }
 TAB_LABELS = (("work", "В работе"), ("archive", "Архив"), ("rejected", "Отклонённые"))
+# The "Взгляд автора" tab: older views per page and the thesis status badges (label, tone).
+VIEW_HISTORY_PAGE_SIZE = 20
+VIEW_STATUS_BADGES = {
+    "new": ("новый", "ok"),
+    "same": ("без изменений", "muted"),
+    "changed": ("изменился", "warn"),
+    "dropped": ("снят", "fail"),
+}
+VIEW_NO_INPUT = f"За {VIEW_DAYS} дней нет разобранных постов — срез не построен."
 
 router = APIRouter()
 
@@ -553,6 +566,184 @@ def rating_context(session: Session, channel: Channel) -> dict:
     }
 
 
+def trust_context(session: Session, channel: Channel) -> dict:
+    """Context of the shares under the rating in «Насколько верить»: `channel_trust` for now."""
+    return {
+        "trust": channel_trust(session, channel.id, datetime.now(UTC)),
+        "trust_days": TRUST_DAYS,
+        "trust_min_claims": TRUST_MIN_CLAIMS,
+        "trust_min_posts": TRUST_MIN_POSTS,
+        "origin_labels": ORIGIN_LABELS,
+    }
+
+
+def positions_context(
+    session: Session, channel: Channel, topic: str | None = None, page: int = 1
+) -> dict:
+    """Context of the "Позиции" tab: one page of `story_positions`, the topic filter, the pager
+    and the hint that theses (stance changes) are off. An unknown topic is ignored."""
+    topic_list = load_topics(session)
+    topic = (topic or "").strip()
+    if topic not in {t["code"] for t in topic_list}:
+        topic = ""
+    page = max(page, 1)
+    rows, total = story_positions(session, channel.id, topic or None, page)
+
+    def query_string(target_page: int) -> str:
+        params = {"topic": topic} if topic else {}
+        if target_page > 1:
+            params["page"] = str(target_page)
+        return "?" + urlencode(params) if params else ""
+
+    return {
+        "channel_id": channel.id,
+        "rows": rows,
+        "total": total,
+        "page": page,
+        "qs_prev": query_string(page - 1) if page > 1 else None,
+        "qs_next": query_string(page + 1) if page * POSITIONS_PAGE_SIZE < total else None,
+        "topic": topic,
+        "topics": [(t["code"], t["title"]) for t in topic_list],
+        "theses_off": get_setting(session, "theses_enabled", False) is not True,
+    }
+
+
+def _view_post_ids(content: dict) -> set[int]:
+    """All `post_ids` of a view's theses and forecasts (ints only)."""
+    ids: set[int] = set()
+    for key in ("theses", "forecasts"):
+        items = content.get(key)
+        for item in items if isinstance(items, list) else []:
+            post_ids = item.get("post_ids") if isinstance(item, dict) else None
+            for pid in post_ids if isinstance(post_ids, list) else []:
+                if isinstance(pid, int) and not isinstance(pid, bool):
+                    ids.add(pid)
+    return ids
+
+
+def _view_item(row: ChannelView, links: dict[int, dict]) -> dict:
+    """One `channel_views` row for the template; post ids not of the channel are dropped."""
+    content = row.content if isinstance(row.content, dict) else {}
+
+    def posts(item: dict) -> list[dict]:
+        post_ids = item.get("post_ids")
+        return [
+            links[pid]
+            for pid in (post_ids if isinstance(post_ids, list) else [])
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid in links
+        ]
+
+    theses = []
+    for item in content.get("theses") or []:
+        if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+            continue
+        status = item.get("status")
+        label, tone = VIEW_STATUS_BADGES.get(status, (str(status), "muted"))
+        prev_text = item.get("prev_text")
+        theses.append(
+            {
+                "text": item["text"],
+                "label": label,
+                "tone": tone,
+                "prev_text": prev_text if isinstance(prev_text, str) else None,
+                "posts": posts(item),
+            }
+        )
+    forecasts = [
+        {"text": item["text"], "posts": posts(item)}
+        for item in content.get("forecasts") or []
+        if isinstance(item, dict) and isinstance(item.get("text"), str)
+    ]
+    left = content.get("left_posts")
+    return {
+        "id": row.id,
+        "created_at": row.created_at,
+        "period_from": row.period_from,
+        "period_to": row.period_to,
+        "model": row.model,
+        "cost_usd": row.cost_usd,
+        "summary": content.get("summary") if isinstance(content.get("summary"), str) else "",
+        "tone": content.get("tone") if isinstance(content.get("tone"), str) else "",
+        "theses": theses,
+        "forecasts": forecasts,
+        "left_posts": left if isinstance(left, int) and not isinstance(left, bool) else 0,
+    }
+
+
+def _view_attempt_error(session: Session, channel: Channel, latest: ChannelView | None):
+    """The worker step's last failed attempt for the channel (`settings.channel_view_attempts`):
+    `{"error", "at", "count"}`, or None if there is none or a view was built after it."""
+    record = get_setting(session, VIEW_ATTEMPTS_KEY)
+    channels = record.get("channels") if isinstance(record, dict) else None
+    entry = channels.get(str(channel.id)) if isinstance(channels, dict) else None
+    if not isinstance(entry, dict) or not entry.get("error"):
+        return None
+    try:
+        at = datetime.fromisoformat(entry.get("last_at"))
+    except (TypeError, ValueError):
+        at = None
+    if at is not None and at.tzinfo is None:
+        at = at.replace(tzinfo=UTC)
+    if latest is not None and at is not None and latest.created_at >= at:
+        return None
+    return {"error": str(entry["error"]), "at": at, "count": entry.get("count")}
+
+
+def view_context(
+    session: Session,
+    channel: Channel,
+    page: int = 1,
+    message: str | None = None,
+    error: str | None = None,
+) -> dict:
+    """Context of the "Взгляд автора" tab: the latest view, one page of older views
+    (`VIEW_HISTORY_PAGE_SIZE`), the step's last failed attempt and the rebuild price.
+    Post links come from `posts` of this channel; ids from the model answer that are not
+    there are dropped (the answer is data)."""
+    page = max(page, 1)
+    order = (ChannelView.created_at.desc(), ChannelView.id.desc())
+    where = ChannelView.channel_id == channel.id
+    latest = session.scalar(select(ChannelView).where(where).order_by(*order).limit(1))
+    total = session.scalar(select(func.count(ChannelView.id)).where(where)) or 0
+    history = list(
+        session.scalars(
+            select(ChannelView)
+            .where(where)
+            .order_by(*order)
+            .offset(1 + (page - 1) * VIEW_HISTORY_PAGE_SIZE)
+            .limit(VIEW_HISTORY_PAGE_SIZE)
+        )
+    )
+    rows = ([latest] if latest is not None else []) + history
+    ids: set[int] = set()
+    for row in rows:
+        if isinstance(row.content, dict):
+            ids |= _view_post_ids(row.content)
+    links: dict[int, dict] = {}
+    if ids:
+        found = session.execute(
+            select(Post.id, Post.tg_msg_id, Post.url).where(
+                Post.id.in_(ids), Post.channel_id == channel.id
+            )
+        ).all()
+        links = {pid: {"label": f"пост {msg_id}", "url": url} for pid, msg_id, url in found}
+    history_total = max(total - 1, 0)
+    return {
+        "channel_id": channel.id,
+        "latest": _view_item(latest, links) if latest is not None else None,
+        "history": [_view_item(row, links) for row in history],
+        "history_total": history_total,
+        "page": page,
+        "prev_page": page - 1 if page > 1 else None,
+        "next_page": page + 1 if page * VIEW_HISTORY_PAGE_SIZE < history_total else None,
+        "attempt": _view_attempt_error(session, channel, latest),
+        "estimate": estimate_cost(session, "channel_view", 1),
+        "days": VIEW_DAYS,
+        "message": message,
+        "error": error,
+    }
+
+
 def consistency_context(session: Session, channel: Channel) -> dict:
     """Context of the "Связность прогнозов" block: contradictions of the channel's positions with
     confirmed question edges (empty list without questions or edges)."""
@@ -645,9 +836,13 @@ def channel_page(
     context.update(progress_context(session, channel))
     context.update(profile_context(session, channel))
     context.update(rating_context(session, channel))
+    context.update(trust_context(session, channel))
     context.update(consistency_context(session, channel))
     context.update(retry_context(session, channel))
     context["card"] = card_context(session, channel)
+    # `topic` and `page` of the page belong to the feed; the tab pages via its own fragment.
+    context["positions"] = positions_context(session, channel, None, 1)
+    context["view"] = view_context(session, channel, 1)
     context["charts"] = channel_charts(session, channel_id)
     context["invite"] = invite_state(session, channel)
     return templates.TemplateResponse(request, "channel.html", context)
@@ -944,3 +1139,73 @@ def channel_posts(
         session, channel_id, q, date_from, date_to, page, forecast, topic, reviewed
     )
     return templates.TemplateResponse(request, "_posts.html", context)
+
+
+@router.get("/channels/{channel_id}/positions", response_class=HTMLResponse)
+def channel_positions(
+    request: Request,
+    channel_id: int,
+    session: SessionDep,
+    topic: str | None = None,
+    page: Annotated[int, Query(ge=1, le=10_000)] = 1,
+):
+    """The "Позиции" tab alone: the HTMX target of its topic filter and pager."""
+    channel = _get_channel(session, channel_id)
+    context = {"positions": positions_context(session, channel, topic, page)}
+    return templates.TemplateResponse(request, "_channel_positions.html", context)
+
+
+def _render_view(
+    request: Request,
+    session: Session,
+    channel: Channel,
+    page: int = 1,
+    message: str | None = None,
+    error: str | None = None,
+    status_code: int = 200,
+):
+    context = {"view": view_context(session, channel, page, message, error)}
+    return templates.TemplateResponse(
+        request, "_channel_view.html", context, status_code=status_code
+    )
+
+
+@router.get("/channels/{channel_id}/view", response_class=HTMLResponse)
+def channel_view(
+    request: Request,
+    channel_id: int,
+    session: SessionDep,
+    page: Annotated[int, Query(ge=1, le=10_000)] = 1,
+):
+    """The "Взгляд автора" tab alone: the HTMX target of its pager."""
+    channel = _get_channel(session, channel_id)
+    return _render_view(request, session, channel, page)
+
+
+@router.post("/channels/{channel_id}/view/rebuild", response_class=HTMLResponse)
+def channel_view_rebuild(request: Request, channel_id: int, session: SessionDep, llm: LlmDep):
+    """Build the channel's view now (synchronously, `daily`); the step's attempts are untouched.
+    Answers with the tab block; gateway errors and no input posts → rollback and 400."""
+    channel = _get_channel(session, channel_id)
+
+    def fail(text: str):
+        session.rollback()
+        return _render_view(request, session, channel, error=text, status_code=400)
+
+    try:
+        # The LLM call goes first: the gateway commits the session after writing llm_usage.
+        row = build_view(session, channel, llm, datetime.now(UTC), "daily")
+    except BudgetExceeded:
+        return fail("Месячный лимит расходов на LLM исчерпан.")
+    except PeakHoursDeferred:
+        return fail("Сейчас часы пик: вызов отложен, попробуйте позже.")
+    except (LLMBadResponse, ViewSchemaError) as e:
+        return fail(f"Модель ответила неверно дважды подряд: {e}")
+    except LLMError as e:
+        return fail(f"Ошибка обращения к LLM: {e}")
+    except LookupError:
+        return fail("Нет активного промпта «Взгляд автора».")
+    if row is None:
+        return fail(VIEW_NO_INPUT)
+    session.commit()
+    return _render_view(request, session, channel, message="Срез обновлён.")

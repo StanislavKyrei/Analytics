@@ -26,7 +26,7 @@ Reactions of these steps to the other gateway exceptions: `docs/architecture/llm
 - Calibration (`calibration(session, channel_id=None)`, `CalibrationRow`): visible forecasts with outcome `yes`/`no` and a `confidence_level`, each in its own frame (its probability and outcome, no collapse by question).
 - One row per level, plus the `без оговорок` row last (`confidence_level = PLAIN_LEVEL` (4) and an empty or whitespace-only `hedge`; a subset of the level 4 row). A row: closed count `n`, share come true, mean probability (over forecasts with one, else `None`).
 - A row is returned from `CALIBRATION_MIN` (5) closed forecasts. Shown on the `Калибровка` tab of `/forecasts` (`tab=calibration`, filter `channel_id`; table and ECharts: bars — share come true, line — mean probability, axis — level).
-- Also a table in the `Рейтинг точности` block of the channel page.
+- Also a table in the `Рейтинг точности` block of the channel page (inside the `Насколько верить` card, `docs/architecture/channel-profile.md`).
 - Pages: the table is `_calibration_table.html`, the chart `#calibration-chart` gets `calibration_chart` via `tojson`; the `rating` tab has the `Навык` column.
   On the channel page (`#channel-rating`) `rating_context` passes `calibration_rows` and `calibration_min`.
 

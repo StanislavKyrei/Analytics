@@ -30,6 +30,7 @@ from core.llm_gateway.stats import (
     spent_by_day,
     spent_by_purpose,
 )
+from core.profile.view import VIEW_SCHEDULE_KEY, view_schedule
 from core.topics import load_topics
 from web.deps import SessionDep
 from web.templating import templates
@@ -381,6 +382,31 @@ def parse_digest_times(raw: str) -> dict:
     return {"digest_times": sorted(times)}
 
 
+# Weekdays of the "Взгляд автора: расписание" select: ISO number (1 = Monday) -> label.
+WEEKDAYS = (
+    (1, "Пн"),
+    (2, "Вт"),
+    (3, "Ср"),
+    (4, "Чт"),
+    (5, "Пт"),
+    (6, "Сб"),
+    (7, "Вс"),
+)
+
+
+def parse_channel_view(weekday_raw: str, time_raw: str) -> dict:
+    """('1', '6:00') -> {"channel_view_schedule": {"weekday": 1, "time": "06:00"}}."""
+    weekday = (weekday_raw or "").strip()
+    if weekday not in {str(n) for n, _ in WEEKDAYS}:
+        raise ValueError("«День недели»: выберите день от понедельника до воскресенья.")
+    token = (time_raw or "").strip()
+    match = TIME_RE.match(token)
+    if not match:
+        raise ValueError(f"«{token}»: время должно быть в формате ЧЧ:ММ (00:00–23:59).")
+    time_text = f"{int(match[1]):02d}:{match[2]}"
+    return {VIEW_SCHEDULE_KEY: {"weekday": int(weekday), "time": time_text}}
+
+
 def is_number(value: object) -> bool:
     return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
 
@@ -498,6 +524,7 @@ SECTIONS = (
     "topics",
     "steps",
     "collection",
+    "channel_view",
 )
 # Paid worker steps the author switches on here: (settings key, label, purpose). The key is a
 # bool, `False` by default in code; the step itself reads it first (`get_setting(..., False)`).
@@ -505,6 +532,7 @@ STEP_TOGGLES = [
     ("theses_enabled", "Тезисы", "theses"),
     ("forecast_link_enabled", "Привязка прогнозов", "forecast_link"),
     ("outcome_hint_enabled", "Подсказка исходов", "outcome_hint"),
+    ("channel_view_enabled", "Взгляд автора", "channel_view"),
 ]
 # Prices and peak hours are edited on the model card (/llm); parse_prices, parse_peak_hours and
 # PRICE_FIELDS are shared with it.
@@ -558,6 +586,9 @@ def section_form(session: Session, name: str) -> dict:
             "concurrency": str(collect_concurrency(session)),
             "pause": fmt_num(request_pause(session)),
         }
+    if name == "channel_view":
+        schedule = view_schedule(session)
+        return {"weekday": str(schedule["weekday"]), "time": schedule["time"]}
     return {"text": "\n".join(get_setting(session, name, []) or [])}
 
 
@@ -579,6 +610,8 @@ def section_state(
         state["scale"] = sorted(scale, key=lambda r: -r["level"])
     if name == "steps":
         state["rows"] = step_rows(session)
+    if name == "channel_view":
+        state["weekdays"] = WEEKDAYS
     return state
 
 
@@ -730,6 +763,14 @@ def save_collection(
     return apply(
         request, session, "collection", raw, lambda: parse_collection(poll, concurrency, pause)
     )
+
+
+@router.post("/settings/channel-view", response_class=HTMLResponse)
+def save_channel_view(
+    request: Request, session: SessionDep, weekday: str = Form(""), time: str = Form("")
+):
+    raw = {"weekday": weekday, "time": time}
+    return apply(request, session, "channel_view", raw, lambda: parse_channel_view(weekday, time))
 
 
 @router.post("/settings/topics", response_class=HTMLResponse)

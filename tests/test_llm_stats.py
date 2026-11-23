@@ -5,10 +5,12 @@ import pytest
 from core.db.models import LlmUsage
 from core.db.settings import get_setting, set_setting
 from core.llm_gateway.stats import (
+    FALLBACK_COST_DIGEST,
     FALLBACK_COST_EXTRACTION,
     avg_cost_per_item,
     cache_share,
     estimate_cost,
+    fallback_cost,
     model_stats,
     month_spent,
     spent_by_day,
@@ -233,3 +235,9 @@ def test_model_stats_without_ok_calls_or_items(db):
     assert stats["avg_post_cost"] is None
     assert stats["avg_input"] is None
     assert stats["avg_output"] is None
+
+
+def test_channel_view_fallback_cost_is_the_digest_price(db):
+    assert fallback_cost("channel_view") == FALLBACK_COST_DIGEST
+    # No history: the estimate of one view uses the digest fallback.
+    assert estimate_cost(db, "channel_view", 1) == pytest.approx(FALLBACK_COST_DIGEST)

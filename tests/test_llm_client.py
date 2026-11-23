@@ -676,3 +676,7 @@ def test_forecast_link_has_its_own_max_tokens_entry():
 
 def test_outcome_hint_has_its_own_max_tokens_entry():
     assert client_module.MAX_TOKENS["outcome_hint"] == 2000
+
+
+def test_channel_view_has_its_own_max_tokens_entry():
+    assert client_module.MAX_TOKENS["channel_view"] == 4000

@@ -1,16 +1,17 @@
 # Migrations
 
-Files: `core/db/migrations/versions/`, a linear chain `0001` → `0027`; each has a `downgrade`. `web` runs `alembic upgrade head` on start (`make migrate` — by hand). How to write a new one: `core/db/migrations/CLAUDE.md`.
+Files: `core/db/migrations/versions/`, a linear chain `0001` → `0028`; each has a `downgrade`. `web` runs `alembic upgrade head` on start (`make migrate` — by hand). How to write a new one: `core/db/migrations/CLAUDE.md`.
 
 | No. | File | What it changes |
 |---|---|---|
-| 0025 | `0025_channel_archived.py` | `ck_channels_status` + `archived`. No tables or columns; `uq_channels_username_live` unchanged (an archived channel is live); `downgrade` moves `archived` channels to `paused` before re-creating the CHECK |
 | 0026 | `0026_channel_subscription.py` | `channels`: `subscription` (NOT NULL, default `none`, CHECK `ck_channels_subscription`), `subscription_error`, `subscription_at`, |
 | | | `subscribed_account_id` (FK `tg_accounts.id` SET NULL), `access_hash`; table `channel_invites` (`channel_id` FK CASCADE, unique; `invite_enc`; closed to MCP); |
 | | | global unique `channels_tg_id_key` → partial `uq_channels_tg_id_live`; `backfill`/`active`/`paused` get `want_join`. |
 | | | `downgrade` drops the table and columns, clears `tg_id` of rejected duplicates, restores `channels_tg_id_key` |
 | 0027 | `0027_collect_settings.py` | `settings` only: `poll_interval_hours` → `poll_interval_minutes` (missing, 3 or not a positive number → 20; else `round(hours*60)`, at least 5), |
 | | | `collect_concurrency` = 3 (`ON CONFLICT DO NOTHING`). `downgrade` writes `poll_interval_hours` = minutes / 60 and deletes both new keys |
+| 0028 | `0028_channel_views.py` | table `channel_views` (`channel_id` FK `channels`, `snapshot_hash` FK `prompt_snapshots.hash`, no cascade; `content` JSONB; `cost_usd` default 0; |
+| | | index `ix_channel_views_channel_created`; closed to MCP); `ck_prompts_kind` + `channel_view`. `downgrade` drops the table and the `channel_view` prompts (snapshots lose the link) |
 
 Older migrations: `ls core/db/migrations/versions` and the file itself.
 
@@ -40,7 +41,8 @@ Repeated writes create no duplicates because writers upsert or `ON CONFLICT DO N
 
 ## Foreign keys and checks
 - No cascade (history never vanishes silently): children of `posts` (`post_versions` too), `gold_items.post_id`, `gold_runs.prompt_id`, `forecasts.question_id`;
-  `story_posts` / `theses` / `thesis_claims` → `stories`, `posts`, `digests`, `channels`; all `question_edges` FKs (questions are merged, never deleted).
+  `story_posts` / `theses` / `thesis_claims` → `stories`, `posts`, `digests`, `channels`; all `question_edges` FKs (questions are merged, never deleted);
+  `channel_views` → `channels`, `prompt_snapshots` (rows are only added).
 - `RESTRICT`: `tg_targets.bot_id` (a bot with targets), `llm_models.provider_id` (a provider with models).
 - `CASCADE`: `channel_invites.channel_id` (an invite is no history).
 - `SET NULL`: `channels.subscribed_account_id`, `drafts.target_id`, `llm_usage.model_id`, `gold_runs.model_id` (the name stays in `gold_runs.model`), `posts.origin_post_id`, `questions.merged_into_id`.

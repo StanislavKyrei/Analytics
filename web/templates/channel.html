@@ -11,7 +11,7 @@
 {% with htmx=false %}{% include "_channel_actions.html" %}{% endwith %}
 {% endcall %}
 
-{{ ui.tabs([("overview", "Обзор", "#overview", None), ("metrics", "Метрики и точность", "#metrics", None), ("feed", "Посты", "#feed", None)], "overview") }}
+{{ ui.tabs([("overview", "Обзор", "#overview", None), ("positions", "Позиции", "#positions", None), ("view", "Взгляд автора", "#view", None), ("metrics", "Метрики и точность", "#metrics", None), ("feed", "Посты", "#feed", None)], "overview") }}
 
 <div class="grid-2 asym aside-first">
   <aside class="aside-sticky">
@@ -48,9 +48,10 @@
     </div>
 
     <div class="card">
-      <div class="card-header"><h2>Рейтинг точности</h2></div>
+      <div class="card-header"><h2>Насколько верить</h2></div>
       <div class="card-body">
         <div id="channel-rating">
+        <h3>Рейтинг точности</h3>
         {% if rating is none %}
         {{ ui.empty("Исходов пока нет.") }}
         {% elif not rating.shown %}
@@ -67,6 +68,29 @@
         <p class="hint">Точность высказанных прогнозов, а не предсказательная сила. Brier: чем меньше, тем точнее. Навык больше 0 — лучше прогноза базовой частотой по всем каналам.</p>
         <h3>Калибровка</h3>
         {% include "_calibration_table.html" %}
+        </div>
+        <div id="channel-trust">
+        <h3>Посты и утверждения за {{ trust_days }} дней</h3>
+        {% if trust.few_data %}
+        <p>{{ ui.badge("мало данных", "warn") }}</p>
+        {% endif %}
+        {#- under few data only the counts: a share of a handful says little -#}
+        {% macro share(value, count, total) -%}
+        {%- if not trust.few_data %}{{ (value * 100)|round|int }}% · {% endif %}{{ count }} из {{ total }}
+        {%- endmacro %}
+        <dl class="info">
+          <dt>Репосты</dt><dd>{{ share(trust.repost_share, trust.reposts, trust.posts) }}</dd>
+          <dt>Цитата не найдена</dt><dd>{{ share(trust.quote_failed_share, trust.quote_failed, trust.claims) }}</dd>
+        </dl>
+        <p class="meta">Происхождение утверждений с найденной цитатой (n = {{ trust.confirmed }})</p>
+        {% if not trust.few_data %}
+        <dl class="info">
+          {% for key, value in trust.origins.items() %}
+          <dt>{{ origin_labels.get(key, "не указан") }}</dt><dd>{{ (value * 100)|round|int }}%</dd>
+          {% endfor %}
+        </dl>
+        {% endif %}
+        <p class="hint">По дате поста; «мало данных» — меньше {{ trust_min_posts }} постов или {{ trust_min_claims }} утверждений: тогда только числа, без долей. «Цитата не найдена» — цитата утверждения не нашлась в тексте поста.</p>
         </div>
       </div>
     </div>
@@ -104,6 +128,18 @@
       <div id="channel-profile">
       {% include "_profile.html" %}
       </div>
+    </div>
+
+    <div id="positions">
+      <h2>Позиции в сюжетах</h2>
+      <p class="hint">Последняя позиция канала в каждом сюжете по сводкам; «позиция изменилась» — канал сменил сторону по тезису сюжета.</p>
+      {% include "_channel_positions.html" %}
+    </div>
+
+    <div id="view">
+      <h2>Взгляд автора</h2>
+      <p class="hint">Еженедельный срез позиций канала по его постам за {{ view.days }} дней: тезисы, прогнозы, тон и что изменилось с прошлого среза.</p>
+      {% include "_channel_view.html" %}
     </div>
 
     <div id="metrics">

@@ -345,6 +345,84 @@ def test_collection_foreign_origin_is_rejected(client: TestClient, db: Session):
     assert collect_snapshot(db) == before
 
 
+def test_channel_view_section_shows_default(client: TestClient, db: Session):
+    html = client.get("/settings").text
+    assert 'hx-post="/settings/channel-view"' in html
+    assert "Взгляд автора: расписание" in html
+    assert '<option value="1" selected>Пн</option>' in html
+    assert '<option value="7">Вс</option>' in html
+    assert 'name="time" value="06:00"' in html
+
+
+@pytest.mark.parametrize(
+    "garbage",
+    ["x", {"weekday": 8, "time": "07:00"}, {"weekday": 3, "time": "25:00"}, {"weekday": True}],
+)
+def test_channel_view_section_shows_reader_values_for_garbage(
+    client: TestClient, db: Session, garbage
+):
+    set_setting(db, "channel_view_schedule", garbage)
+    db.commit()
+    html = client.get("/settings").text
+    assert '<option value="1" selected>Пн</option>' in html
+    assert 'name="time" value="06:00"' in html
+
+
+def test_save_channel_view(client: TestClient, db: Session):
+    response = client.post("/settings/channel-view", data={"weekday": "5", "time": " 7:30 "})
+    assert response.status_code == 200
+    assert "Сохранено" in response.text
+    assert get_setting(db, "channel_view_schedule") == {"weekday": 5, "time": "07:30"}
+    assert '<option value="5" selected>Пт</option>' in response.text
+    assert 'name="time" value="07:30"' in response.text
+
+
+def test_save_channel_view_htmx_returns_section_only(client: TestClient, db: Session):
+    response = client.post(
+        "/settings/channel-view", data={"weekday": "7", "time": "23:59"}, headers=HX
+    )
+    assert response.status_code == 200
+    assert response.text.lstrip().startswith('<section id="sec-channel_view">')
+    assert "<html" not in response.text and "Сохранено" in response.text
+    assert get_setting(db, "channel_view_schedule") == {"weekday": 7, "time": "23:59"}
+
+
+@pytest.mark.parametrize(
+    ("weekday", "time", "text"),
+    [
+        ("3", "24:00", "«24:00»: время должно быть в формате ЧЧ:ММ (00:00–23:59)."),
+        ("3", "7", "«7»: время должно быть в формате ЧЧ:ММ (00:00–23:59)."),
+        ("3", "", "время должно быть в формате ЧЧ:ММ"),
+        ("0", "06:00", "«День недели»: выберите день от понедельника до воскресенья."),
+        ("8", "06:00", "«День недели»: выберите день от понедельника до воскресенья."),
+        ("", "06:00", "«День недели»: выберите день от понедельника до воскресенья."),
+    ],
+)
+def test_channel_view_rejected(client: TestClient, db: Session, weekday, time, text):
+    set_setting(db, "channel_view_schedule", {"weekday": 2, "time": "05:00"})
+    db.commit()
+    before = snapshot(db)
+    response = client.post(
+        "/settings/channel-view", data={"weekday": weekday, "time": time}, headers=HX
+    )
+    assert response.status_code == 400
+    assert response.text.lstrip().startswith('<section id="sec-channel_view">')
+    assert text in response.text
+    assert f'name="time" value="{time}"' in response.text  # the rejected input is shown again
+    assert get_setting(db, "channel_view_schedule") == {"weekday": 2, "time": "05:00"}
+    assert snapshot(db) == before
+
+
+def test_channel_view_foreign_origin_is_rejected(client: TestClient, db: Session):
+    response = client.post(
+        "/settings/channel-view",
+        data={"weekday": "3", "time": "08:00"},
+        headers={"Origin": "http://evil.example"},
+    )
+    assert response.status_code == 403
+    assert get_setting(db, "channel_view_schedule") is None
+
+
 def price_data(**override) -> dict:
     data = {"input": "0.15", "input_cached": "0.003", "output": "0.6", "peak_multiplier": "2"}
     return data | override
@@ -643,6 +721,13 @@ def test_steps_section_shows_spend_by_purpose(client: TestClient, db: Session):
             "enabled": False,
             "spent": pytest.approx(0.125),
         },
+        {
+            "key": "channel_view_enabled",
+            "label": "Взгляд автора",
+            "purpose": "channel_view",
+            "enabled": False,
+            "spent": pytest.approx(0.0),
+        },
     ]
     html = client.post("/settings/steps", data={}, headers=HX).text
     assert "$0.7500" in html and "$1.50" in html and "$0.1250" in html
@@ -675,6 +760,21 @@ def test_outcome_hint_toggle_is_off_by_default_and_saved(client: TestClient, db:
 
     client.post("/settings/steps", data={"enabled": ["theses_enabled"]})
     assert get_setting(db, "outcome_hint_enabled") is False
+
+
+def test_channel_view_toggle_is_off_by_default_and_saved(client: TestClient, db: Session):
+    html = client.get("/settings").text
+    assert re.search(r'<input type="checkbox" name="enabled" value="channel_view_enabled">', html)
+    assert "Взгляд автора" in html
+    assert get_setting(db, "channel_view_enabled") is None
+
+    client.post("/settings/steps", data={"enabled": ["channel_view_enabled"]})
+    assert get_setting(db, "channel_view_enabled") is True
+    assert get_setting(db, "theses_enabled") is False
+    assert 'value="channel_view_enabled" checked' in client.get("/settings").text
+
+    client.post("/settings/steps", data={"enabled": ["theses_enabled"]})
+    assert get_setting(db, "channel_view_enabled") is False
 
 
 def test_saved_roles_feed_channel_form(client: TestClient, db: Session):

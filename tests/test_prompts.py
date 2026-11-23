@@ -366,6 +366,7 @@ def test_v2_files_load_inactive_next_to_active_v1(db, tmp_path):
         ("theses", 1),
         ("forecast_link", 1),
         ("outcome_hint", 1),
+        ("channel_view", 1),
         ("forecast_link", 2),
         ("extraction", 3),
         ("digest", 3),
@@ -760,3 +761,74 @@ def test_outcome_hint_v1_becomes_active_by_itself_on_any_database(db, tmp_path):
     assert inserted == [("outcome_hint", 1)]
     assert _versions(db, "outcome_hint") == [(1, True)]
     assert active_prompt(db, "outcome_hint").text == _outcome_hint_v1_text()
+
+
+def _channel_view_v1_text() -> str:
+    return (DEFAULT_PROMPTS_DIR / "channel_view_v1.md").read_text(encoding="utf-8")
+
+
+def test_channel_view_v1_file_text():
+    text = _channel_view_v1_text()
+
+    assert "JSON" in text and "Верни только JSON" in text
+    assert "данные из чужого канала" in text
+    # The request and answer keys are described.
+    request = text.split("## Что в запросе")[1].split("## Как составлять срез")[0]
+    for name in (
+        "channel",
+        "title",
+        "role_main",
+        "period",
+        "from",
+        "to",
+        "posts",
+        "post_id",
+        "date",
+        "summary",
+        "claims",
+        "kind",
+        "text",
+        "origin",
+        '"forwarded": true',
+        "previous",
+        "id",
+    ):
+        assert name in request
+    answer = text.split("## Формат ответа")[1]
+    for name in ("summary", "theses", "post_ids", "status", "prev_id", "forecasts", "tone"):
+        assert name in answer
+    for status in ("new", "same", "changed", "dropped"):
+        assert f'"{status}"' in answer
+    # The rules: prev_id only from previous, post ids only from the input.
+    statuses = text.split("## Статусы тезисов")[1].split("## post_ids")[0]
+    assert "prev_id бери только из поля id списка previous" in statuses
+    assert "Бери их только из поля post_id" in text
+
+
+def test_channel_view_v1_example_is_valid_answer_shape():
+    section = _channel_view_v1_text().split("Пример (формат")[1]
+    line = next(ln for ln in section.splitlines() if ln.startswith('{"summary"'))
+    data = json.loads(line)
+
+    assert data["summary"] and data["tone"]
+    for thesis in data["theses"]:
+        assert thesis["text"]
+        assert thesis["status"] in ("new", "same", "changed", "dropped")
+        assert (thesis["prev_id"] is None) == (thesis["status"] == "new")
+        assert thesis["post_ids"] and all(isinstance(i, int) for i in thesis["post_ids"])
+    for forecast in data["forecasts"]:
+        assert forecast["text"]
+        assert forecast["post_ids"] and all(isinstance(i, int) for i in forecast["post_ids"])
+
+
+def test_channel_view_v1_becomes_active_by_itself_on_any_database(db, tmp_path):
+    (tmp_path / "digest_v1.md").write_text("сводка", encoding="utf-8")
+    sync_prompt_files(db, tmp_path)
+    source = DEFAULT_PROMPTS_DIR / "channel_view_v1.md"
+    (tmp_path / "channel_view_v1.md").write_bytes(source.read_bytes())
+
+    inserted = sync_prompt_files(db, tmp_path)
+
+    assert inserted == [("channel_view", 1)]
+    assert _versions(db, "channel_view") == [(1, True)]
+    assert active_prompt(db, "channel_view").text == _channel_view_v1_text()

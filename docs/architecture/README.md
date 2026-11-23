@@ -15,7 +15,7 @@ Function and status names come from the code; on a mismatch the code is right.
 - `docs/architecture/metrics.md` — metrics: versions, `applies_to`, where values come from, recompute
 - `docs/architecture/settings.md` — keys of the `settings` table: meaning, default, readers and writers; the `/settings` page
 - `docs/architecture/digests.md` — digest schedule, input, build, persistent stories, theses
-- `docs/architecture/channel-profile.md` — channel quick analysis and profile
+- `docs/architecture/channel-profile.md` — channel quick analysis and profile; stance in stories (positions, stance changes), weekly author's view (`channel_views`, schedule, step), how far to trust (rating, quote and origin shares, reposts)
 - `docs/architecture/questions-forecasts.md` — forecasts, rating and calibration; questions: store, linking, graph, stats, outcome hints, pages
 - `docs/architecture/drafts-publishing.md` — drafts, publishing, Bot API
 - `docs/architecture/telegram.md` — Telegram accounts, bots, targets, notification routes, secret encryption, collector (client, FloodWait, tick, posts, origins)

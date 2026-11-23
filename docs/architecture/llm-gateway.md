@@ -60,6 +60,7 @@ The gateway always sends `max_tokens` (it caps the cost of a runaway answer): th
 | `ping` | 50 |
 | `theses`, `forecast_link` | 8000 (entries in `MAX_TOKENS`) |
 | `outcome_hint` | 2000 (entry in `MAX_TOKENS`) |
+| `channel_view` | 4000 (entry in `MAX_TOKENS`) |
 | others | 8000 (`DEFAULT_MAX_TOKENS`) |
 
 A new `purpose` without an entry in `MAX_TOKENS` gets 8000: a large answer will hit the limit.
@@ -104,10 +105,12 @@ Settings keys (read via `get_setting`), shared by all models:
 | `theses` | worker step `theses` (after `digest`) | `daily` |
 | `forecast_link` | worker step `forecast_link` (after `extraction`) | `daily` for stream forecasts, `backfill` for history |
 | `outcome_hint` | worker step `outcome_hint` (after `theses`) | `daily` |
+| `channel_view` | weekly channel view (`core/profile/view.py`): worker step; button on the channel page | `backfill` (step) / `daily` (button) |
 | `extraction_trial`, `metric_trial`, `digest_trial`, `profile_trial`, `draft_trial` | admin trial runs | `daily` |
 | `ping` | `python -m core.llm_gateway.ping` | `daily` |
 
 `theses`, `forecast_link`, `outcome_hint` have no trial run and no `estimate_cost` call, so they have no `BASE_PURPOSE` entry and fall under `FALLBACK_COST_EXTRACTION` in `fallback_cost`.
+`channel_view` has no trial run either; its button is estimated by `estimate_cost(session, "channel_view", 1)`, and without history `fallback_cost` gives the digest price `FALLBACK_COST_DIGEST`.
 `base_purpose` (`core/llm_gateway/purposes.py`, no imports; re-exported in `stats.py`) maps `*_trial` to the working purpose (`metric_trial` → `metric_run`):
 a trial is routed and priced by the history of the real purpose. `registry` does not import `stats` (`stats` imports `registry`).
 
@@ -174,7 +177,7 @@ Providers and models in the database, no `openai` and no network.
   (sum of costs ÷ sum of `items` over successful calls of `base_purpose`). Without `model_id` — the task's model (`registry.routed_model_id`);
   the history counts only rows of that model (`llm_usage.model_id`).
 - A model without history gets fallback per-post costs, even if another model has history: `FALLBACK_COST_EXTRACTION` 0.0005 (all but the two below),
-  `FALLBACK_COST_METRIC_ONLY` 0.0001 (`metric_run`), `FALLBACK_COST_DIGEST` 0.0005 (`digest`, per input post).
+  `FALLBACK_COST_METRIC_ONLY` 0.0001 (`metric_run`), `FALLBACK_COST_DIGEST` 0.0005 (`digest`, per input post; `channel_view`, per view).
 - `cache_share(session, purpose, model_id=None)` filters the same way.
 - `model_stats(session, now, days=30)` — per model with calls in the window: `calls`, `ok_share`, `cost`, `avg_post_cost` (`extraction` only, ok, `items > 0`),
   `avg_input` (`input_tokens + cached_tokens`) and `avg_output` over successful calls; models without calls are absent.

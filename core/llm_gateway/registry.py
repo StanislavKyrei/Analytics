@@ -34,6 +34,7 @@ ROUTE_KEYS = (
     "theses",
     "forecast_link",
     "outcome_hint",
+    "channel_view",
 )
 ROUTE_LABELS = {
     "default": "По умолчанию",
@@ -46,6 +47,7 @@ ROUTE_LABELS = {
     "theses": "Тезисы",
     "forecast_link": "Привязка прогнозов к вопросам",
     "outcome_hint": "Подсказка исходов",
+    "channel_view": "Взгляд автора",
 }
 
 MAX_NAME = 200

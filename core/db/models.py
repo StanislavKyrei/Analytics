@@ -42,6 +42,7 @@ PROMPT_KINDS = (
     "theses",
     "forecast_link",
     "outcome_hint",
+    "channel_view",
 )
 THESIS_STANCES = ("support", "oppose")
 EXTRACTION_REVIEWS = ("ok", "wrong")
@@ -792,4 +793,22 @@ class ThesisClaim(Base):
     channel_id: Mapped[int] = mapped_column(ForeignKey("channels.id"))
     stance: Mapped[str] = mapped_column(String)
     digest_id: Mapped[int] = mapped_column(ForeignKey("digests.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ChannelView(Base):
+    """A weekly LLM view of one channel's positions; rows are only added (history)."""
+
+    __tablename__ = "channel_views"
+    __table_args__ = (Index("ix_channel_views_channel_created", "channel_id", "created_at"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    channel_id: Mapped[int] = mapped_column(ForeignKey("channels.id"))
+    period_from: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    period_to: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # {summary, theses, forecasts, tone, input_posts, left_posts}.
+    content: Mapped[dict] = mapped_column(JSONB)
+    model: Mapped[str] = mapped_column(String)
+    snapshot_hash: Mapped[str] = mapped_column(ForeignKey("prompt_snapshots.hash"))
+    cost_usd: Mapped[float] = mapped_column(Float, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

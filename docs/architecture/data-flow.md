@@ -5,7 +5,7 @@ Chain: Telegram → `posts` → extraction → metric values and forecasts → d
 | Step | Module | Run by | Tables |
 |---|---|---|---|
 | Queue a channel | `core/collector/channels.py` (`queue_channel`) | admin: `POST /channels`; CLI `core/collector/cli.py` | `channels` |
-| Resolve a channel, history, poll new posts | `core/collector/worker_tasks.py` (`run_tick`), Telethon in `core/collector/telegram.py`, writes `core/collector/store.py` (`save_posts`) | worker collection, first in `tick()` | `channels`, `posts` |
+| Resolve a channel, history, poll new posts | `core/collector/worker_tasks.py` (`run_tick`), Telethon in `core/collector/telegram.py`, writes `core/collector/store.py` (`save_posts`) | worker collection thread, `collect_pass` | `channels`, `posts` |
 | Link reposts | `core/collector/origins.py` (`link_origins`), called by `save_posts` for new and text-changed posts | collection (inside `save_posts`, same commit); migration `0020` for existing posts | `posts.origin_post_id` |
 | Channel quick analysis (role, topics, purpose) | `core/profile/quick.py` (`quick_analysis_step`) | worker step `channel_quick` | `channels.quick` |
 | Extraction: summary, claims, forecasts, numbers, events | `core/extraction/step.py` (`extraction_step`), `run.py` (`extract_posts`, `save_results`); repost copy without LLM — `reuse.py` | worker step `extraction` | `extractions`, `forecasts`, `prompt_snapshots`, `metric_values`, `posts.status` |
@@ -41,6 +41,7 @@ Chain: Telegram → `posts` → extraction → metric values and forecasts → d
 
 Batching and step (`step.py`):
 - Worker step `extraction_step(session, max_batches, llm)`, `EXTRACTION_BATCHES_PER_TICK` in `worker/main.py`. Stream `daily` (`is_backfill = false`) first, then history (`backfill`); newest posts first in both.
+- Channel of a batch: `daily` — the one of the newest waiting post; history — the most recently added channel with waiting posts (`Channel.created_at DESC, Channel.id DESC`), even if older channels have newer posts, so a just added channel's history is extracted soon after its collection.
 - A batch is up to `BATCH_SIZE` (8) posts of one channel and one priority; metrics are taken by the channel of the first post (`metrics_for_posts`).
 - The pre-filter runs lazily while a batch is taken (`_take_batch`): a filtered post becomes `skipped` at once, no LLM call; the batch is filled with the next posts.
 - Pre-filter ad rule `_AD_RE` (`IGNORECASE | MULTILINE`): the separate word `erid`, `#реклама`, «на правах рекламы», «партнёрский пост», and a line made only of «реклама» (optionally with a dot or colon).

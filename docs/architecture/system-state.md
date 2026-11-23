@@ -1,6 +1,7 @@
 # System state
 
-At the end of every tick the worker writes `settings.worker_status` (`record_status` → `build_status`/`write_status`, `core/worker_status.py`); the admin only reads it (`system_state` in `web/routes/settings.py`, `worker_banner` in `web/templating.py`).
+At the end of every LLM tick the worker's main thread writes `settings.worker_status` (`llm_tick` → `record_status` → `build_status`/`write_status`, `core/worker_status.py`); the admin only reads it (`system_state` in `web/routes/settings.py`, `worker_banner` in `web/templating.py`).
+It is the only writer: the collection thread hands over `telegram` and its pass error via `CollectState` (`docs/architecture/worker-tick.md`, Startup and loop).
 Everything comes from DB tables, not from `.env`. No secret value gets into the status.
 
 ## Fields

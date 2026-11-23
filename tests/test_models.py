@@ -74,7 +74,9 @@ def test_initial_settings(db):
     assert values["roles"][0] == "Аналитик"
     assert len(values["roles"]) == 6
     assert values["schools"] == []
-    assert values["poll_interval_hours"] == 3
+    assert values["poll_interval_minutes"] == 20
+    assert values["collect_concurrency"] == 3
+    assert "poll_interval_hours" not in values
     assert values["request_pause_seconds"] == 1
 
 
@@ -218,6 +220,66 @@ def test_migration_0026_subscription_state_and_downgrade():
             )
 
         command.upgrade(config, "head")
+        engine.dispose()
+
+
+def _setting(conn, key):
+    return conn.execute(text("SELECT value FROM settings WHERE key = :k"), {"k": key}).scalar()
+
+
+@pytest.mark.parametrize(
+    ("hours", "minutes"),
+    [(3, 20), (None, 20), (0.05, 5), ("x", 20)],
+)
+def test_migration_0027_moves_poll_interval_to_minutes(hours, minutes):
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0026")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            if hours is None:
+                conn.execute(text("DELETE FROM settings WHERE key = 'poll_interval_hours'"))
+            else:
+                conn.execute(
+                    text(
+                        "UPDATE settings SET value = CAST(:v AS jsonb) "
+                        "WHERE key = 'poll_interval_hours'"
+                    ),
+                    {"v": json.dumps(hours)},
+                )
+
+        command.upgrade(config, "0027")
+        with engine.connect() as conn:
+            assert _setting(conn, "poll_interval_minutes") == minutes
+            assert _setting(conn, "collect_concurrency") == 3
+            assert _setting(conn, "poll_interval_hours") is None
+        engine.dispose()
+
+
+def test_migration_0027_keeps_concurrency_and_downgrades_to_0026():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0026")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO settings VALUES ('collect_concurrency', '5')"))
+            conn.execute(text("UPDATE settings SET value = '2' WHERE key = 'poll_interval_hours'"))
+
+        command.upgrade(config, "0027")
+        with engine.connect() as conn:
+            assert _setting(conn, "collect_concurrency") == 5  # ON CONFLICT DO NOTHING
+            assert _setting(conn, "poll_interval_minutes") == 120
+
+        command.downgrade(config, "0026")
+        with engine.connect() as conn:
+            assert _setting(conn, "poll_interval_hours") == 2
+            assert _setting(conn, "poll_interval_minutes") is None
+            assert _setting(conn, "collect_concurrency") is None
+            assert _setting(conn, "request_pause_seconds") == 1
+
+        command.upgrade(config, "head")
+        with engine.connect() as conn:
+            assert _setting(conn, "poll_interval_minutes") == 120
         engine.dispose()
 
 

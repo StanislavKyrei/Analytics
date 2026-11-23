@@ -167,6 +167,7 @@ def test_page_has_all_forms(client: TestClient, db: Session):
         "sides",
         "topics",
         "steps",
+        "collection",
     ):
         assert f'hx-post="/settings/{action}"' in html
     assert 'value="08:30, 19:00"' in html
@@ -243,6 +244,105 @@ def test_limit_upper_bound_is_accepted(client: TestClient, db: Session):
     response = client.post("/settings/limits", data={"limit": "100", "reserve": "8"})
     assert response.status_code == 200
     assert get_setting(db, "monthly_limit_usd") == 100
+
+
+COLLECT_KEYS = ("poll_interval_minutes", "collect_concurrency", "request_pause_seconds")
+
+
+def collect_snapshot(db: Session) -> dict:
+    return {k: get_setting(db, k) for k in COLLECT_KEYS}
+
+
+def test_collection_section_shows_current_values(client: TestClient, db: Session):
+    set_setting(db, "request_pause_seconds", 1.5)
+    db.commit()
+    html = client.get("/settings").text
+    assert 'hx-post="/settings/collection"' in html
+    assert "Сбор из Telegram" in html
+    assert 'name="poll" value="20"' in html
+    assert 'name="concurrency" value="3"' in html
+    assert 'name="pause" value="1.5"' in html
+
+
+def test_collection_section_shows_reader_values_for_garbage(client: TestClient, db: Session):
+    set_setting(db, "poll_interval_minutes", 2)
+    set_setting(db, "collect_concurrency", 9)
+    set_setting(db, "request_pause_seconds", "x")
+    db.commit()
+    html = client.get("/settings").text
+    assert 'name="poll" value="5"' in html
+    assert 'name="concurrency" value="5"' in html
+    assert 'name="pause" value="1"' in html
+
+
+def test_save_collection(client: TestClient, db: Session):
+    response = client.post(
+        "/settings/collection", data={"poll": "30", "concurrency": "2", "pause": "0,5"}
+    )
+    assert response.status_code == 200
+    assert "Сохранено" in response.text
+    assert collect_snapshot(db) == {
+        "poll_interval_minutes": 30,
+        "collect_concurrency": 2,
+        "request_pause_seconds": 0.5,
+    }
+
+
+def test_save_collection_bounds_are_accepted(client: TestClient, db: Session):
+    data = {"poll": "1440", "concurrency": "5", "pause": "30"}
+    assert client.post("/settings/collection", data=data).status_code == 200
+    assert collect_snapshot(db) == {
+        "poll_interval_minutes": 1440,
+        "collect_concurrency": 5,
+        "request_pause_seconds": 30,
+    }
+
+
+def test_save_collection_htmx_returns_section_only(client: TestClient, db: Session):
+    response = client.post(
+        "/settings/collection", data={"poll": "15", "concurrency": "1", "pause": "2"}, headers=HX
+    )
+    assert response.status_code == 200
+    assert response.text.lstrip().startswith('<section id="sec-collection">')
+    assert "<html" not in response.text and "Сохранено" in response.text
+    assert 'name="poll" value="15"' in response.text
+    assert get_setting(db, "poll_interval_minutes") == 15
+
+
+@pytest.mark.parametrize(
+    ("poll", "concurrency", "pause", "text"),
+    [
+        ("4", "3", "1", "Опрос каналов — от 5 до 1440 мин."),
+        ("1441", "3", "1", "Опрос каналов — от 5 до 1440 мин."),
+        ("20.5", "3", "1", "«Опрос каналов»: ожидается целое число."),
+        ("", "3", "1", "«Опрос каналов»: ожидается целое число."),
+        ("20", "0", "1", "Каналов параллельно — от 1 до 5."),
+        ("20", "6", "1", "Каналов параллельно — от 1 до 5."),
+        ("20", "abc", "1", "«Каналов параллельно»: ожидается целое число."),
+        ("20", "3", "0.4", "Пауза между запросами — от 0.5 до 30 с."),
+        ("20", "3", "30.5", "Пауза между запросами — от 0.5 до 30 с."),
+        ("20", "3", "nan", "«Пауза между запросами»: ожидается число."),
+    ],
+)
+def test_collection_rejected(client: TestClient, db: Session, poll, concurrency, pause, text):
+    before = collect_snapshot(db) | snapshot(db)
+    data = {"poll": poll, "concurrency": concurrency, "pause": pause}
+    response = client.post("/settings/collection", data=data, headers=HX)
+    assert response.status_code == 400
+    assert response.text.lstrip().startswith('<section id="sec-collection">')
+    assert text in response.text
+    assert collect_snapshot(db) | snapshot(db) == before
+
+
+def test_collection_foreign_origin_is_rejected(client: TestClient, db: Session):
+    before = collect_snapshot(db)
+    response = client.post(
+        "/settings/collection",
+        data={"poll": "30", "concurrency": "2", "pause": "2"},
+        headers={"Origin": "http://evil.example"},
+    )
+    assert response.status_code == 403
+    assert collect_snapshot(db) == before
 
 
 def price_data(**override) -> dict:

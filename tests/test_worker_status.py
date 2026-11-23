@@ -486,25 +486,23 @@ def test_send_alerts_exception_is_logged_not_raised(db, monkeypatch, caplog):
     assert "sending urgent alerts failed" in caplog.text
 
 
-def test_tick_sends_alerts_with_recorded_status_and_survives_failure(monkeypatch, caplog):
+def test_llm_tick_sends_alerts_with_recorded_status_and_survives_failure(monkeypatch, caplog):
     status = {"telegram": "not_authorized"}
     seen = []
-
-    async def fake_run_tick(*a, **kw):
-        return SimpleNamespace(
-            telegram="not_authorized", resolved=0, backfilled=0, polled=0, rechecked=0, errors=0
-        )
 
     def boom(session, st, **kw):
         seen.append(st)
         raise RuntimeError("send exploded")
 
-    monkeypatch.setattr(worker_main, "run_tick", fake_run_tick)
     monkeypatch.setattr(worker_main, "run_llm_steps", lambda *a, **kw: None)
     monkeypatch.setattr(worker_main, "record_status", lambda *a, **kw: status)
     monkeypatch.setattr(worker_main, "check_and_send", boom)
     with caplog.at_level(logging.ERROR, logger="worker"):
-        worker_main.tick()
+        worker_main.llm_tick(
+            worker_main.CollectState(telegram="not_authorized"),
+            lambda: nullcontext(None),
+            heartbeat=lambda: None,
+        )
     assert seen == [status]
     assert "sending urgent alerts failed" in caplog.text
 

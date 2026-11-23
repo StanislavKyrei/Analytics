@@ -220,3 +220,24 @@ def test_doc_headings_are_english():
         if CYRILLIC_RE.search(line)
     ]
     assert cyrillic == []
+
+
+def compose_service(name: str) -> str:
+    """Text of one service block of docker-compose.yml (from `  name:` to the next service)."""
+    lines = read("docker-compose.yml").splitlines()
+    start = lines.index(f"  {name}:")
+    block = []
+    for line in lines[start + 1 :]:
+        if re.match(r"  [\w#]", line):
+            break
+        block.append(line)
+    return "\n".join(block)
+
+
+def test_worker_healthcheck_checks_both_heartbeats():
+    worker = compose_service("worker")
+    test_line = next(line for line in worker.splitlines() if "os.path.getmtime(" in line)
+    assert "'/tmp/heartbeat'" in test_line
+    assert "'/tmp/heartbeat-collect'" in test_line
+    assert "< 1800" in test_line
+    assert "stop_grace_period: 150s" in worker

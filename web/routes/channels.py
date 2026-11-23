@@ -76,6 +76,17 @@ def progress_percent(channel: Channel) -> int | None:
     return max(0, min(100, (channel.backfill_done or 0) * 100 // total))
 
 
+def history_loaded(channel: Channel) -> str | None:
+    """Messages loaded so far, 'N из ~M' (only 'N' when the total is unknown).
+
+    None unless the history is being loaded or paused unfinished: a finished one shows 100%.
+    """
+    if history_finished(channel) or channel.status not in ("backfill", "paused"):
+        return None
+    done = channel.backfill_done or 0
+    return f"{done} из ~{channel.backfill_total}" if channel.backfill_total else str(done)
+
+
 def extraction_percent(session: Session, channel: Channel) -> int:
     """Share of the channel's posts that are no longer in status 'new', in %.
 
@@ -103,6 +114,7 @@ def progress_context(session: Session, channel: Channel) -> dict:
     return {
         "ch": channel,
         "history": history,
+        "loaded": history_loaded(channel),
         "extraction": extraction,
         "polling": channel.status in ("new", "backfill", "active") and not complete,
     }
@@ -147,6 +159,7 @@ def _list_item(
         "ch": channel,
         "posts": posts,
         "progress": progress_percent(channel),
+        "loaded": history_loaded(channel),
         "cost_month": month,
         "cost_total": total,
         "invite": invite_state(session, channel),

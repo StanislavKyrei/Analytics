@@ -1,6 +1,7 @@
-"""Worker loop: one tick per minute (collection of channels, then LLM steps).
-`--once` runs a single tick; `--force-poll` also polls active channels regardless of
-`poll_interval_hours`."""
+"""Worker: two loops in one process. The `collector` thread runs collection passes (`run_tick`)
+back to back while there is work, else sleeps `COLLECT_IDLE_SECONDS`; the main thread runs an
+LLM tick (`llm_tick`) every `TICK_SECONDS`. `--once` runs one collection pass, then one LLM tick;
+`--force-poll` also polls active channels regardless of `poll_interval_minutes`."""
 
 import argparse
 import asyncio
@@ -39,8 +40,12 @@ from core.worker_status import build_status, write_status
 TICK_SECONDS = 60
 EXTRACTION_BATCHES_PER_TICK = 10
 METRIC_RUN_BATCHES_PER_TICK = 10
-# The container healthcheck looks at the mtime of this file (see docker-compose.yml).
+# The container healthcheck looks at the mtime of these files (see docker-compose.yml):
+# the LLM loop beats `HEARTBEAT_PATH`, the collection loop `COLLECT_HEARTBEAT_PATH`.
 HEARTBEAT_PATH = "/tmp/heartbeat"
+COLLECT_HEARTBEAT_PATH = "/tmp/heartbeat-collect"
+COLLECT_IDLE_SECONDS = 15  # sleep of the collection loop after a pass without work
+COLLECT_JOIN_SECONDS = 120  # how long the main thread waits for the collector thread on stop
 HEALTHCHECK_TIMEOUT = 5
 
 log = logging.getLogger("worker")
@@ -52,6 +57,14 @@ def touch_heartbeat(path: str = HEARTBEAT_PATH) -> None:
         Path(path).touch()
     except Exception:
         pass
+
+
+def _beat_llm() -> None:
+    touch_heartbeat(HEARTBEAT_PATH)
+
+
+def _beat_collect() -> None:
+    touch_heartbeat(COLLECT_HEARTBEAT_PATH)
 
 
 def ping_healthcheck(
@@ -88,7 +101,7 @@ def configure_logging() -> None:
         logging.getLogger(name).setLevel(logging.WARNING)
 
 
-def _collector(params: ClientParams, pause) -> TelegramCollector:
+def _collector(params: ClientParams, pause: float) -> TelegramCollector:
     return TelegramCollector(
         make_client(params.api_id, params.api_hash, params.session), pause=pause
     )
@@ -203,6 +216,7 @@ def run_llm_steps(
     session_factory: Callable[[], AbstractContextManager[Session]],
     steps: list[tuple[str, Callable[[Session], int]]] | None = None,
     heartbeat: Callable[[], None] = touch_heartbeat,
+    should_stop: Callable[[], bool] = lambda: False,
 ) -> LLMStepsResult:
     """Run the LLM steps one by one, each in its own session and try/except.
 
@@ -211,11 +225,14 @@ def run_llm_steps(
     `BudgetExceeded` ends the step until the next tick; a failed step does not stop the following
     ones. `LLMAuthError` (key not accepted) logs one warning and skips the remaining steps of the
     tick; the next tick tries again. `heartbeat` is called after every step, also a failed one.
+    `should_stop()` true (SIGTERM) → no further step is started; the running one finishes.
     """
     outcome = LLMStepsResult()
     todo = LLM_STEPS if steps is None else steps
     skipped = _skipped_steps(settings, session_factory, [name for name, _ in todo])
     for name, step in todo:
+        if should_stop():
+            break
         if name in skipped:
             continue
         try:
@@ -300,41 +317,151 @@ def _send_alerts(
     return sent
 
 
-def tick(force_poll: bool = False) -> None:
-    """One pass; never raises (an error is logged and the next tick starts as usual)."""
-    from core.db.session import SessionLocal
+SessionFactory = Callable[[], AbstractContextManager[Session]]
 
+
+@dataclass
+class CollectState:
+    """What the collection loop hands to the LLM loop (the only writer of `worker_status`).
+
+    `telegram` — code of the last pass (`"ok"` before the first one); `error` — text of the last
+    pass exception, handed over once by `take_error()`. Guarded by a lock: two threads.
+    """
+
+    telegram: str = "ok"
+    error: str | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+    def passed(self, telegram: str) -> None:
+        with self._lock:
+            self.telegram = telegram
+
+    def failed(self, error: str) -> None:
+        with self._lock:
+            self.error = error
+
+    def take_error(self) -> str | None:
+        """The pass error not yet reported (then cleared), or `None`."""
+        with self._lock:
+            error, self.error = self.error, None
+            return error
+
+
+def collect_pass(
+    state: CollectState,
+    session_factory: SessionFactory,
+    collector_factory: Callable[[ClientParams, float], TelegramCollector] = _collector,
+    *,
+    force_poll: bool = False,
+    should_stop: Callable[[], bool] = lambda: False,
+    heartbeat: Callable[[], None] = _beat_collect,
+) -> bool:
+    """One collection pass (`run_tick` on its own event loop); never raises.
+
+    Updates `state` (code, or the exception text), beats `heartbeat` (also inside `run_tick`, per
+    channel) and returns whether the pass did work (`TickResult.did_work`).
+    """
+    did_work = False
+    try:
+        result = asyncio.run(
+            run_tick(
+                session_factory,
+                collector_factory,
+                force_poll=force_poll,
+                should_stop=should_stop,
+                heartbeat=heartbeat,
+            )
+        )
+        state.passed(result.telegram)  # `run_tick` logs `collect: …` itself
+        did_work = result.did_work
+    except Exception as exc:
+        log.exception("collect pass failed")
+        state.failed(str(exc) or type(exc).__name__)
+    heartbeat()
+    return did_work
+
+
+def collect_loop(
+    stop: threading.Event,
+    force_poll: bool,
+    state: CollectState,
+    session_factory: SessionFactory,
+    collector_factory: Callable[[ClientParams, float], TelegramCollector] = _collector,
+    heartbeat: Callable[[], None] = _beat_collect,
+) -> None:
+    """Body of the `collector` thread: passes back to back while they do work, else
+    `stop.wait(COLLECT_IDLE_SECONDS)`; returns once `stop` is set."""
+    log.info("collector loop started")
+    while not stop.is_set():
+        did_work = collect_pass(
+            state,
+            session_factory,
+            collector_factory,
+            force_poll=force_poll,
+            should_stop=stop.is_set,
+            heartbeat=heartbeat,
+        )
+        if not did_work:
+            stop.wait(COLLECT_IDLE_SECONDS)
+    log.info("collector loop stopped")
+
+
+def llm_tick(
+    state: CollectState,
+    session_factory: SessionFactory | None = None,
+    *,
+    should_stop: Callable[[], bool] = lambda: False,
+    heartbeat: Callable[[], None] = _beat_llm,
+) -> None:
+    """One LLM tick: steps, status (Telegram code and pass error from `state`), alerts, ping.
+    Never raises (an error is logged and the next tick starts as usual)."""
+    if session_factory is None:
+        from core.db.session import SessionLocal
+
+        session_factory = SessionLocal
     settings = get_settings()
-    telegram = "ok"
-    collector_error: str | None = None
     llm: LLMStepsResult | None = None
     try:
-        result = asyncio.run(run_tick(SessionLocal, _collector, force_poll=force_poll))
-        telegram = result.telegram
-        log.info(
-            "tick: resolved=%s backfill=%s polled=%s rechecked=%s errors=%s",
-            result.resolved,
-            result.backfilled,
-            result.polled,
-            result.rechecked,
-            result.errors,
-        )
-    except Exception as exc:
-        log.exception("tick failed")
-        collector_error = str(exc) or type(exc).__name__
-    touch_heartbeat()
-
-    try:
-        llm = run_llm_steps(settings, SessionLocal)
+        llm = run_llm_steps(settings, session_factory, heartbeat=heartbeat, should_stop=should_stop)
     except Exception:
         log.exception("llm steps failed")
 
     status = record_status(
-        settings, SessionLocal, telegram=telegram, llm=llm, collector_error=collector_error
+        settings,
+        session_factory,
+        telegram=state.telegram,
+        llm=llm,
+        collector_error=state.take_error(),
     )
-    touch_heartbeat()
-    _send_alerts(SessionLocal, status)
+    heartbeat()
+    _send_alerts(session_factory, status)
     ping_healthcheck(settings, status)
+
+
+def run_loops(
+    stop: threading.Event,
+    session_factory: SessionFactory,
+    force_poll: bool = False,
+    collector_factory: Callable[[ClientParams, float], TelegramCollector] = _collector,
+) -> None:
+    """Start the `collector` thread, run LLM ticks every `TICK_SECONDS` until `stop`, then stop
+    and join the thread (at most `COLLECT_JOIN_SECONDS`)."""
+    state = CollectState()
+    thread = threading.Thread(
+        target=collect_loop,
+        name="collector",
+        args=(stop, force_poll, state, session_factory, collector_factory),
+    )
+    thread.start()
+    try:
+        while not stop.is_set():
+            llm_tick(state, session_factory, should_stop=stop.is_set)
+            stop.wait(TICK_SECONDS)
+    finally:
+        stop.set()
+        thread.join(COLLECT_JOIN_SECONDS)
+        if thread.is_alive():
+            log.warning("collector thread did not stop in %s s", COLLECT_JOIN_SECONDS)
 
 
 def warn_if_fallback_key(settings: Settings) -> None:
@@ -348,7 +475,9 @@ def warn_if_fallback_key(settings: Settings) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="python -m worker.main")
-    parser.add_argument("--once", action="store_true", help="выполнить один тик и выйти")
+    parser.add_argument(
+        "--once", action="store_true", help="один проход сбора, один LLM-тик и выход"
+    )
     parser.add_argument(
         "--force-poll", action="store_true", help="опросить активные каналы, не дожидаясь интервала"
     )
@@ -363,16 +492,15 @@ def main(argv: list[str] | None = None) -> None:
     if imported is not None:
         log.info("env import: %s", ", ".join(imported) if imported else "nothing to import")
     if args.once:
-        tick(force_poll=args.force_poll)
+        state = CollectState()
+        collect_pass(state, SessionLocal, force_poll=args.force_poll)
+        llm_tick(state, SessionLocal)
         return
 
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
-
-    while not stop.is_set():
-        tick(force_poll=args.force_poll)
-        stop.wait(TICK_SECONDS)
+    run_loops(stop, SessionLocal, force_poll=args.force_poll)
 
 
 if __name__ == "__main__":

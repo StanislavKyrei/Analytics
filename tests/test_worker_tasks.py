@@ -15,6 +15,7 @@ from telethon.errors import (
 from telethon.tl.types import ChatInvite, InputPeerChannel
 
 from core.collector import worker_tasks
+from core.collector.channels import collect_concurrency, pause_channel, poll_interval
 from core.collector.store import text_hash
 from core.collector.subscriptions import SUB_ERR_PRIVATE, queue_invite_channel
 from core.collector.telegram import TelegramCollector
@@ -22,7 +23,6 @@ from core.collector.worker_tasks import (
     ERROR_NOT_AUTHORIZED,
     ERROR_SECRET_UNREADABLE,
     backfill_step,
-    poll_interval,
     recheck_interval,
     recheck_window,
     resolve_step,
@@ -87,14 +87,17 @@ class Env:
         self.client = client
         self.connects = 0
         self.params = []
+        self.pauses = []
 
     def collector_factory(self, params, pause):
         self.connects += 1
         self.params.append(params)
+        self.pauses.append(pause)
         return TelegramCollector(self.client, pause=0, sleep=_no_sleep)
 
 
 def tick_result(db, env, now=NOW, **kw):
+    kw.setdefault("concurrency", 1)  # one shared session: jobs must not overlap
     return asyncio.run(run_tick(lambda: nullcontext(db), env.collector_factory, now, **kw))
 
 
@@ -120,32 +123,144 @@ def count_posts(db, channel):
     return db.scalar(select(func.count()).select_from(Post).where(Post.channel_id == channel.id))
 
 
-def test_backfill_over_several_ticks_reaches_active(db):
-    env = Env(db, FakeClient(messages(range(1, 26))))
+def history_reads(client):
+    return len([c for c in client.calls if c[0] == "get_messages" and not c[4]])
+
+
+def test_backfill_loads_the_whole_history_in_one_pass(db, caplog):
+    client = FakeClient(messages(range(1, 26)))
+    env = Env(db, client)
     ch = add_channel(db)
 
-    r1 = tick(db, env, backfill_limit=10)
-    assert r1 == (0, 1, 0, 0)
+    with caplog.at_level(logging.INFO, logger="core.collector.worker_tasks"):
+        assert tick(db, env, backfill_limit=10) == (0, 1, 0, 0)
     db.refresh(ch)
+    # batches 25..16, 15..6, 5..1 (short: two pages, the second empty; not the end), then an
+    # empty one: history is over
+    assert history_reads(client) == 5
     assert (ch.status, ch.backfill_offset_id, ch.backfill_done, ch.last_msg_id) == (
-        "backfill",
-        16,
-        10,
+        "active",
+        1,
+        25,
         25,
     )
-    tick(db, env, backfill_limit=10)
-    tick(db, env, backfill_limit=10)  # ids 5..1: short batch, still not finished
-    db.refresh(ch)
-    assert ch.status == "backfill"
-    assert (ch.backfill_offset_id, ch.backfill_done) == (1, 25)
-
-    tick(db, env, backfill_limit=10)  # empty batch: history is over
-    db.refresh(ch)
-    assert ch.status == "active"
-    assert ch.last_msg_id == 25
     assert ch.last_polled_at == NOW
     assert count_posts(db, ch) == 25
     assert db.scalar(select(func.count()).select_from(Post).where(Post.is_backfill.is_(False))) == 0
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("backfill @")]
+    assert lines == [
+        "backfill @chan: 10 messages so far",
+        "backfill @chan: 20 messages so far",
+        "backfill @chan: 25 messages so far",
+        "backfill @chan: 25 messages so far, done -> active",
+    ]
+
+
+class TimedClient(FakeClient):
+    """Every `get_messages` takes `step` seconds of the fake clock `now()`."""
+
+    def __init__(self, messages, step):
+        super().__init__(messages)
+        self.time = 0.0
+        self.step = step
+
+    def now(self):
+        return self.time
+
+    async def get_messages(self, *args, **kw):
+        self.time += self.step
+        return await super().get_messages(*args, **kw)
+
+
+def test_backfill_stops_at_the_time_budget_and_resumes_next_pass(db):
+    client = TimedClient(messages(range(1, 41)), step=100)
+    env = Env(db, client)
+    ch = add_channel(db)
+
+    # BACKFILL_PASS_SECONDS = 300 from the job start: the third batch reaches it
+    assert tick(db, env, backfill_limit=10, clock=client.now) == (0, 1, 0, 0)
+    db.refresh(ch)
+    assert history_reads(client) == 3
+    assert (ch.status, ch.backfill_offset_id, ch.backfill_done) == ("backfill", 11, 30)
+    assert count_posts(db, ch) == 30
+
+    # the next pass has its own budget and goes on from the cursor
+    assert tick(db, env, backfill_limit=10, clock=client.now) == (0, 1, 0, 0)
+    db.refresh(ch)
+    assert (ch.status, ch.backfill_offset_id, ch.backfill_done) == ("active", 1, 40)
+    ids = db.scalars(select(Post.tg_msg_id).where(Post.channel_id == ch.id))
+    assert sorted(ids) == list(range(1, 41))
+
+
+class FailingReadClient(FakeClient):
+    """`FakeClient` whose `get_messages` calls numbered in `fail_on` (from 1) raise a network
+    error."""
+
+    def __init__(self, messages, fail_on):
+        super().__init__(messages)
+        self.reads = 0
+        self.fail_on = set(fail_on)
+
+    async def get_messages(self, *args, **kw):
+        self.reads += 1
+        if self.reads in self.fail_on:
+            raise ConnectionError("net down")
+        return await super().get_messages(*args, **kw)
+
+
+def test_network_error_in_the_third_batch_keeps_the_first_two(db, caplog):
+    env = Env(db, FailingReadClient(messages(range(1, 26)), fail_on={3}))
+    ch = add_channel(db)
+
+    with caplog.at_level(logging.ERROR):
+        assert tick(db, env, backfill_limit=10) == (0, 1, 0, 1)
+    assert "backfill failed for @chan" in caplog.text
+    db.refresh(ch)
+    assert (ch.status, ch.backfill_offset_id, ch.backfill_done) == ("backfill", 6, 20)
+    assert count_posts(db, ch) == 20
+
+    # the next pass resumes from the cursor: no message is read or saved twice
+    assert tick(db, env, backfill_limit=10) == (0, 1, 0, 0)
+    db.refresh(ch)
+    assert (ch.status, ch.backfill_done) == ("active", 25)
+    ids = db.scalars(select(Post.tg_msg_id).where(Post.channel_id == ch.id))
+    assert sorted(ids) == list(range(1, 26))
+
+
+def test_should_stop_takes_no_next_history_batch(db):
+    client = FakeClient(messages(range(1, 26)))
+    env = Env(db, client)
+    ch = add_channel(db)
+
+    result = tick_result(db, env, backfill_limit=10, should_stop=lambda: history_reads(client) > 0)
+    assert (result.backfilled, result.errors) == (1, 0)
+    db.refresh(ch)
+    assert (ch.status, ch.backfill_done) == ("backfill", 10)
+
+
+def test_admin_pause_between_batches_stops_the_history(committed_factory):
+    client = FakeClient(messages(range(1, 26)))
+    with committed_factory() as session:
+        env = Env(session, client)
+        ch_id = add_channel(session).id
+
+    def pause_from_the_admin():  # the heartbeat runs between two batches
+        with committed_factory() as admin:
+            channel = admin.get(Channel, ch_id)
+            if channel.status == "backfill":
+                pause_channel(admin, channel)
+                admin.commit()
+
+    result = committed_tick(
+        committed_factory, env, backfill_limit=10, heartbeat=pause_from_the_admin
+    )
+
+    assert (result.backfilled, result.errors) == (1, 0)
+    assert history_reads(client) == 1
+    with committed_factory() as session:
+        ch = session.get(Channel, ch_id)
+        assert (ch.status, ch.backfill_offset_id, ch.backfill_done) == ("paused", 16, 10)
+        assert count_posts(session, ch) == 10
 
 
 def test_backfill_stops_at_since_and_does_not_save_older_posts(db):
@@ -189,18 +304,17 @@ def test_poll_adds_new_posts_and_repeat_does_not_duplicate(db):
     client = FakeClient(messages(range(1, 6)))
     env = Env(db, client)
     ch = add_channel(db)
-    tick(db, env)  # all 5 in one batch
-    tick(db, env)  # empty batch -> active
+    tick(db, env)  # all 5 in one batch, then an empty one -> active
     db.refresh(ch)
     assert ch.status == "active" and count_posts(db, ch) == 5
 
-    # Not due yet: Telegram is not touched at all.
+    # Not due yet (default 20 minutes): Telegram is not touched at all.
     connects = env.connects
-    assert tick(db, env, now=NOW + timedelta(hours=1)) == (0, 0, 0, 0)
+    assert tick(db, env, now=NOW + timedelta(minutes=19)) == (0, 0, 0, 0)
     assert env.connects == connects
 
     client.messages += messages([6, 7])
-    later = NOW + timedelta(hours=4)
+    later = NOW + timedelta(minutes=20)
     assert tick(db, env, now=later) == (0, 0, 1, 0)
     db.refresh(ch)
     assert ch.last_msg_id == 7 and ch.last_polled_at == later
@@ -216,7 +330,58 @@ def test_poll_adds_new_posts_and_repeat_does_not_duplicate(db):
 
 
 def test_poll_interval_comes_from_settings_table(db):
-    assert poll_interval(db) == timedelta(hours=3)
+    assert poll_interval(db) == timedelta(minutes=20)
+    set_setting(db, "poll_interval_minutes", 45)
+    assert poll_interval(db) == timedelta(minutes=45)
+    set_setting(db, "poll_interval_minutes", 2)
+    assert poll_interval(db) == timedelta(minutes=5)
+    for junk in ("x", 0, -1, True, None, [20]):
+        set_setting(db, "poll_interval_minutes", junk)
+        assert poll_interval(db) == timedelta(minutes=20)
+
+
+def test_poll_waits_for_the_interval_in_minutes(db):
+    set_setting(db, "poll_interval_minutes", 7)
+    client = FakeClient(messages([1, 2, 3]))
+    env = Env(db, client)
+    ch = add_channel(db, status="active", last_msg_id=1, last_polled_at=NOW - timedelta(minutes=6))
+
+    assert tick(db, env) == (0, 0, 0, 0)
+    assert tick(db, env, now=NOW + timedelta(minutes=1)) == (0, 0, 1, 0)
+    db.refresh(ch)
+    assert ch.last_msg_id == 3 and ch.last_polled_at == NOW + timedelta(minutes=1)
+
+
+def test_collect_concurrency_defaults_and_bounds(db):
+    assert collect_concurrency(db) == 3
+    set_setting(db, "collect_concurrency", 4)
+    assert collect_concurrency(db) == 4
+    for value, expected in ((0, 1), (-2, 1), (9, 5), (1, 1), (5, 5)):
+        set_setting(db, "collect_concurrency", value)
+        assert collect_concurrency(db) == expected
+    for junk in ("x", "4", 2.5, True, None):
+        set_setting(db, "collect_concurrency", junk)
+        assert collect_concurrency(db) == 3
+
+
+@pytest.mark.parametrize("run", [1, 2])
+def test_committed_factory_sessions_see_commits_and_each_test_starts_clean(committed_factory, run):
+    # both runs check the clean start: whichever goes second sees the state after the other
+    with committed_factory() as session:
+        assert session.scalar(select(func.count()).select_from(Channel)) == 0
+        assert collect_concurrency(session) == 3
+        env = Env(session, FakeClient(messages(range(1, 6))))
+        ch = add_channel(session)
+        assert (env.account.id, ch.id) == (1, 1)  # RESTART IDENTITY
+        set_setting(session, "collect_concurrency", 5)
+        session.commit()
+
+    result = asyncio.run(run_tick(committed_factory, env.collector_factory, NOW))
+
+    assert result.backfilled == 1
+    with committed_factory() as other:
+        assert count_posts(other, ch) == 5
+        assert collect_concurrency(other) == 5
 
 
 class RoutingClient(FakeClient):
@@ -264,6 +429,216 @@ def test_poll_error_in_one_channel_does_not_stop_the_others(db):
     db.refresh(b)
     assert a.last_polled_at is None and a.last_msg_id == 1
     assert b.last_msg_id == 3 and b.last_polled_at == NOW and count_posts(db, b) == 2
+
+
+def test_jobs_one_per_channel_in_order():
+    jobs = worker_tasks._build_jobs([1], [2, 1], [3, 4], [4, 5])
+    assert [(j.channel_id, j.kinds) for j in jobs] == [
+        (1, ("resolve", "backfill")),
+        (3, ("poll",)),
+        (4, ("poll", "recheck")),
+        (2, ("backfill",)),
+        (5, ("recheck",)),
+    ]
+
+
+class OrderClient(RoutingClient):
+    """`RoutingClient` that records (channel, read kind) for every `get_messages`."""
+
+    def __init__(self, by_name):
+        super().__init__(by_name)
+        self.reads = []
+
+    async def get_messages(self, entity, limit=None, offset_id=0, min_id=0, reverse=False, **kw):
+        if kw.get("ids") is not None:
+            kind = "recheck"
+        elif limit == 0:
+            kind = "total"
+        else:
+            kind = "poll" if reverse else "backfill"
+        self.reads.append((entity.name, kind))
+        return await super().get_messages(entity, limit, offset_id, min_id, reverse, **kw)
+
+
+def test_each_channel_is_one_job_with_its_own_session(db):
+    client = OrderClient(
+        {"n": recent([1, 2]), "p": recent([1, 2]), "b": recent([1]), "r": recent([1])}
+    )
+    env = Env(db, client)
+    add_channel(db, tg_id=3, username="b")
+    r = active_channel(db, tg_id=4, username="r")  # polled just now, re-check due
+    p = add_channel(db, tg_id=2, username="p", status="active", last_msg_id=1)
+    new_channel(db, username="n")
+    add_post(db, p, 1, 1)
+    add_post(db, r, 1, 1)
+    opened = []
+
+    def factory():
+        opened.append(1)
+        return nullcontext(db)
+
+    result = asyncio.run(run_tick(factory, env.collector_factory, NOW, concurrency=1))
+
+    assert tuple(result[:4]) == (1, 2, 1, 0) and result.rechecked == 3  # p: 1, 2; r: 1
+    assert len(opened) == 1 + 4  # the main session plus one per channel job
+    assert list(dict.fromkeys(client.reads)) == [  # a history batch may read several pages
+        ("n", "total"),  # resolve, then the first history batch in the same job
+        ("n", "backfill"),
+        ("p", "poll"),  # poll, then the re-check of the same channel
+        ("p", "recheck"),
+        ("b", "backfill"),
+        ("r", "recheck"),
+    ]
+
+
+def test_failed_poll_still_rechecks_the_channel_in_the_same_job(db):
+    client = RoutingClient({"a": recent([1])}, broken={"a"})
+    env = Env(db, client)
+    a = add_channel(db, tg_id=1, username="a", status="active", last_msg_id=1)
+    beats = []
+
+    result = tick_result(db, env, heartbeat=lambda: beats.append(1))
+    assert (result.polled, result.errors) == (0, 1)
+    assert len(beats) == 2  # poll failed, re-check (no posts to ask) done
+    db.refresh(a)
+    assert a.last_polled_at is None and a.last_recheck_at == NOW
+
+
+# --- parallel jobs (real commits: `committed_factory`) -------------------------------------
+
+
+class ParallelClient(RoutingClient):
+    """`RoutingClient` whose reads take a few event-loop turns. `reads`: channel names in the
+    order of `get_messages`; `peak`: most channels read at the same time. A `flood` channel
+    raises a long FloodWait once `flood_when(client)` is true."""
+
+    def __init__(self, by_name, flood=(), flood_when=lambda client: True):
+        super().__init__(by_name)
+        self.flood_names = set(flood)
+        self.flood_when = flood_when
+        self.reads = []
+        self.in_flight = []
+        self.peak = 0
+
+    async def get_messages(self, entity, *args, **kw):
+        name = entity.name
+        self.reads.append(name)
+        if name in self.flood_names:
+            while not self.flood_when(self):
+                await asyncio.sleep(0)
+            raise FloodWaitError(request=None, capture=3600)
+        self.in_flight.append(name)
+        self.peak = max(self.peak, len(set(self.in_flight)))
+        try:
+            for _ in range(5):
+                await asyncio.sleep(0)
+        finally:
+            self.in_flight.remove(name)
+        return await super().get_messages(entity, *args, **kw)
+
+
+def committed_tick(factory, env, **kw):
+    return asyncio.run(run_tick(factory, env.collector_factory, NOW, **kw))
+
+
+@pytest.mark.parametrize("concurrency", [1, 3])
+def test_channels_are_read_in_parallel_up_to_concurrency(committed_factory, concurrency):
+    names = ["a", "b", "c", "d", "e"]
+    client = ParallelClient({name: messages([1, 2, 3]) for name in names})
+    with committed_factory() as session:
+        env = Env(session, client)
+        for tg_id, name in enumerate(names, 1):
+            add_channel(session, tg_id=tg_id, username=name)
+
+    result = committed_tick(committed_factory, env, concurrency=concurrency)
+
+    assert (result.backfilled, result.errors) == (5, 0)
+    assert client.peak == concurrency
+    with committed_factory() as session:
+        assert session.scalar(select(func.count()).select_from(Post)) == 15
+
+
+def test_setting_gives_the_concurrency_when_none_is_passed(committed_factory):
+    names = ["a", "b", "c"]
+    client = ParallelClient({name: messages([1]) for name in names})
+    with committed_factory() as session:
+        env = Env(session, client)
+        set_setting(session, "collect_concurrency", 2)
+        for tg_id, name in enumerate(names, 1):
+            add_channel(session, tg_id=tg_id, username=name)
+
+    assert committed_tick(committed_factory, env).backfilled == 3
+    assert client.peak == 2
+
+
+def test_poll_jobs_start_before_backfill_jobs(committed_factory):
+    client = ParallelClient({name: messages([1, 2]) for name in ("b1", "b2", "b3", "p1", "p2")})
+    with committed_factory() as session:
+        env = Env(session, client)
+        for tg_id, name in enumerate(("b1", "b2", "b3"), 1):  # lower ids than the polled ones
+            add_channel(session, tg_id=tg_id, username=name)
+        for tg_id, name in enumerate(("p1", "p2"), 4):
+            add_channel(
+                session,
+                tg_id=tg_id,
+                username=name,
+                status="active",
+                last_msg_id=1,
+                last_recheck_at=NOW,
+            )
+
+    result = committed_tick(committed_factory, env, concurrency=2)
+
+    assert (result.backfilled, result.polled, result.errors) == (3, 2, 0)
+    assert list(dict.fromkeys(client.reads)) == ["p1", "p2", "b1", "b2", "b3"]
+
+
+def test_long_flood_wait_in_one_job_cancels_the_others_without_commits(committed_factory):
+    client = ParallelClient(
+        {"q": [], "a": messages(range(1, 251)), "f": [], "d": messages([1])},
+        flood={"f"},
+        flood_when=lambda c: c.reads.count("q") >= 2,  # q has filled its fields in memory
+    )
+    with committed_factory() as session:
+        env = Env(session, client)
+        q_id = new_channel(session, username="q", analyze_only=True).id  # resolve jobs go first
+        a_id = add_channel(session, tg_id=2, username="a").id  # three history pages
+        add_channel(session, tg_id=3, username="f")
+        d_id = add_channel(session, tg_id=4, username="d").id  # waits for a free slot
+
+    result = committed_tick(committed_factory, env, concurrency=3)
+
+    assert result == (0, 0, 0, 0, "flood_wait", 0, 0)
+    assert {"q", "a", "f"} <= set(client.reads) and "d" not in client.reads
+    with committed_factory() as session:
+        until = get_setting(session, FLOOD_KEY)
+        assert datetime.fromisoformat(until) == NOW + timedelta(seconds=3600 + 5)
+        q, a, d = (session.get(Channel, i) for i in (q_id, a_id, d_id))
+        assert (q.status, q.tg_id, q.title, q.quick) == ("new", None, None, None)
+        assert (a.status, a.backfill_done, a.backfill_offset_id) == ("backfill", 0, 0)
+        assert d.backfill_done == 0
+        assert session.scalar(select(func.count()).select_from(Post)) == 0
+
+
+def test_parallel_polls_and_a_repeat_pass_create_no_duplicate_posts(committed_factory):
+    page = messages([1, 2, 2, 3])  # a repeated id in one page: deduplicated by `save_posts`
+    client = ParallelClient({name: page for name in ("a", "b", "c")})
+    with committed_factory() as session:
+        env = Env(session, client)
+        for tg_id, name in enumerate(("a", "b", "c"), 1):
+            add_channel(session, tg_id=tg_id, username=name, status="active", last_recheck_at=NOW)
+
+    for _ in range(2):
+        result = committed_tick(committed_factory, env, concurrency=3, force_poll=True)
+        assert (result.polled, result.errors) == (3, 0)
+        assert client.peak == 3
+        with committed_factory() as session:  # the next pass reads the same messages again
+            session.execute(update(Channel).values(last_msg_id=0))
+            session.commit()
+
+    with committed_factory() as session:
+        rows = session.execute(select(Post.channel_id, Post.tg_msg_id)).all()
+    assert sorted(rows) == [(c, m) for c in (1, 2, 3) for m in (1, 2, 3)]
 
 
 def test_no_active_account_skips_telegram_with_warning(db, caplog):
@@ -456,6 +831,85 @@ def test_successful_connection_writes_last_check_at_and_me(db):
     assert env.account.status == "authorized"
 
 
+def test_factory_gets_the_pause_as_a_number_read_once(db):
+    set_setting(db, "request_pause_seconds", 2.5)
+    db.commit()
+    env = Env(db, FakeClient(messages([1])))
+    add_channel(db)
+
+    tick_result(db, env)
+    assert env.pauses == [2.5]
+
+
+def test_should_stop_takes_no_further_channels(db):
+    client = RoutingClient({"a": messages([1, 2]), "b": messages([1, 2]), "c": messages([1])})
+    env = Env(db, client)
+    a = add_channel(db, tg_id=1, username="a")
+    b = add_channel(db, tg_id=2, username="b")
+    c = add_channel(db, tg_id=3, username="c", status="active")
+    beats = []
+
+    result = tick_result(
+        db, env, should_stop=lambda: len(beats) >= 1, heartbeat=lambda: beats.append(1)
+    )
+    # poll jobs go before backfill jobs
+    assert (result.backfilled, result.polled, result.errors) == (0, 1, 0)
+    db.refresh(a)
+    db.refresh(b)
+    db.refresh(c)
+    assert c.last_polled_at == NOW  # the started job ends with its commit
+    assert c.last_recheck_at is None  # its next step is not started
+    assert a.backfill_done == 0 and b.backfill_done == 0
+
+
+def test_heartbeat_after_every_channel_including_failed(db):
+    client = RoutingClient(
+        {"bad": messages([1]), "good": messages([1]), "p": messages([1])}, broken={"bad"}
+    )
+    env = Env(db, client)
+    add_channel(db, tg_id=1, username="bad")
+    add_channel(db, tg_id=2, username="good")
+    add_channel(db, tg_id=3, username="p", status="active", last_msg_id=1)
+    beats = []
+
+    result = tick_result(db, env, heartbeat=lambda: beats.append(1))
+    assert (result.backfilled, result.polled, result.errors) == (1, 1, 1)
+    # backfill bad; backfill good: between its two batches and after the step; poll p,
+    # recheck p (never rechecked)
+    assert len(beats) == 5
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (worker_tasks.TickResult(0, 0, 0, 0), False),
+        (worker_tasks.TickResult(0, 0, 0, 3, "flood_wait"), False),
+        (worker_tasks.TickResult(1, 0, 0, 0), True),
+        (worker_tasks.TickResult(0, 1, 0, 0), True),
+        (worker_tasks.TickResult(0, 0, 1, 0), True),
+        (worker_tasks.TickResult(0, 0, 0, 0, rechecked=1), True),
+        (worker_tasks.TickResult(0, 0, 0, 0, subscribed=1), True),
+    ],
+)
+def test_did_work(result, expected):
+    assert result.did_work is expected
+
+
+def test_collect_line_is_logged_only_for_a_pass_with_work(db, caplog):
+    env = Env(db, FakeClient(messages([1, 2])))
+    with caplog.at_level(logging.INFO, logger="core.collector.worker_tasks"):
+        tick_result(db, env)
+        assert "collect:" not in caplog.text
+        add_channel(db)
+        tick_result(db, env)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("collect:")]
+    assert len(lines) == 1
+    assert lines[0].startswith(
+        "collect: resolved=0 backfill=1 polled=0 rechecked=0 subscribed=0 errors=0 telegram=ok in "
+    )
+    assert lines[0].endswith(" s")
+
+
 def test_existing_me_is_not_overwritten_and_whoami_is_not_called(db):
     client = FakeClient(messages([1]))
     calls = []
@@ -643,22 +1097,22 @@ def new_channel(db, username="chan", months=3, **kw):
     return ch
 
 
-def test_new_channel_is_resolved_and_starts_backfill(db):
+def test_new_channel_is_resolved_and_its_history_loaded_in_one_tick(db):
     env = Env(db, FakeClient(messages(range(1, 6))))
     ch = new_channel(db, role_main="news")
 
-    # resolved and the first history batch in the same tick
+    # resolved and the whole history (two batches: 5 messages, then empty) in the same tick
     assert tick(db, env) == (1, 1, 0, 0)
     db.refresh(ch)
-    assert ch.status == "backfill" and ch.error is None
+    assert ch.status == "active" and ch.error is None
     assert (ch.tg_id, ch.username, ch.title, ch.description) == (777, "Chan", "Title", "About text")
     assert ch.backfill_since == datetime(2025, 3, 1, 12, 0, tzinfo=UTC)  # NOW minus 3 months
     assert ch.backfill_total == 5
     assert ch.role_main == "news"
     assert count_posts(db, ch) == 5
 
-    # Idempotent: the next tick does not resolve it again.
-    assert tick(db, env) == (0, 1, 0, 0)
+    # Idempotent: the next tick does not resolve it again (nothing is due either).
+    assert tick(db, env) == (0, 0, 0, 0)
 
 
 def test_unknown_username_is_rejected(db):
@@ -717,7 +1171,7 @@ def test_rejected_channel_with_same_tg_id_does_not_block(db):
     ch = new_channel(db, "chan")
     tick(db, env)
     db.refresh(ch)
-    assert ch.status == "backfill" and ch.tg_id == 777
+    assert ch.status == "active" and ch.tg_id == 777
 
 
 def test_network_error_keeps_channel_new_and_does_not_stop_the_others(db, caplog):
@@ -732,7 +1186,7 @@ def test_network_error_keeps_channel_new_and_does_not_stop_the_others(db, caplog
     db.refresh(flaky)
     db.refresh(good)
     assert (flaky.status, flaky.error, flaky.tg_id) == ("new", None, None)
-    assert good.status == "backfill"
+    assert good.status == "active"
 
     # The next tick retries the failed channel (the fake client gives every name tg_id 777,
     # which `good` already holds, so it ends up rejected as a duplicate).
@@ -823,7 +1277,7 @@ def test_joined_private_channel_is_resolved_and_backfilled_by_ref(db):
 
     assert tick(db, env) == (1, 1, 0, 0)
     db.refresh(ch)
-    assert ch.status == "backfill" and ch.error is None
+    assert ch.status == "active" and ch.error is None
     assert (ch.tg_id, ch.username, ch.title, ch.description) == (555, None, "Secret", "Hidden")
     assert (ch.subscription, ch.access_hash) == ("joined", 999)
     assert ch.backfill_total == 3
@@ -839,7 +1293,7 @@ def test_private_channel_with_a_username_in_telegram_keeps_username_null(db):
     ch = private_channel(db)
     tick(db, env)
     db.refresh(ch)
-    assert (ch.status, ch.username, ch.title) == ("backfill", None, "Secret")
+    assert (ch.status, ch.username, ch.title) == ("active", None, "Secret")
 
 
 def test_joined_private_channel_is_polled_and_rechecked_by_ref(db):
@@ -1028,7 +1482,7 @@ def test_private_new_channel_is_joined_and_resolved_in_one_tick(db):
     assert client.writes == ["CheckChatInviteRequest", "ImportChatInviteRequest"]
     db.refresh(ch)
     assert (ch.subscription, ch.subscribed_account_id) == ("joined", env.account.id)
-    assert (ch.status, ch.tg_id, ch.access_hash, ch.title) == ("backfill", 555, 999, "Secret")
+    assert (ch.status, ch.tg_id, ch.access_hash, ch.title) == ("active", 555, 999, "Secret")
     assert ch.backfill_done == 3
 
 
@@ -1135,7 +1589,7 @@ def test_normal_and_analyze_only_channels_in_one_tick(db):
     assert tick(db, env) == (2, 1, 0, 0)
     db.refresh(plain)
     db.refresh(quick)
-    assert plain.status == "backfill" and count_posts(db, plain) == 2
+    assert plain.status == "active" and count_posts(db, plain) == 2
     assert quick.status == "review" and count_posts(db, quick) == 0
 
 
@@ -1200,7 +1654,7 @@ def test_recheck_runs_once_per_interval(db):
 
     # Same day: not due, Telegram is not even connected.
     connects = env.connects
-    assert tick(db, env, now=NOW + timedelta(hours=2)) == (0, 0, 0, 0)
+    assert tick(db, env, now=NOW + timedelta(minutes=10)) == (0, 0, 0, 0)
     assert env.connects == connects
     assert tick_result(db, env, now=NOW + timedelta(hours=23)).rechecked == 0
     assert len(asked_ids(client)) == 1  # (the 23 h tick connected only to poll)

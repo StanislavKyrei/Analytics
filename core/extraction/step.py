@@ -1,7 +1,8 @@
 """Worker step: extraction of new posts.
 
 Order of work: first posts of the current flow (`is_backfill = false`, newest first), then
-history (`is_backfill = true`, newest first). A batch is up to `BATCH_SIZE` posts of one channel
+history (`is_backfill = true`): channel by channel, the most recently added channel first
+(`Channel.created_at`), its posts newest first. A batch is up to `BATCH_SIZE` posts of one channel
 and one priority; the prefix includes the active metrics of the channel, read on every batch (a
 metric enabled in the admin panel applies to the next batch). The pre-filter runs lazily while a
 batch is being collected: posts it rejects become `skipped` without an LLM call, so only posts
@@ -42,6 +43,8 @@ BATCH_SIZE = 8
 DEFAULT_MAX_BATCHES = 10
 
 _NEWEST_FIRST = (Post.date.desc(), Post.id.desc())
+# history: a just added channel goes before older ones, even if their posts are newer
+_RECENT_CHANNEL_FIRST = (Channel.created_at.desc(), Channel.id.desc())
 
 
 def _live_posts(is_backfill: bool, *columns):
@@ -88,7 +91,10 @@ def _prefilter(session: Session, posts: list[Post]) -> tuple[list[Post], int]:
 
 
 def _take_batch(session: Session, is_backfill: bool) -> tuple[list[Post], int]:
-    """Collect the next batch: the channel of the newest waiting post, up to BATCH_SIZE posts.
+    """Collect the next batch of one channel, up to BATCH_SIZE posts, newest first.
+
+    The channel: for the current flow, the one of the newest waiting post; for history, the most
+    recently added channel with waiting posts (`_RECENT_CHANNEL_FIRST`).
 
     Before the pre-filter every repost is offered to `reuse_extraction`: a copy of the original's
     extraction makes it `done`/`skipped` without the LLM, and it takes no place in the batch (the
@@ -97,10 +103,11 @@ def _take_batch(session: Session, is_backfill: bool) -> tuple[list[Post], int]:
     Returns (posts, number of posts that left `new` on the way without the LLM: skipped by the
     pre-filter or given a copy). An empty list means there is nothing to extract.
     """
+    channel_order = _RECENT_CHANNEL_FIRST if is_backfill else _NEWEST_FIRST
     skipped_total = 0
     while True:
         channel_id = session.scalar(
-            _live_posts(is_backfill, Post.channel_id).order_by(*_NEWEST_FIRST).limit(1)
+            _live_posts(is_backfill, Post.channel_id).order_by(*channel_order).limit(1)
         )
         if channel_id is None:
             return [], skipped_total

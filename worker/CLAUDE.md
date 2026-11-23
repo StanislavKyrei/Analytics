@@ -1,14 +1,14 @@
-# worker — worker loop, one tick per minute
+# worker — collection thread and LLM loop
 
-Order, limits, error reactions: `docs/architecture/worker-tick.md`.
+Loops, order, limits, error reactions: `docs/architecture/worker-tick.md`.
 
 ## Invariants
-- `tick()` never raises: collection, LLM steps, status, alerts, ping — each in its own `try`.
-- Order: `run_tick` → `run_llm_steps` → `record_status` → `_send_alerts` → `ping_healthcheck`; the last two read the status just written.
+- Thread `collector` loops `collect_pass`; main thread `llm_tick`, sole `worker_status` writer (via `CollectState`). Neither raises.
+- `llm_tick`: `run_llm_steps` → `record_status` → `_send_alerts` → `ping_healthcheck`; the last two read the new status.
 - Each step of `LLM_STEPS`: own session and `try`. `LLMAuthError` skips the rest; a model not ready → step skipped before the call (`STEP_ROUTES`), warned once per process.
-- `touch_heartbeat` after collection, each step (failed too), `record_status`: container healthcheck.
+- Healthcheck files: `HEARTBEAT_PATH` (LLM), `COLLECT_HEARTBEAT_PATH`.
 - `configure_logging`: `httpx`/`httpcore` at WARNING (INFO lines hold the bot token). `HEALTHCHECK_URL` is secret: log only the class name.
-- `SessionLocal` is imported inside `tick`/`main`: tests pass their own session factory.
+- Loops take session factory, `stop`, heartbeat as parameters (tests).
 
 ## Traps
 - New LLM step: more than a line in `LLM_STEPS` — `docs/RECIPES.md` 4.

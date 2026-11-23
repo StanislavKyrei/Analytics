@@ -3,10 +3,11 @@ from collections.abc import Iterator
 
 import pytest
 from alembic import command
-from sqlalchemy import create_engine
-from sqlalchemy.engine import URL
-from sqlalchemy.orm import Session
+from sqlalchemy import create_engine, delete, select, text
+from sqlalchemy.engine import URL, Engine
+from sqlalchemy.orm import Session, sessionmaker
 
+from core.db.models import Setting
 from tests.dbutil import alembic_config, temp_database
 
 
@@ -32,6 +33,32 @@ def db(migrated_db_url: URL) -> Iterator[Session]:
         transaction.rollback()
         connection.close()
         engine.dispose()
+
+
+@pytest.fixture(scope="session")
+def committed_engine() -> Iterator[Engine]:
+    """A second migrated temporary database for code that really commits (one per xdist worker)."""
+    with temp_database() as url:
+        command.upgrade(alembic_config(url), "head")
+        engine = create_engine(url)
+        try:
+            yield engine
+        finally:
+            engine.dispose()
+
+
+@pytest.fixture
+def committed_factory(committed_engine: Engine) -> Iterator[sessionmaker[Session]]:
+    """Independent sessions with real commits; afterwards the collection tables are emptied
+    (`TRUNCATE … RESTART IDENTITY CASCADE`) and `settings` is restored to its state before."""
+    with Session(committed_engine) as session:
+        saved = session.execute(select(Setting.key, Setting.value)).all()
+    yield sessionmaker(committed_engine, expire_on_commit=False)
+    with Session(committed_engine) as session:
+        session.execute(text("TRUNCATE tg_accounts, channels RESTART IDENTITY CASCADE"))
+        session.execute(delete(Setting))
+        session.add_all(Setting(key=key, value=value) for key, value in saved)
+        session.commit()
 
 
 @pytest.fixture

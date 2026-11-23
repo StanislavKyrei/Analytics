@@ -42,12 +42,14 @@ Everything about Telegram lives in the database (`core/telegram_setup.py` — no
 
 ## Collector client (`core/collector/telegram.py`)
 - The only file with `import telethon` (`telethon>=1.42,<1.43` in `pyproject.toml`; the client API breaks between versions, a version change is a separate task).
-- `TelegramCollector` (`get_channel_info`, `count_since`, `fetch_sample`, `iter_history`, `iter_new`, `fetch_by_ids`, `whoami`) returns plain `dict`s, not Telethon objects. The client and `sleep` are injected (that's how tests work).
+- `TelegramCollector` (`get_channel_info`, `count_since`, `fetch_sample`, `iter_history`, `iter_new`, `fetch_by_ids`, `whoami`) returns plain `dict`s, not Telethon objects. The client, `sleep` and `clock` are injected (that's how tests work).
 - Channel reads take `str | ChannelRef` (`ChannelKey`; `ChannelRef` from `core/collector/subscriptions.py`): a string or a ref with `username` → `get_entity` (one request).
 - A ref without `username` → `InputPeerChannel(tg_id, access_hash)` without a request (no `access_hash` → `TypeError`). Entities are cached per collector by username or `tg_id`.
 - `get_channel_info` → `tg_id`, `access_hash`, `username` (`None` for a private one), `title`, `description`, `total_messages`; by id the title and `broadcast` come from `GetFullChannelRequest` `chats`.
 - `ChannelPrivateError` on any channel read → `ChannelAccessLost` (fixed text, no Telethon message, not a `ValueError`); `whoami` is not mapped.
-- `make_client(api_id, api_hash, session_string="")` builds a string-session client without connecting; no file clients or console login in this file. `session_from_file` turns a file session into a string without connecting; `describe_me` → `Имя Фамилия (@username)` form.
+- `make_client(api_id, api_hash, session_string="")` builds a string-session client with `receive_updates=False` (no background update requests bypassing `_request`) without connecting; no file clients or console login in this file.
+  `flood_sleep_threshold=0` (Telethon default 60): Telethon never sleeps out a FloodWait inside a call, so each one reaches `_request` (shared pause or `FloodWaitTooLong`) or a login call (`LoginFloodWait` at once, the admin repeats the step).
+  `session_from_file` turns a file session into a string without connecting; `describe_me` → `Имя Фамилия (@username)` form.
 - The collector account sends nothing, replies to nothing, writes to no chat. Login (`send_code`, `sign_in_code`, `sign_in_password` and their `get_me`) bypasses `_request` and reads no channels. `whoami` is a read through `_request`.
 - Exactly four write calls (root Hard rules 5), all through `_write` → `_request` (same pause and FloodWait as reads); no other write method may be added:
   `join_public(username)` (`JoinChannelRequest`), `check_invite(hash)` (`CheckChatInviteRequest`), `join_invite(hash)` (`ImportChatInviteRequest`), `leave(ref)` (`LeaveChannelRequest`).
@@ -56,8 +58,11 @@ Everything about Telegram lives in the database (`core/telegram_setup.py` — no
 - `join_invite`: `UserAlreadyParticipantError` → the `check_invite` result. `leave`: `UserNotParticipantError` or `ChannelPrivateError` (on lookup too) → success, `member` False.
 - Errors → `SubscriptionFailed` (`core/collector/subscriptions.py`): `InviteHashExpired`/`Invalid`/`Empty` → `invite`, `ChannelsTooMuch` → `too_many`, `ChannelPrivate` → `private`, other Telethon errors → `other` + class name.
 - A failed username lookup → `SubscriptionFailed` too. `FloodWaitError`, `FloodWaitTooLong`, network errors pass through. The invite hash never gets into logs, exceptions or results.
-- Every read and write goes through `TelegramCollector._request`: pause `request_pause_seconds` (via `request_pause`; in `run_tick` — `lambda: request_pause(session)`) before each request except the first of the collector session.
-- `FloodWaitError` up to `FLOOD_WAIT_INLINE_MAX` (30 s): sleep `seconds + FLOOD_WAIT_EXTRA_SECONDS`, retry up to `MAX_FLOOD_RETRIES` (2), then re-raise. Longer: `FloodWaitTooLong(seconds)` at once, no sleep, no retry.
+- Every read and write goes through `TelegramCollector._request`; `self._client` is used only in `_request`, `_read`, `_write`, `_entity`, `__aenter__`, `__aexit__` or handed to them (static test `test_client_is_used_only_through_request`).
+- Rate limiter shared by all asyncio tasks of one collector: under `asyncio.Lock` a request waits for `_next_start` (by `clock`), books `_next_start = now + pause`, releases the lock and runs. Starts of any two requests are ≥ pause apart; the first request has no pause.
+  Pause = `request_pause_seconds` (via `request_pause`; `run_tick` reads it once per pass and passes the number).
+- `FloodWaitError` up to `FLOOD_WAIT_INLINE_MAX` (30 s): `_next_start = max(_next_start, now + seconds + FLOOD_WAIT_EXTRA_SECONDS)` — every task waits (a task already sleeping for its slot sleeps again); the request is retried through the limiter up to `MAX_FLOOD_RETRIES` (2), then re-raised.
+  Longer: `FloodWaitTooLong(seconds)` at once, no sleep, no retry, `_next_start` unchanged.
 - Root Hard rules 5 ("wait the given time") is met either by a sleep inside the tick or by pausing all Telegram requests until `settings.telegram_flood_until`; bypassing `_request` breaks it.
 - `normalize_message` also gives `edit_date`, `reply_to_msg_id`, `grouped_id`, `media_kind` (`photo`, `video`, `document`, `audio`, `voice`, `poll`, `webpage`, `other`; no media — `None`) and `reactions` (sum of `count`; none — `None`).
 - `fetch_by_ids(ref, ids)` (re-check): `{id: dict | None}`, `None` — message missing, empty or service. Ids in chunks of `RECHECK_CHUNK` (100), one `_request` per chunk; empty list — no requests; duplicate ids collapse.
@@ -66,7 +71,19 @@ Everything about Telegram lives in the database (`core/telegram_setup.py` — no
 
 ## Collection tick (`core/collector/worker_tasks.py`)
 Tick order and limits: `docs/architecture/worker-tick.md`; channel statuses and transitions: `docs/architecture/statuses.md`.
-- `run_tick(session_factory, collector_factory, now, force_poll, backfill_limit)` is called by `tick()` in `worker/main.py` without `settings`. `CollectorFactory = Callable[[ClientParams, pause], TelegramCollector]`.
+- `run_tick(session_factory, collector_factory, now, force_poll, backfill_limit, should_stop, heartbeat, concurrency, clock=time.monotonic)` is called by `collect_pass` in `worker/main.py` (thread `collector`) without `settings`.
+  `CollectorFactory = Callable[[ClientParams, float], TelegramCollector]`: the pause `request_pause_seconds` is read once per pass.
+- Account checks, rebinding, `flood_wait` and the subscription loop run in the main session of the pass. After reading the channel lists it commits (no open transaction during reads).
+- Reads are jobs, one per channel (`_build_jobs`, `_Job(channel_id, kinds)`). Order: resolve (+ `backfill`) → `poll` (+ `recheck` if due) → `backfill` → `recheck`.
+- `_run_jobs`: every job is a task of one `asyncio.TaskGroup` under `asyncio.Semaphore(concurrency)` (`None` → `collect_concurrency`, read once per pass); the semaphore is FIFO, so jobs start in the order above (poll is not starved by backfill).
+  All tasks share one collector (one Telethon client, one rate limiter). Counters in `_Pass` change only on the event loop thread (no locks needed).
+- `_channel_job`: own session from `session_factory`, commit per step. Before each step: channel re-read, status (`_JOB_STATUS`) and `_readable` checked, else skipped.
+  A failed step → rollback, `errors` (`ChannelAccessLost` → `_access_lost`), the next step still runs; `FloodWaitTooLong` → rollback, re-raised. Counters: `_Pass`.
+- `backfill` step = `_backfill`: `backfill_step` batches (`BACKFILL_BATCH` = 500) in a row, commit and a log line `backfill @name: N messages so far` (last: `…, done -> active`) after each.
+  Stops when the history is over, `should_stop()`, `BACKFILL_PASS_SECONDS` = 300 passed since the job start (by `clock`), or the channel re-read by `session.refresh` is no longer `backfill` (admin pause/archive).
+  A failed batch → only it is rolled back, the next pass resumes from the cursor. `TickResult.backfilled` counts channels (once, after the first batch).
+- `should_stop()` true → no next job (checked when a job gets its slot), step or history batch (running ones end with their commit); `heartbeat()` after every step tried, failed too, and between history batches.
+- `TickResult.did_work`: resolved, backfilled, polled, rechecked or subscribed > 0 (errors alone are not work). Only such a pass logs `collect: resolved=… backfill=… polled=… rechecked=… subscribed=… errors=… telegram=… in N s` (`run_tick`, not `worker/main.py`).
 - `worker/main.py` `_collector` builds `TelegramCollector(make_client(params.api_id, params.api_hash, params.session), pause=pause)`.
 - Session: encrypted `StringSession` in `tg_accounts.session_enc`, not a file. On every tick `run_tick` takes `active_account`, decrypts `account_client_params` and passes `ClientParams` to the factory; the worker reads neither `TG_*` nor a session file.
 - `TickResult.telegram` codes, checked in this order: `no_account` (no active one); `not_authorized` (status not `authorized` or no session — no connection; or the server rejected the session on connect — then the account → `error`); `secret_unreadable` (decryption failed, account → `error`).
@@ -88,11 +105,12 @@ Tick order and limits: `docs/architecture/worker-tick.md`; channel statuses and 
 - `backfill_step` switches to `active` by a conditional `UPDATE … WHERE status = 'backfill'` with `refresh`: an admin pause mid-batch isn't overwritten, batch cursors are kept.
 - `poll_step` moves `last_msg_id` after saving. Both cursors let collection resume after a failure.
 - A network error or short FloodWait in a step doesn't change status: `run_tick` rolls the channel back, counts `errors`, other channels go on, retry next tick.
-- `FloodWaitTooLong` (re-raised in the five channel loops (subscriptions included) and in `_record_connection`, not a channel error) aborts the tick's collection: rollback, `settings.telegram_flood_until = now + seconds + 5 s` (`FLOOD_UNTIL_MARGIN_SECONDS`), `TickResult.telegram = "flood_wait"`.
+- `FloodWaitTooLong` (re-raised by the subscription loop, `_channel_job` and `_record_connection`, not a channel error) aborts the tick's collection: rollback, `settings.telegram_flood_until = now + seconds + 5 s` (`FLOOD_UNTIL_MARGIN_SECONDS`), `TickResult.telegram = "flood_wait"`.
+  In `_run_jobs` the job sets `_Pass.aborted` (no job or step starts after it), the `TaskGroup` cancels the other jobs (closing their sessions rolls back uncommitted work; committed steps stay); `except* FloodWaitTooLong` takes the longest wait if several.
 - LLM steps, digest and notifications don't depend on Telegram flood waits.
 - Re-check: `recheck_step(session, collector, channel, now) -> int`. Posts of the channel with `date >= now - recheck_window(session)` (`recheck_window_days`, 3) and `deleted_at IS NULL` go to `fetch_by_ids`.
 - Found → `views`, `forwards`, `reactions` and text via `apply_text_change`; missing (`None`) → `deleted_at = now` (the row stays and is not asked again). Sets `channel.last_recheck_at = now`; returns the number of posts asked (`TickResult.rechecked`).
-- `run_tick` runs re-check in a separate loop after polling, for `active` channels with empty `last_recheck_at` or older than `recheck_interval(session)` (`recheck_interval_hours`, 24); such channels count as work.
+- `run_tick` runs re-check as a `recheck` job (or the second step of a `poll` job), for `active` channels with empty `last_recheck_at` or older than `recheck_interval(session)` (`recheck_interval_hours`, 24); such channels count as work.
 - Re-check failure (channel error or `FloodWaitTooLong`) → as in `poll_step`: rollback, `last_recheck_at` not moved. Re-check doesn't call `link_origins`.
 
 ## Saving posts (`core/collector/store.py`)

@@ -1,6 +1,6 @@
 # core/db/migrations — Alembic migrations, written by hand
 
-Latest migration: `0026_channel_subscription.py`. What the 3 latest change (older: the file itself), idempotency indexes: `docs/architecture/migrations.md`.
+Latest migration: `0027_collect_settings.py`. What the 3 latest change (older: the file itself), idempotency indexes: `docs/architecture/migrations.md`.
 
 ## Rules
 - New file `versions/NNNN_<what>.py`, `NNNN` = next after the latest; `revision = "NNNN"`, `down_revision` = the previous `revision` (no branches). Copy the newest file's header and style.

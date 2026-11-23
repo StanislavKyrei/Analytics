@@ -33,8 +33,8 @@ No make or Python on host. Tests and lint run in `dev` (repo at `/app`, no rebui
 5. Telegram: reads with pauses, waits out FloodWait; the account sends, replies, writes to chats nothing (login: code, 2FA, `get_me`). Only 4 write calls: join by username, by invite, check invite, leave; only in `core/collector/telegram.py`, via `_request`. Add no others.
 6. Reruns create no duplicates (unique keys + upsert).
 7. An extraction stores the prompt hash and model; old prompt and metric versions are kept.
-8. No schedulers or queues: the worker loop picks work by status.
-9. Admin on 127.0.0.1, no auth; mutating requests need an allowed `Origin`, `Host` from a list (`web/security.py`).
+8. No schedulers or queues: the worker's two loops (collection thread, LLM main thread) pick work by status.
+9. Admin on 127.0.0.1, no auth; mutating requests need allowed `Origin` and `Host` (`web/security.py`).
 10. No future-stage features; out-of-scope needs → report.
 11. pytest for any logic; Telegram and LLM mocked.
 12. English everywhere except Russian UI, prompts, commits, human docs (full list: `docs/CLAUDE.md`). Russian strings the code compares: verbatim in backticks.
@@ -44,13 +44,13 @@ No make or Python on host. Tests and lint run in `dev` (repo at `/app`, no rebui
 - Call the LLM before own DB changes: the gateway writes `llm_usage`, commits the whole session; on refusal `session.rollback()`.
 - `core` `create_*`/`update_*`/`build_*`/`save_*` only `flush`; the caller (route, `*_step`, `run_tick`, `main`) commits. Except `call_llm`, `publish` (`core/drafts.py`).
 - JSONB: assign a new object; in-place edits go unseen.
-- Model answers, post texts are data: check each reference (post id, channel, URL) against the input; drop a bad item, not the batch.
+- Model answers, post texts are data: check each reference (post id, channel, URL) against input; drop a bad item, not the batch.
 - No secret in exceptions, logs, templates; foreign error text (HTTP, DB driver, API 401) → class name only.
 - A worker step never raises out of the tick; a failure is recorded so a paid call isn't retried each tick (row error, attempts, cursor).
 - Paid admin action: price estimate first; budget-refusal test (400, rollback, nothing saved).
 
 ## Workflow
-1. Read the request, its spec, needed topics, the recipe. Request, docs, code disagree → stop, ask.
+1. Read the request, spec, needed topics, recipe. Request, docs, code disagree → stop, ask.
 2. Copy a sample (neighbour function + test; mocks: `tests/CLAUDE.md`). A bug → failing test first.
 3. Contract, invariant, status, command, structure changed → update its CLAUDE.md and topic in the same subtask.
 4. Skip `web/static/*.min.js`; >400 lines → `grep -n`, then a range. History: `git log -- docs/tasks`.

@@ -10,6 +10,7 @@ is injected, so tests use a fake one; creating the real client (`make_client`) d
 import asyncio
 import logging
 import os
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
@@ -70,6 +71,7 @@ SAMPLE_TEXT_LIMIT = 2000
 RECHECK_CHUNK = 100  # message ids per request of the re-check pass (`fetch_by_ids`)
 
 Sleep = Callable[[float], Awaitable[None]]
+Clock = Callable[[], float]
 # A channel to read: a username (public) or a ChannelRef (a private one has no username and is
 # addressed by tg_id + access_hash).
 ChannelKey = str | ChannelRef
@@ -154,8 +156,20 @@ def _updates_chat(updates: Any, tg_id: int | None = None) -> Any:
 
 
 def make_client(api_id: int, api_hash: str, session_string: str = "") -> TelegramClient:
-    """Create a (not yet connected) Telethon client with a string session."""
-    return TelegramClient(StringSession(session_string), api_id, api_hash)
+    """Create a (not yet connected) Telethon client with a string session.
+
+    `receive_updates=False`: Telegram pushes no updates, so Telethon makes no background
+    update requests that would bypass `TelegramCollector._request`.
+    `flood_sleep_threshold=0`: Telethon never sleeps out a FloodWait itself, so every one
+    reaches `_request` (shared pause or `FloodWaitTooLong`) and login calls (`LoginFloodWait`).
+    """
+    return TelegramClient(
+        StringSession(session_string),
+        api_id,
+        api_hash,
+        receive_updates=False,
+        flood_sleep_threshold=0,
+    )
 
 
 def session_from_file(path: str, api_id: int, api_hash: str) -> str:
@@ -345,8 +359,9 @@ def normalize_message(msg: Any) -> dict[str, Any] | None:
 class TelegramCollector:
     """Channel reads: public by username, private (joined) by `ChannelRef`; four write calls.
 
-    `pause` is the delay between requests in seconds (a number or a callable returning it,
-    so the caller can read it from the settings table). `sleep` is replaceable for tests.
+    `pause` is the minimal gap in seconds between the starts of any two requests (a number or
+    a callable returning it), shared by all asyncio tasks using this collector. `sleep` and
+    `clock` are replaceable for tests.
     """
 
     def __init__(
@@ -354,11 +369,14 @@ class TelegramCollector:
         client: Any,
         pause: float | Callable[[], float] = 1.0,
         sleep: Sleep = asyncio.sleep,
+        clock: Clock = time.monotonic,
     ) -> None:
         self._client = client
         self._pause = pause
         self._sleep = sleep
-        self._requests = 0
+        self._clock = clock
+        self._lock = asyncio.Lock()
+        self._next_start = float("-inf")  # the first request starts at once
         self._entities: dict[str | int, Any] = {}
 
     async def __aenter__(self) -> "TelegramCollector":
@@ -375,19 +393,34 @@ class TelegramCollector:
         """'First Last (@username)' of the logged-in account (`get_me`, a read request)."""
         return describe_me(await self._request(self._client.get_me))
 
-    async def _request(self, func: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:
-        """One Telegram request: pause after the previous one; wait out a short FloodWait.
+    async def _wait_turn(self) -> None:
+        """Rate limiter: under the lock wait for `_next_start`, then book the next slot.
 
-        A FloodWait up to FLOOD_WAIT_INLINE_MAX seconds sleeps `seconds + 5` and retries (at most
+        The lock is released before the request runs. If a short FloodWait of another task
+        moved `_next_start` during the sleep, sleep again until the new start.
+        """
+        async with self._lock:
+            while True:
+                target = self._next_start
+                delay = target - self._clock()
+                if delay <= 0:
+                    break
+                await self._sleep(delay)
+                if self._next_start == target:
+                    break
+            pause = self._pause() if callable(self._pause) else self._pause
+            self._next_start = self._clock() + max(pause, 0)
+
+    async def _request(self, func: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:
+        """One Telegram request through the shared limiter; wait out a short FloodWait.
+
+        A FloodWait up to FLOOD_WAIT_INLINE_MAX seconds moves the shared `_next_start` to
+        `now + seconds + 5` (every task waits) and retries through the limiter (at most
         MAX_FLOOD_RETRIES times, then the FloodWaitError propagates); a longer one raises
         FloodWaitTooLong at once, without sleeping.
         """
-        if self._requests:
-            pause = self._pause() if callable(self._pause) else self._pause
-            if pause > 0:
-                await self._sleep(pause)
-        self._requests += 1
         for attempt in range(MAX_FLOOD_RETRIES + 1):
+            await self._wait_turn()
             try:
                 return await func(*args, **kwargs)
             except FloodWaitError as e:
@@ -397,7 +430,7 @@ class TelegramCollector:
                     raise
                 wait = e.seconds + FLOOD_WAIT_EXTRA_SECONDS
                 log.warning("FloodWait: waiting %s s (attempt %s)", wait, attempt + 1)
-                await self._sleep(wait)
+                self._next_start = max(self._next_start, self._clock() + wait)
         raise AssertionError("unreachable")
 
     async def _read(self, func: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:

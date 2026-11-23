@@ -1,7 +1,7 @@
 # Settings (`settings` table)
 
 Table `settings`: `key` → JSON `value`. Only `get_setting` / `set_setting` (`core/db/settings.py`) touch it; `set_setting` is an upsert, the caller commits.
-The default lives in the reader's code: a key may be missing. Initial values come from migrations `0002`, `0004` and `0018`; the Default column gives the code value, the migration value in brackets when it differs.
+The default lives in the reader's code: a key may be missing. Initial values come from migrations `0002`, `0004`, `0018` and `0027`; the Default column gives the code value, the migration value in brackets when it differs.
 
 ## Keys: meaning and default
 
@@ -21,7 +21,8 @@ The default lives in the reader's code: a key may be missing. Initial values com
 | `forecast_link_enabled` | paid worker step `forecast_link` is on (bool) | `False` (same) |
 | `outcome_hint_enabled` | paid worker step `outcome_hint` is on (bool) | `False` (same) |
 | `outcome_hints_per_day` | questions that get an outcome hint per sliding 24 h (number ≥ 0; anything else → default) | 10 (`HINTS_PER_DAY_DEFAULT`; no migration) |
-| `poll_interval_hours` | how often an `active` channel is polled | 3.0 (`DEFAULT_POLL_INTERVAL_HOURS`; also for a non-number or ≤ 0) |
+| `poll_interval_minutes` | how often an `active` channel is polled, minutes | 20 (`DEFAULT_POLL_INTERVAL_MINUTES`; also for a non-number or ≤ 0); below 5 → 5 (`MIN_POLL_INTERVAL_MINUTES`) |
+| `collect_concurrency` | channels read at once in a collection pass | 3 (`DEFAULT_COLLECT_CONCURRENCY`; also for a non-integer); clamped to 1–5 (`MAX_COLLECT_CONCURRENCY`) |
 | `recheck_interval_hours` | how often fresh posts of an `active` channel are re-read (re-check) | 24 (`DEFAULT_RECHECK_INTERVAL_HOURS`; also for a non-number or ≤ 0) |
 | `recheck_window_days` | re-check depth: posts not older than this many days | 3 (`DEFAULT_RECHECK_WINDOW_DAYS`; also for a non-number or ≤ 0) |
 | `request_pause_seconds` | pause between Telegram requests | 1.0 (`DEFAULT_REQUEST_PAUSE_SECONDS`; also for a non-number or < 0) |
@@ -53,8 +54,10 @@ Writes `save_*` are `/settings` sections in `web/routes/settings.py` (Admin page
 | `forecast_link_enabled` | `forecast_link_step` (`core/questions/link.py`, `FORECAST_LINK_ENABLED_KEY`), `web/routes/settings.py` | `save_steps` |
 | `outcome_hint_enabled` | `outcome_hint_step` (`core/questions/hints.py`, `OUTCOME_HINT_ENABLED_KEY`), `web/routes/settings.py` | `save_steps` |
 | `outcome_hints_per_day` | `outcome_hint_step` (`HINTS_PER_DAY_KEY`; counts questions with `hint_at` in the last 24 h) | — |
-| `poll_interval_hours`, `recheck_interval_hours`, `recheck_window_days` | `poll_interval`, `recheck_interval`, `recheck_window` (`core/collector/worker_tasks.py`) | — |
-| `request_pause_seconds` | `request_pause` (`core/collector/channels.py`) | — |
+| `poll_interval_minutes` | `poll_interval` (`core/collector/channels.py`), `web/routes/settings.py` | `save_collection` |
+| `recheck_interval_hours`, `recheck_window_days` | `recheck_interval`, `recheck_window` (`core/collector/worker_tasks.py`) | — |
+| `collect_concurrency` | `collect_concurrency` (`core/collector/channels.py`), `web/routes/settings.py` | `save_collection` |
+| `request_pause_seconds` | `request_pause` (`core/collector/channels.py`), `web/routes/settings.py` | `save_collection` |
 | `telegram_flood_until` | `flood_until` (`core/collector/worker_tasks.py`, `FLOOD_UNTIL_KEY`) | `run_tick` (same file): `now + seconds + 5 s` |
 | `subscribe_per_tick`, `subscribe_per_hour` | `subscription_limits` for `due_subscription_ids` (`core/collector/subscriptions.py`, `SUBSCRIBE_PER_TICK_KEY`, `SUBSCRIBE_PER_HOUR_KEY`) | — |
 | `worker_status` | `build_status` (keeps the previous `last_error`), `system_state` (`web/routes/settings.py`), `worker_banner` (`web/templating.py`) | `write_status` (`core/worker_status.py`, `SETTING_KEY`) from `record_status` (`worker/main.py`) |
@@ -81,10 +84,13 @@ Writes `save_*` are `/settings` sections in `web/routes/settings.py` (Admin page
   LLM provider keys are in `llm_providers.api_key_enc`, Telegram secrets in `tg_accounts`/`tg_bots`, both encrypted (`core/secrets_box.py`, access via `core/telegram_setup.py`).
 
 ## Admin page `/settings` (`web/routes/settings.py`)
-- Sections `SECTIONS`: `limits`, `digest_times`, `confidence`, `roles`, `schools`, `sides`, `topics`, `steps`; each is saved by `POST /settings/<section>` through `apply`.
+- Sections `SECTIONS`: `limits`, `digest_times`, `confidence`, `roles`, `schools`, `sides`, `topics`, `steps`, `collection`; each is saved by `POST /settings/<section>` through `apply`.
 - `sides` (`Стороны`) — a list of lines like `schools` (`save_sides`); the channel card has `<select name="side_code">` from it, the empty value is `не задана`, next to it the free field `side`.
 - `steps` (`Платные шаги`) — rows of `STEP_TOGGLES` (`(settings key, label, purpose)`: `theses_enabled`, `forecast_link_enabled`, `outcome_hint_enabled`);
   checked boxes come as the list `enabled` (`save_steps`), an unchecked key is written `False`; the row shows the step's spend this month, `spent_by_purpose` by its purpose.
 - `topics` — a table; existing topics come as parallel lists `code`/`title`/`hint` (matched by code), a new one as `new_code`/`new_title`/`new_hint`.
+- `collection` (`Сбор из Telegram`, `save_collection`, `parse_collection`): `poll` → `poll_interval_minutes` (integer 5–`MAX_POLL_INTERVAL_MINUTES` = 1440),
+  `concurrency` → `collect_concurrency` (integer 1–`MAX_COLLECT_CONCURRENCY`), `pause` → `request_pause_seconds` (number `MIN_REQUEST_PAUSE_SECONDS` = 0.5 – `MAX_REQUEST_PAUSE_SECONDS` = 30).
+  The form shows what the readers return (`poll_interval`, `collect_concurrency`, `request_pause`), so a stored out-of-range value appears as the value in effect; the readers accept wider values than the form.
 - No price or peak-hour forms here (they are in the model card on `/llm`), but `web/routes/llm.py` uses `parse_prices`, `parse_peak_hours`, `PRICE_FIELDS`, `fmt_num` from this file — do not delete them.
 - The recent calls table (`CALLS_LIMIT`, 50) has a model column (`llm_usage.model`).

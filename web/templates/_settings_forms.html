@@ -104,5 +104,17 @@
   </table>
   </div>
 {% endcall %}
+{% elif name == "collection" %}
+{% call frame("collection", "Сбор из Telegram", s, "/settings/collection", "Опрос — как часто проверяются новые посты активных каналов. Пауза выдерживается между любыми запросами к Telegram, сколько бы каналов ни читалось параллельно: меньше 0.5 с нельзя, иначе растёт риск FloodWait.") %}
+  <label>Опрос каналов, мин
+    <input type="text" name="poll" value="{{ s.form.poll }}" inputmode="numeric" required>
+  </label>
+  <label>Каналов параллельно
+    <input type="text" name="concurrency" value="{{ s.form.concurrency }}" inputmode="numeric" required>
+  </label>
+  <label>Пауза между запросами к Telegram, с
+    <input type="text" name="pause" value="{{ s.form.pause }}" inputmode="decimal" required>
+  </label>
+{% endcall %}
 {% endif %}
 {% endmacro %}

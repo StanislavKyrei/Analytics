@@ -5,7 +5,7 @@ from core.db.settings import get_setting, set_setting
 
 
 def test_get_setting_returns_stored_value(db):
-    assert get_setting(db, "poll_interval_hours") == 3
+    assert get_setting(db, "poll_interval_minutes") == 20
     assert get_setting(db, "schools") == []
 
 

@@ -32,7 +32,12 @@ from tests.test_forecasts import calibrated_channel
 from tests.test_llm_registry import seed_model_id
 from web.app import app
 from web.deps import get_app_settings, get_llm, get_session
-from web.routes.channels import CHANNEL_PURPOSE_MAX, channel_costs, progress_percent
+from web.routes.channels import (
+    CHANNEL_PURPOSE_MAX,
+    channel_costs,
+    history_loaded,
+    progress_percent,
+)
 from web.templating import (
     budget_banner,
     clip,
@@ -98,6 +103,19 @@ def test_progress_percent():
     assert progress_percent(paused_unfinished) == 10
     paused_done = ch(status="paused", last_polled_at=datetime(2026, 1, 1, tzinfo=UTC))
     assert progress_percent(paused_done) == 100
+
+
+def test_history_loaded():
+    def ch(**kw):
+        return Channel(status=kw.pop("status", "backfill"), **kw)
+
+    assert history_loaded(ch(backfill_done=1200, backfill_total=5000)) == "1200 из ~5000"
+    assert history_loaded(ch(backfill_done=700, backfill_total=None)) == "700"
+    assert history_loaded(ch(status="paused", backfill_done=10, backfill_total=100)) == "10 из ~100"
+    assert history_loaded(ch(status="active", backfill_done=5000, backfill_total=5000)) is None
+    assert history_loaded(ch(status="new", backfill_done=0)) is None
+    paused_done = ch(status="paused", last_polled_at=datetime(2026, 1, 1, tzinfo=UTC))
+    assert history_loaded(paused_done) is None
 
 
 def test_local_dt_is_tbilisi_and_clip():
@@ -1534,6 +1552,52 @@ def test_channel_page_includes_progress_block(client, db):
 
     assert 'id="channel-progress"' in html and "Сбор истории" in html and "Извлечение" in html
     assert 'value="50"' in html and 'value="100"' in html
+
+
+def test_progress_shows_loaded_messages_while_backfill(client, db):
+    ch = make_channel(db, 1, status="backfill", backfill_done=1200, backfill_total=5000)
+
+    html = client.get(f"/channels/{ch.id}/progress").text
+
+    assert "загружено 1200 из ~5000 сообщений" in html and "идёт загрузка" in html
+
+
+def test_progress_loaded_without_total_shows_only_count(client, db):
+    ch = make_channel(db, 1, status="backfill", backfill_done=700, backfill_total=None)
+
+    html = client.get(f"/channels/{ch.id}/progress").text
+
+    assert "загружено 700 сообщений" in html and "из ~" not in html
+    assert "идёт загрузка" in html
+
+
+def test_progress_active_channel_has_no_loading_mark(client, db):
+    ch = make_channel(db, 1, status="active", backfill_done=5000, backfill_total=5000)
+
+    html = client.get(f"/channels/{ch.id}").text
+
+    assert "идёт загрузка" not in html and "загружено" not in html
+
+
+def test_progress_paused_unfinished_shows_count_without_loading_mark(client, db):
+    ch = make_channel(db, 1, status="paused", backfill_done=10, backfill_total=100)
+
+    html = client.get(f"/channels/{ch.id}/progress").text
+
+    assert "загружено 10 из ~100 сообщений" in html and "идёт загрузка" not in html
+
+
+def test_list_row_shows_loaded_messages(client, db):
+    make_channel(db, 1, status="backfill", backfill_done=1200, backfill_total=5000)
+    make_channel(db, 2, status="active", backfill_done=300, backfill_total=300)
+
+    html = client.get("/channels").text
+    rows = {
+        row.split("</a>")[0].split(">")[-1]: row for row in html.split("<tr>")[1:] if "<a " in row
+    }
+
+    assert "1200 из ~5000" in rows["Канал 1"] and "идёт загрузка" in rows["Канал 1"]
+    assert "из ~" not in rows["Канал 2"] and "идёт загрузка" not in rows["Канал 2"]
 
 
 def test_progress_404(client):

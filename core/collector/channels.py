@@ -11,7 +11,7 @@ to queue a channel).
 
 import calendar
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, NamedTuple
 
 from sqlalchemy import func, select
@@ -23,6 +23,10 @@ from core.db.models import Channel
 from core.db.settings import get_setting
 
 DEFAULT_REQUEST_PAUSE_SECONDS = 1.0
+DEFAULT_POLL_INTERVAL_MINUTES = 20
+MIN_POLL_INTERVAL_MINUTES = 5
+DEFAULT_COLLECT_CONCURRENCY = 3
+MAX_COLLECT_CONCURRENCY = 5
 USERNAME_RE = re.compile(r"^[a-z][a-z0-9_]{3,31}$")
 
 
@@ -272,3 +276,19 @@ def request_pause(session: Session) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
         return DEFAULT_REQUEST_PAUSE_SECONDS
     return float(value)
+
+
+def poll_interval(session: Session) -> timedelta:
+    """Poll interval from the settings table (`poll_interval_minutes`), at least 5 minutes."""
+    value: Any = get_setting(session, "poll_interval_minutes")
+    if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+        value = DEFAULT_POLL_INTERVAL_MINUTES
+    return timedelta(minutes=max(float(value), MIN_POLL_INTERVAL_MINUTES))
+
+
+def collect_concurrency(session: Session) -> int:
+    """Channels read at once in a collection pass (`collect_concurrency`), clamped to 1–5."""
+    value: Any = get_setting(session, "collect_concurrency")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return DEFAULT_COLLECT_CONCURRENCY
+    return min(max(value, 1), MAX_COLLECT_CONCURRENCY)

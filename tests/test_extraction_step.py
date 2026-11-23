@@ -120,6 +120,42 @@ def test_batch_has_posts_of_one_channel(db):
     assert owners[llm.calls[0]["ids"][0]] == b.id
 
 
+def _added(db, tg_id, days_ago):
+    channel = _channel(db, tg_id)
+    channel.created_at = BASE - timedelta(days=days_ago)
+    db.flush()
+    return channel
+
+
+def test_fresh_post_of_old_channel_goes_before_history_of_new_channel(db):
+    _prompt(db)
+    old, new = _added(db, 9251, days_ago=100), _added(db, 9252, days_ago=0)
+    hist = [_post(db, new, n, day=-1, backfill=True) for n in range(1, 3)]
+    fresh = _post(db, old, 1, day=-10)  # older than the history posts, still goes first
+    llm = FakeLLM()
+
+    extraction_step(db, llm=llm)
+
+    assert [c["priority"] for c in llm.calls] == ["daily", "backfill"]
+    assert llm.calls[0]["ids"] == [fresh.id]
+    assert set(llm.calls[1]["ids"]) == {p.id for p in hist}
+
+
+def test_history_of_recently_added_channel_goes_before_older_channel(db):
+    _prompt(db)
+    old, new = _added(db, 9261, days_ago=100), _added(db, 9262, days_ago=0)
+    old_hist = [_post(db, old, n, day=-1, backfill=True) for n in range(1, 3)]
+    new_hist = [_post(db, new, n, day=-60, backfill=True) for n in range(1, 4)]
+    llm = FakeLLM()
+
+    extraction_step(db, llm=llm)
+
+    assert [c["priority"] for c in llm.calls] == ["backfill", "backfill"]
+    # the new channel first, its posts newest first, although the old channel's posts are newer
+    assert llm.calls[0]["ids"] == [p.id for p in reversed(new_hist)]
+    assert set(llm.calls[1]["ids"]) == {p.id for p in old_hist}
+
+
 def test_prefilter_skips_without_llm_and_batch_is_filled_with_the_rest(db):
     _prompt(db)
     a = _channel(db, 9301)

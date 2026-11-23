@@ -13,6 +13,13 @@ from sqlalchemy.orm import Session
 
 from core import worker_status
 from core.alerts import DISK_FREE_MIN_PCT
+from core.collector.channels import (
+    MAX_COLLECT_CONCURRENCY,
+    MIN_POLL_INTERVAL_MINUTES,
+    collect_concurrency,
+    poll_interval,
+    request_pause,
+)
 from core.db.models import Channel, LlmUsage
 from core.db.settings import get_setting, set_setting
 from core.forecasts import recompute_probabilities
@@ -30,6 +37,10 @@ from web.templating import templates
 CALLS_LIMIT = 50
 # Upper bound of the monthly LLM limit accepted by the form; raise it here, not in the form.
 MAX_MONTHLY_LIMIT_USD = 100
+# Form bounds of the "Сбор из Telegram" section (the readers in core accept wider values).
+MAX_POLL_INTERVAL_MINUTES = 1440
+MIN_REQUEST_PAUSE_SECONDS = 0.5
+MAX_REQUEST_PAUSE_SECONDS = 30
 
 PURPOSE_LABELS = {
     "ping": "проверка связи",
@@ -283,6 +294,35 @@ def parse_limits(limit_raw: str, reserve_raw: str) -> dict:
     return {"monthly_limit_usd": limit, "reserve_usd": reserve}
 
 
+def parse_int(raw: str, name: str) -> int:
+    try:
+        return int((raw or "").strip())
+    except ValueError:
+        raise ValueError(f"«{name}»: ожидается целое число.") from None
+
+
+def parse_collection(poll_raw: str, concurrency_raw: str, pause_raw: str) -> dict:
+    poll = parse_int(poll_raw, "Опрос каналов")
+    concurrency = parse_int(concurrency_raw, "Каналов параллельно")
+    pause = parse_number(pause_raw, "Пауза между запросами")
+    if not MIN_POLL_INTERVAL_MINUTES <= poll <= MAX_POLL_INTERVAL_MINUTES:
+        raise ValueError(
+            f"Опрос каналов — от {MIN_POLL_INTERVAL_MINUTES} до {MAX_POLL_INTERVAL_MINUTES} мин."
+        )
+    if not 1 <= concurrency <= MAX_COLLECT_CONCURRENCY:
+        raise ValueError(f"Каналов параллельно — от 1 до {MAX_COLLECT_CONCURRENCY}.")
+    if not MIN_REQUEST_PAUSE_SECONDS <= pause <= MAX_REQUEST_PAUSE_SECONDS:
+        raise ValueError(
+            f"Пауза между запросами — от {fmt_num(MIN_REQUEST_PAUSE_SECONDS)} "
+            f"до {fmt_num(MAX_REQUEST_PAUSE_SECONDS)} с."
+        )
+    return {
+        "poll_interval_minutes": poll,
+        "collect_concurrency": concurrency,
+        "request_pause_seconds": pause,
+    }
+
+
 def parse_prices(raw: dict[str, str]) -> dict:
     prices = {key: parse_number(raw.get(key, ""), label) for key, label in PRICE_FIELDS}
     for key, label in PRICE_FIELDS:
@@ -448,7 +488,17 @@ def parse_topics(raw: dict, current: list[dict[str, str]]) -> dict:
 
 # --- Section state for the templates ---
 
-SECTIONS = ("limits", "digest_times", "confidence", "roles", "schools", "sides", "topics", "steps")
+SECTIONS = (
+    "limits",
+    "digest_times",
+    "confidence",
+    "roles",
+    "schools",
+    "sides",
+    "topics",
+    "steps",
+    "collection",
+)
 # Paid worker steps the author switches on here: (settings key, label, purpose). The key is a
 # bool, `False` by default in code; the step itself reads it first (`get_setting(..., False)`).
 STEP_TOGGLES = [
@@ -502,6 +552,12 @@ def section_form(session: Session, name: str) -> dict:
         return {"rows": load_topics(session), "new_code": "", "new_title": "", "new_hint": ""}
     if name == "steps":
         return {"enabled": [key for key, _, _ in STEP_TOGGLES if _step_enabled(session, key)]}
+    if name == "collection":
+        return {
+            "poll": fmt_num(poll_interval(session).total_seconds() / 60),
+            "concurrency": str(collect_concurrency(session)),
+            "pause": fmt_num(request_pause(session)),
+        }
     return {"text": "\n".join(get_setting(session, name, []) or [])}
 
 
@@ -659,6 +715,20 @@ def save_steps(
         "steps",
         raw,
         lambda: {key: key in enabled for key, _, _ in STEP_TOGGLES},
+    )
+
+
+@router.post("/settings/collection", response_class=HTMLResponse)
+def save_collection(
+    request: Request,
+    session: SessionDep,
+    poll: str = Form(""),
+    concurrency: str = Form(""),
+    pause: str = Form(""),
+):
+    raw = {"poll": poll, "concurrency": concurrency, "pause": pause}
+    return apply(
+        request, session, "collection", raw, lambda: parse_collection(poll, concurrency, pause)
     )
 
 

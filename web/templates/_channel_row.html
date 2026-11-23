@@ -13,7 +13,7 @@
     </form>
     {%- endif %}</td>
   <td class="num">{{ item.posts }}</td>
-  <td class="num">{% if item.progress is none %}—{% else %}<progress value="{{ item.progress }}" max="100"></progress> {{ item.progress }}%{% endif %}</td>
+  <td class="num">{% if item.progress is none %}—{% else %}<progress value="{{ item.progress }}" max="100"></progress> {{ item.progress }}%{% endif %}{% if item.loaded is not none %}<br><span class="meta" title="загружено сообщений{% if ch.status == 'backfill' %}, идёт загрузка{% endif %}">{{ item.loaded }}</span>{% endif %}</td>
   <td class="num" title="Всего: {{ item.cost_total|usd }}">{{ item.cost_month|usd }}</td>
   <td>{{ ch.last_polled_at|local_dt }}</td>
   <td>

@@ -22,3 +22,4 @@
 | P15 | task/P15-cleanup-inventory | выполнено | 625b4ec |
 | P17 | task/P17-channel-archive | выполнено | 055dd7b |
 | P18 | task/P18-subscriptions | выполнено | fc8b807 |
+| P19 | task/P19-fast-collect | выполнено | 1bc61df |

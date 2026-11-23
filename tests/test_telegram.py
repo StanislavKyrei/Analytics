@@ -1,4 +1,6 @@
+import ast
 import asyncio
+import inspect
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace as NS
 
@@ -38,6 +40,7 @@ from telethon.tl.types import (
     MessageMediaWebPage,
 )
 
+from core.collector import telegram as telegram_module
 from core.collector.subscriptions import ChannelRef, SubscriptionFailed
 from core.collector.telegram import (
     FLOOD_WAIT_INLINE_MAX,
@@ -136,13 +139,26 @@ class FakeClient:
         return Page(found)
 
 
-def make(client, pause=1.0):
-    sleeps = []
+class FakeClock:
+    """Virtual time: `sleep` records the delay, moves the clock and yields to other tasks."""
 
-    async def fake_sleep(s):
-        sleeps.append(s)
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
 
-    return TelegramCollector(client, pause=pause, sleep=fake_sleep), sleeps
+    def __call__(self):
+        return self.now
+
+    async def sleep(self, s):
+        self.sleeps.append(s)
+        self.now += s
+        await asyncio.sleep(0)
+
+
+def make(client, pause=1.0, clock=None):
+    clock = clock or FakeClock()
+    col = TelegramCollector(client, pause=pause, sleep=clock.sleep, clock=clock)
+    return col, clock.sleeps
 
 
 async def collect(agen):
@@ -419,6 +435,136 @@ def test_flood_wait_just_over_threshold_raises():
     with pytest.raises(FloodWaitTooLong):
         asyncio.run(collect(col.iter_history("chan", 0, 10)))
     assert sleeps == []
+
+
+class StartsClient:
+    """Records the start time of each request; `flood` maps a request name to FloodWait seconds
+    raised once by its first attempt. Yields once, so other tasks run during the request."""
+
+    def __init__(self, clock, flood=None):
+        self.clock = clock
+        self.flood = dict(flood or {})
+        self.starts = []  # (name, start time)
+        self.flood_at = None
+
+    async def call(self, name):
+        self.starts.append((name, self.clock.now))
+        await asyncio.sleep(0)
+        if name in self.flood:
+            self.flood_at = self.clock.now
+            raise FloodWaitError(request=None, capture=self.flood.pop(name))
+        return name
+
+
+def _run_tasks(col, client, tasks=3, requests=4):
+    async def task(t):
+        return [await col._request(client.call, f"{t}{i}") for i in range(requests)]
+
+    async def main():
+        return await asyncio.gather(*(task(t) for t in "abc"[:tasks]), return_exceptions=True)
+
+    return asyncio.run(main())
+
+
+def _gaps(starts):
+    times = sorted(t for _, t in starts)
+    return [b - a for a, b in zip(times, times[1:], strict=False)]
+
+
+def test_limiter_spaces_starts_of_all_tasks_by_pause():
+    clock = FakeClock()
+    client = StartsClient(clock)
+    col, sleeps = make(client, pause=1.5, clock=clock)
+    results = _run_tasks(col, client)
+    assert results == [[f"{t}{i}" for i in range(4)] for t in "abc"]
+    assert client.starts[0] == ("a0", 0.0)  # the first request without a pause
+    assert len(client.starts) == 12
+    assert all(gap >= 1.5 for gap in _gaps(client.starts))
+    assert {name[0] for name, _ in client.starts[:3]} == {"a", "b", "c"}  # tasks interleave
+    assert sleeps == [1.5] * 11
+
+
+def test_short_flood_wait_in_one_task_delays_the_others():
+    clock = FakeClock()
+    client = StartsClient(clock, flood={"a0": 10})
+    col, _ = make(client, pause=1.0, clock=clock)
+    results = _run_tasks(col, client, requests=2)
+    assert results == [[f"{t}{i}" for i in range(2)] for t in "abc"]
+    # a0 started at 0; b was already waiting for its slot at 1 when the FloodWait came
+    assert client.flood_at == 1.0
+    later = [(name, t) for name, t in client.starts if t > 0]
+    assert later and all(t >= client.flood_at + 10 + 5 for _, t in later)
+    assert [name for name, _ in client.starts].count("a0") == 2  # retried through the limiter
+    assert all(gap >= 1.0 for gap in _gaps(client.starts))
+
+
+def test_long_flood_wait_in_one_task_raises_without_sleeping():
+    clock = FakeClock()
+    client = StartsClient(clock, flood={"b0": 3600})
+    col, sleeps = make(client, pause=1.0, clock=clock)
+    results = _run_tasks(col, client, requests=2)
+    assert isinstance(results[1], FloodWaitTooLong) and results[1].seconds == 3600
+    assert results[0] == ["a0", "a1"] and results[2] == ["c0", "c1"]
+    assert all(s == 1.0 for s in sleeps)  # only pauses, no FloodWait sleep
+    assert [name for name, _ in client.starts].count("b0") == 1  # no retry
+
+
+def test_make_client_turns_off_updates_and_flood_sleep(monkeypatch):
+    seen = {}
+
+    def fake_client(session, api_id, api_hash, **kwargs):
+        seen.update(kwargs, api_id=api_id)
+        return NS()
+
+    monkeypatch.setattr(telegram_module, "TelegramClient", fake_client)
+    make_client(1, "hash", "")
+    assert seen == {"receive_updates": False, "flood_sleep_threshold": 0, "api_id": 1}
+
+
+CLIENT_METHODS = {"_request", "_read", "_write", "_entity", "__aenter__", "__aexit__"}
+
+
+def _is_client(node):
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "_client"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "self"
+        and isinstance(node.ctx, ast.Load)  # `self._client = client` in __init__ is no use
+    )
+
+
+def test_client_is_used_only_through_request():
+    """Static audit: outside CLIENT_METHODS `self._client` (or its method) is only handed to
+    `self._request`/`_read`/`_write` as the function to call, never called directly."""
+    tree = ast.parse(inspect.getsource(TelegramCollector))
+    bad = []
+    for func in ast.walk(tree):
+        if not isinstance(func, ast.AsyncFunctionDef | ast.FunctionDef):
+            continue
+        if func.name in CLIENT_METHODS:
+            continue
+        allowed = set()
+        for call in ast.walk(func):
+            if (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and call.func.attr in {"_request", "_read", "_write"}
+                and call.args
+            ):
+                first = call.args[0]
+                allowed.add(id(first))
+                if isinstance(first, ast.Attribute):
+                    allowed.add(id(first.value))
+        bad += [
+            (func.name, node.lineno)
+            for node in ast.walk(func)
+            if _is_client(node) and id(node) not in allowed
+        ]
+    assert bad == []
+    # iter_history / iter_new paginate: each page is one `_read`
+    for name in ("iter_history", "iter_new", "fetch_by_ids"):
+        assert "self._read(" in inspect.getsource(getattr(TelegramCollector, name))
 
 
 def test_context_manager_connects_and_checks_authorization():

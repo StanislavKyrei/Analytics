@@ -8,6 +8,13 @@
     <progress max="100" value="{{ history }}"></progress> <span class="num">{{ history }}%</span>
     {% endif %}
   </p>
+  {% if loaded is not none or ch.status == "backfill" %}
+  <p class="meta">
+    {%- if loaded is not none %}загружено {{ loaded }} сообщений{% endif %}
+    {%- if loaded is not none and ch.status == "backfill" %} · {% endif %}
+    {%- if ch.status == "backfill" %}идёт загрузка{% endif -%}
+  </p>
+  {% endif %}
   <p>
     <span class="meta">Извлечение:</span>
     <progress max="100" value="{{ extraction }}"></progress> <span class="num">{{ extraction }}%</span>

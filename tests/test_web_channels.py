@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from core.collector.subscriptions import (
@@ -19,6 +19,7 @@ from core.config import Settings
 from core.db.models import (
     Channel,
     ChannelInvite,
+    ChannelView,
     Extraction,
     Forecast,
     LlmUsage,
@@ -26,10 +27,29 @@ from core.db.models import (
     Prompt,
     PromptSnapshot,
 )
-from core.db.settings import set_setting
-from core.llm_gateway import BudgetExceeded, LLMError, LLMResult, PeakHoursDeferred
+from core.db.settings import get_setting, set_setting
+from core.llm_gateway import (
+    BudgetExceeded,
+    LLMBadResponse,
+    LLMError,
+    LLMRejected,
+    LLMResult,
+    PeakHoursDeferred,
+)
+from core.profile.view import VIEW_ATTEMPTS_KEY
 from tests.test_forecasts import calibrated_channel
 from tests.test_llm_registry import seed_model_id
+from tests.test_profile_positions import NOW as POS_NOW
+from tests.test_profile_positions import _channel as pos_channel
+from tests.test_profile_positions import _claim as pos_claim
+from tests.test_profile_positions import _digest as pos_digest
+from tests.test_profile_positions import _entry as pos_entry
+from tests.test_profile_positions import _link as pos_link
+from tests.test_profile_positions import _post as pos_post
+from tests.test_profile_positions import _story as pos_story
+from tests.test_profile_positions import _thesis as pos_thesis
+from tests.test_profile_trust import _claim as trust_claim
+from tests.test_profile_trust import _extraction as trust_extraction
 from web.app import app
 from web.deps import get_app_settings, get_llm, get_session
 from web.routes.channels import (
@@ -2304,3 +2324,392 @@ def test_channel_page_calibration_empty_message(client, db):
     db.commit()
     html = client.get(f"/channels/{channel.id}").text
     assert "Нет уровня, где закрыто хотя бы 5 прогнозов." in html
+
+
+# --- "Насколько верить": trust shares under the rating ---
+
+
+def trust_block(html: str) -> str:
+    return html.split('id="channel-trust"')[1].split("</div>")[0]
+
+
+def test_channel_page_trust_shares_with_counts(client, db):
+    channel = make_channel(db, 7101)
+    now = datetime.now(UTC)
+    posts = [
+        make_post(
+            db,
+            channel,
+            i + 1,
+            date=now - timedelta(days=1),
+            fwd_from_chat_id=777 if i < 3 else None,
+        )
+        for i in range(12)
+    ]
+    make_post(db, channel, 99, date=now - timedelta(days=40), fwd_from_chat_id=777)  # out of window
+    claims = (
+        [trust_claim(origin="own")] * 10
+        + [trust_claim(origin="named_source")] * 5
+        + [trust_claim(origin="anonymous_source")] * 2
+        + [trust_claim(origin="rumor")]
+        + [trust_claim(origin=None)] * 2
+        + [trust_claim(quote_ok=False)] * 4
+    )
+    for i, post in enumerate(posts):
+        trust_extraction(db, post, claims[2 * i : 2 * i + 2])
+    db.commit()
+
+    html = client.get(f"/channels/{channel.id}").text
+    block = trust_block(html)
+    assert "<h2>Насколько верить</h2>" in html
+    assert "Посты и утверждения за 30 дней" in block
+    assert "мало данных</span>" not in block
+    assert "<dt>Репосты</dt><dd>25% · 3 из 12</dd>" in block
+    assert "<dt>Цитата не найдена</dt><dd>17% · 4 из 24</dd>" in block
+    assert "(n = 20)" in block
+    assert "<dt>автор</dt><dd>50%</dd>" in block
+    assert "<dt>названный источник</dt><dd>25%</dd>" in block
+    assert "<dt>анонимный источник</dt><dd>10%</dd>" in block
+    assert "<dt>слух</dt><dd>5%</dd>" in block
+    assert "<dt>не указан</dt><dd>10%</dd>" in block
+
+
+def test_channel_page_trust_few_data_shows_counts_only(client, db):
+    channel = make_channel(db, 7102)
+    now = datetime.now(UTC)
+    first = make_post(db, channel, 1, date=now - timedelta(days=2), fwd_from_chat_id=777)
+    make_post(db, channel, 2, date=now - timedelta(days=2))
+    trust_extraction(db, first, [trust_claim(origin="own"), trust_claim(quote_ok=None)])
+    db.commit()
+
+    html = client.get(f"/channels/{channel.id}").text
+    block = trust_block(html)
+    assert "мало данных</span>" in block
+    assert "<dt>Репосты</dt><dd>1 из 2</dd>" in block
+    assert "<dt>Цитата не найдена</dt><dd>1 из 2</dd>" in block
+    assert "(n = 1)" in block
+    assert "<dt>автор</dt>" not in block and "%" not in block
+    # the rating block above keeps its own texts
+    assert "<h3>Рейтинг точности</h3>" in html and "Исходов пока нет." in html
+
+
+# --- the "Позиции" tab ---
+
+
+def positions_story(db: Session):
+    """A channel with one story: support, then oppose on its thesis (a stance change)."""
+    channel = pos_channel(db)
+    story = pos_story(db, "web-pos-change", "Нефтяной сюжет")
+    thesis = pos_thesis(db, story, "Цены вырастут")
+    first, second = pos_digest(db, POS_NOW - timedelta(days=1)), pos_digest(db, POS_NOW)
+    p1, p2 = pos_post(db, channel), pos_post(db, channel, url="https://t.me/x/77")
+    second.content = {"stories": [pos_entry(story, channel, [p2], "Канал ждёт падения цен")]}
+    db.flush()
+    pos_claim(db, thesis, p1, "support", first)
+    pos_claim(db, thesis, p2, "oppose", second)
+    pos_link(db, story, p1, first)
+    pos_link(db, story, p2, second)
+    return channel, story, p2
+
+
+def test_positions_tab_shows_position_and_change_badge(client, db):
+    channel, story, post = positions_story(db)
+    set_setting(db, "theses_enabled", True)
+    db.commit()
+
+    html = client.get(f"/channels/{channel.id}").text
+
+    assert 'href="#positions"' in html and 'id="channel-positions"' in html
+    assert f'<a href="/stories/{story.id}">Нефтяной сюжет</a>' in html
+    assert "Канал ждёт падения цен" in html and "02.11.2026 12:00" in html  # Tbilisi time
+    assert (
+        f'<a href="https://t.me/x/77" target="_blank" rel="noopener">пост {post.tg_msg_id}</a>'
+        in html
+    )
+    assert "позиция изменилась" in html and "Цены вырастут" in html
+    assert "прежде: поддерживал, 01.11.2026 12:00" in html
+    assert "Тезисы выключены" not in html
+
+
+def test_positions_fragment_filters_by_topic(client, db):
+    channel = pos_channel(db)
+    war, money = pos_story(db, "web-pos-war", "Сюжет-В"), pos_story(db, "web-pos-money", "Сюжет-Д")
+    digest = pos_digest(db, POS_NOW)
+    pos_link(db, war, pos_post(db, channel, topics=("war_security",)), digest)
+    pos_link(db, money, pos_post(db, channel, topics=("money_markets",)), digest)
+    db.commit()
+
+    html = client.get(f"/channels/{channel.id}/positions", params={"topic": "war_security"}).text
+
+    assert html.lstrip().startswith('<div id="channel-positions">')
+    assert "Сюжет-В" in html and "Сюжет-Д" not in html
+    assert '<option value="war_security" selected>' in html
+    assert "<td>—</td>" in html  # an old digest: no position text, no posts
+
+    html = client.get(f"/channels/{channel.id}/positions", params={"topic": "no_such"}).text
+    assert "Сюжет-В" in html and "Сюжет-Д" in html
+
+
+def test_positions_hint_when_theses_off_and_empty_state(client, db):
+    channel = make_channel(db, 1)
+    set_setting(db, "theses_enabled", False)
+    db.commit()
+
+    html = client.get(f"/channels/{channel.id}").text
+
+    assert "Тезисы выключены — включите шаг «Тезисы» в «Расходы и настройки»" in html
+    assert "Канал пока не занимал позиций в сюжетах" in html
+
+
+@pytest.mark.parametrize("page", ["0", str(10**20)])
+def test_positions_bad_page_is_422(client, db, page):
+    channel = make_channel(db, 1)
+    assert client.get(f"/channels/{channel.id}/positions", params={"page": page}).status_code == 422
+
+
+def test_positions_unknown_channel_is_404(client):
+    assert client.get("/channels/999999/positions").status_code == 404
+
+
+# --- the "Взгляд автора" tab ---
+
+VIEW_AT = datetime(2026, 11, 2, 8, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def view_ready(db):
+    """An active `channel_view` prompt and the snapshot of the extractions."""
+    db.execute(update(Prompt).where(Prompt.kind == "channel_view").values(is_active=False))
+    db.add(Prompt(kind="channel_view", version=9001, text="ПРОМПТ ВЗГЛЯДА JSON", is_active=True))
+    if db.get(PromptSnapshot, "profile-web") is None:
+        db.add(PromptSnapshot(hash="profile-web", text="p"))
+    db.commit()
+    return db
+
+
+def recent_post(db: Session, channel: Channel, n: int) -> Post:
+    """A `done` post of the last hours with a current extraction (input of the view)."""
+    post = make_post(db, channel, n, status="done", date=datetime.now(UTC) - timedelta(hours=n))
+    db.add(
+        Extraction(
+            post_id=post.id,
+            snapshot_hash="profile-web",
+            model="fake",
+            data={"post_id": post.id, "summary": f"итог {n}"},
+            is_current=True,
+        )
+    )
+    db.commit()
+    return post
+
+
+def add_view(db: Session, channel: Channel, created_at=VIEW_AT, **content) -> ChannelView:
+    if db.get(PromptSnapshot, "profile-web") is None:
+        db.add(PromptSnapshot(hash="profile-web", text="p"))
+    row = ChannelView(
+        channel_id=channel.id,
+        period_from=created_at - timedelta(days=7),
+        period_to=created_at,
+        content={"summary": "Итог", "theses": [], "forecasts": [], "tone": "", "left_posts": 0}
+        | content,
+        model="view-model",
+        snapshot_hash="profile-web",
+        cost_usd=0.0123,
+        created_at=created_at,
+    )
+    db.add(row)
+    db.commit()
+    return row
+
+
+def view_rows(db: Session, channel: Channel) -> list[ChannelView]:
+    return list(db.scalars(select(ChannelView).where(ChannelView.channel_id == channel.id)))
+
+
+def view_answer(post: Post) -> dict:
+    return {
+        "summary": "Канал ждёт эскалации",
+        "theses": [{"text": "Эскалация близко", "post_ids": [post.id], "status": "new"}],
+        "forecasts": [{"text": "Будет удар", "post_ids": [post.id]}],
+        "tone": "тревожный",
+    }
+
+
+def view_block(html: str) -> str:
+    return html[html.index('id="channel-view"') :]
+
+
+def test_view_tab_shows_latest_view_with_badges_links_and_history(client, db):
+    channel = make_channel(db, 1)
+    other = make_channel(db, 2)
+    post = make_post(db, channel, 5)
+    foreign = make_post(db, other, 6)
+    ids = [post.id, foreign.id, 999999999]
+    add_view(db, channel, VIEW_AT - timedelta(days=7), summary="Прошлый итог недели")
+    add_view(
+        db,
+        channel,
+        summary="Свежий итог недели",
+        theses=[
+            {"text": "Тезис-Н", "post_ids": ids, "status": "new", "prev_text": None},
+            {"text": "Тезис-Б", "post_ids": [post.id], "status": "same", "prev_text": "Тезис-Б"},
+            {"text": "Тезис-И", "post_ids": [post.id], "status": "changed", "prev_text": "Старое"},
+            {"text": "Тезис-С", "post_ids": [], "status": "dropped", "prev_text": "Тезис-С"},
+        ],
+        forecasts=[{"text": "Прогноз-П", "post_ids": [post.id]}],
+        tone="Сдержанный тон",
+        left_posts=3,
+    )
+
+    html = client.get(f"/channels/{channel.id}").text
+
+    assert 'href="#view"' in html
+    block = view_block(html)
+    assert "Срез от 02.11.2026 12:00" in block  # Tbilisi time
+    assert "Период: 26.10.2026 12:00 — 02.11.2026 12:00" in block
+    assert "модель view-model" in block and "$0.0123" in block
+    assert "Не вошло постов: 3" in block
+    for label in ("новый", "без изменений", "изменился", "снят"):
+        assert f">{label}</span>" in block
+    assert 'Тезис-И <span class="meta">было: Старое</span>' in block
+    assert "было: Тезис-Б" not in block
+    assert "Прогноз-П" in block and "Тон: Сдержанный тон" in block
+    link = f'<a href="{post.url}" target="_blank" rel="noopener">пост {post.tg_msg_id}</a>'
+    assert link in block
+    assert foreign.url not in block and "999999999" not in block
+    assert block.index("Свежий итог недели") < block.index("Прошлые срезы")
+    assert block.index("Прошлые срезы") < block.index("Прошлый итог недели")
+    assert "Срезов пока нет" not in block
+
+
+def test_view_tab_empty_state_and_paid_button(client, db):
+    channel = make_channel(db, 1)
+
+    block = view_block(client.get(f"/channels/{channel.id}").text)
+
+    assert "Срезов пока нет" in block and "Прошлые срезы" not in block
+    assert f'hx-post="/channels/{channel.id}/view/rebuild"' in block
+    assert 'class="paid"' in block and "hx-confirm=" in block and "≈ $" in block
+
+
+def test_view_history_pages_by_twenty(client, db):
+    channel = make_channel(db, 1)
+    for n in range(22):
+        add_view(db, channel, VIEW_AT - timedelta(days=n), summary=f"Срез-{n:02d}")
+
+    block = view_block(client.get(f"/channels/{channel.id}").text)
+    assert "Срез-00" in block and "Срез-20" in block and "Срез-21" not in block
+    assert f'href="/channels/{channel.id}/view?page=2"' in block
+
+    html = client.get(f"/channels/{channel.id}/view", params={"page": 2}).text
+    assert html.lstrip().startswith('<div id="channel-view">')
+    assert "Срез-00" in html  # the latest view stays on top
+    assert "Срез-21" in html and "Срез-20" not in html
+    assert f'href="/channels/{channel.id}/view?page=1"' in html
+
+
+def test_view_shows_last_failed_step_attempt_until_a_newer_view(client, db):
+    channel = make_channel(db, 1)
+    add_view(db, channel, VIEW_AT - timedelta(days=7))
+    entry = {"count": 1, "last_at": VIEW_AT.isoformat(), "error": "Пустой summary"}
+    record = {"slot": VIEW_AT.isoformat(), "channels": {str(channel.id): entry}}
+    set_setting(db, VIEW_ATTEMPTS_KEY, record)
+    db.commit()
+
+    html = client.get(f"/channels/{channel.id}/view").text
+    assert "Последняя попытка шага не удалась (02.11.2026 12:00): Пустой summary" in html
+
+    add_view(db, channel, VIEW_AT + timedelta(hours=1))
+    assert "Пустой summary" not in client.get(f"/channels/{channel.id}/view").text
+
+
+def test_view_rebuild_adds_a_row_and_keeps_attempts(client, view_ready):
+    channel = make_channel(view_ready, 1)
+    post = recent_post(view_ready, channel, 1)
+    add_view(view_ready, channel, VIEW_AT, summary="Старый срез")
+    record = {"slot": VIEW_AT.isoformat(), "channels": {}}
+    set_setting(view_ready, VIEW_ATTEMPTS_KEY, record)
+    view_ready.commit()
+    llm = FakeLLM(view_answer(post))
+    use_llm(llm)
+
+    response = client.post(f"/channels/{channel.id}/view/rebuild")
+
+    assert response.status_code == 200
+    assert response.text.lstrip().startswith('<div id="channel-view">')
+    assert "Срез обновлён." in response.text and "Канал ждёт эскалации" in response.text
+    assert f'href="{post.url}"' in response.text
+    assert len(llm.calls) == 1
+    assert llm.calls[0]["purpose"] == "channel_view" and llm.calls[0]["priority"] == "daily"
+    assert len(view_rows(view_ready, channel)) == 2
+    assert get_setting(view_ready, VIEW_ATTEMPTS_KEY) == record
+
+
+@pytest.mark.parametrize(
+    ("error", "text"),
+    [
+        (BudgetExceeded("limit"), "Месячный лимит расходов на LLM исчерпан."),
+        (PeakHoursDeferred("peak"), "часы пик"),
+        (LLMRejected("rejected"), "Ошибка обращения к LLM: rejected"),
+        (LLMError("boom"), "Ошибка обращения к LLM: boom"),
+    ],
+)
+def test_view_rebuild_gateway_errors_are_400_and_save_nothing(client, view_ready, error, text):
+    channel = make_channel(view_ready, 1)
+    recent_post(view_ready, channel, 1)
+    add_view(view_ready, channel, summary="Старый срез")
+    snapshots = view_ready.scalar(select(func.count()).select_from(PromptSnapshot))
+    use_llm(FakeLLM(error))
+
+    response = client.post(f"/channels/{channel.id}/view/rebuild")
+
+    assert response.status_code == 400
+    assert '<p class="status fail">' in response.text and text in response.text
+    assert [r.content["summary"] for r in view_rows(view_ready, channel)] == ["Старый срез"]
+    assert view_ready.scalar(select(func.count()).select_from(PromptSnapshot)) == snapshots
+
+
+def test_view_rebuild_bad_answer_twice_is_400(client, view_ready):
+    channel = make_channel(view_ready, 1)
+    recent_post(view_ready, channel, 1)
+    llm = FakeLLM({"summary": ""}, LLMBadResponse("не JSON"))
+    use_llm(llm)
+
+    response = client.post(f"/channels/{channel.id}/view/rebuild")
+
+    assert response.status_code == 400 and "неверно дважды подряд" in response.text
+    assert len(llm.calls) == 2 and view_rows(view_ready, channel) == []
+
+
+def test_view_rebuild_without_input_posts_is_400_without_call(client, view_ready):
+    channel = make_channel(view_ready, 1)
+    make_post(view_ready, channel, 1, status="done")  # old and without an extraction
+    llm = FakeLLM()
+    use_llm(llm)
+
+    response = client.post(f"/channels/{channel.id}/view/rebuild")
+
+    assert response.status_code == 400
+    assert "За 7 дней нет разобранных постов — срез не построен." in response.text
+    assert llm.calls == [] and view_rows(view_ready, channel) == []
+
+
+def test_view_rebuild_with_foreign_origin_is_rejected(client, view_ready):
+    channel = make_channel(view_ready, 1)
+    recent_post(view_ready, channel, 1)
+    llm = FakeLLM()
+    use_llm(llm)
+
+    response = client.post(
+        f"/channels/{channel.id}/view/rebuild", headers={"Origin": "http://evil.example"}
+    )
+
+    assert response.status_code == 403 and llm.calls == []
+
+
+def test_view_unknown_channel_is_404_and_bad_page_is_422(client, db):
+    use_llm(FakeLLM())
+    assert client.post("/channels/999999/view/rebuild").status_code == 404
+    assert client.get("/channels/999999/view").status_code == 404
+    channel = make_channel(db, 1)
+    assert client.get(f"/channels/{channel.id}/view", params={"page": 0}).status_code == 422

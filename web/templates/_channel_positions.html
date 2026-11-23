@@ -1,0 +1,59 @@
+{% import "_ui.html" as ui %}
+{#- The "Позиции" tab; context: `positions` (`positions_context`). The block swaps itself. -#}
+{% set p = positions %}
+{% set stance_past = {"support": "поддерживал", "oppose": "возражал"} %}
+{% set stance_now = {"support": "поддерживает", "oppose": "возражает"} %}
+<div id="channel-positions">
+  {% if p.theses_off %}
+  <p class="hint">Тезисы выключены — включите шаг «Тезисы» в «Расходы и настройки»</p>
+  {% endif %}
+  <form method="get" action="/channels/{{ p.channel_id }}/positions" class="filters"
+        hx-get="/channels/{{ p.channel_id }}/positions" hx-target="#channel-positions" hx-swap="outerHTML" hx-trigger="submit, change">
+    <select name="topic" aria-label="Тема">
+      <option value="">Любая тема</option>
+      {% for code, label in p.topics %}
+      <option value="{{ code }}"{% if p.topic == code %} selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+    <button type="submit" class="primary">Показать</button>
+  </form>
+  {% if p.rows %}
+  <p class="meta">Сюжетов: {{ p.total }}</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Сюжет</th><th>Позиция</th><th>Когда</th><th>Посты</th></tr></thead>
+      <tbody>
+      {% for r in p.rows %}
+        <tr>
+          <td><a href="/stories/{{ r.story_id }}">{{ r.title }}</a></td>
+          <td>
+            <div class="text">{{ r.text or "—" }}</div>
+            {% for c in r.changes %}
+            <p>{{ ui.badge("позиция изменилась", "warn") }} {{ c.thesis_text }}: {{ stance_now.get(c.stance, c.stance) }} с {{ c.at|local_dt }}
+              <span class="meta">прежде: {{ stance_past.get(c.prev_stance, c.prev_stance) }}, {{ c.prev_at|local_dt }}</span></p>
+            {% endfor %}
+          </td>
+          <td>{{ r.at|local_dt }}</td>
+          <td>{% for post in r.posts %}{% if post.url %}<a href="{{ post.url }}" target="_blank" rel="noopener">{{ post.label }}</a>{% else %}{{ post.label }}{% endif %}{% if not loop.last %}, {% endif %}{% else %}—{% endfor %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  {{ ui.empty("Канал пока не занимал позиций в сюжетах") }}
+  {% endif %}
+  {% if p.qs_prev is not none or p.qs_next is not none %}
+  <p class="pager">
+    {% if p.qs_prev is not none %}
+    <a class="button" href="/channels/{{ p.channel_id }}/positions{{ p.qs_prev }}" hx-get="/channels/{{ p.channel_id }}/positions{{ p.qs_prev }}"
+       hx-target="#channel-positions" hx-swap="outerHTML">← Новее</a>
+    {% else %}<span></span>{% endif %}
+    <span class="meta">страница {{ p.page }}</span>
+    {% if p.qs_next is not none %}
+    <a class="button" href="/channels/{{ p.channel_id }}/positions{{ p.qs_next }}" hx-get="/channels/{{ p.channel_id }}/positions{{ p.qs_next }}"
+       hx-target="#channel-positions" hx-swap="outerHTML">Старее →</a>
+    {% else %}<span></span>{% endif %}
+  </p>
+  {% endif %}
+</div>

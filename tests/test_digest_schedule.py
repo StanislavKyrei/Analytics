@@ -684,12 +684,25 @@ def test_worker_has_outcome_hint_step_between_theses_and_profile(db, monkeypatch
         "theses",
         "outcome_hint",
         "profile",
+        "channel_view",
     ]
     assert worker_main.STEP_ROUTES["outcome_hint"] == "outcome_hint"
     calls = []
     monkeypatch.setattr(worker_main, "outcome_hint_step", lambda s: calls.append(s) or 1)
 
     assert dict(worker_main.LLM_STEPS)["outcome_hint"](db) == 1
+    assert calls == [db]
+
+
+def test_worker_has_channel_view_step_last_after_profile(db, monkeypatch):
+    names = [name for name, _ in worker_main.LLM_STEPS]
+    assert names[-1] == "channel_view"
+    assert names.index("channel_view") == names.index("profile") + 1
+    assert worker_main.STEP_ROUTES["channel_view"] == "channel_view"
+    calls = []
+    monkeypatch.setattr(worker_main, "channel_view_step", lambda s: calls.append(s) or 1)
+
+    assert dict(worker_main.LLM_STEPS)["channel_view"](db) == 1
     assert calls == [db]
 
 

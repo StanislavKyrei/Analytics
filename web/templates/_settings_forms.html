@@ -116,5 +116,18 @@
     <input type="text" name="pause" value="{{ s.form.pause }}" inputmode="decimal" required>
   </label>
 {% endcall %}
+{% elif name == "channel_view" %}
+{% call frame("channel_view", "Взгляд автора: расписание", s, "/settings/channel-view", "Раз в неделю в этот день и время (Asia/Tbilisi) воркер собирает «Взгляд автора» по каналам, если шаг включён в «Платных шагах». Время ЧЧ:ММ, например «06:00».") %}
+  <label>День недели
+    <select name="weekday">
+    {% for number, label in s.weekdays %}
+      <option value="{{ number }}"{% if s.form.weekday == number|string %} selected{% endif %}>{{ label }}</option>
+    {% endfor %}
+    </select>
+  </label>
+  <label>Время
+    <input type="text" name="time" value="{{ s.form.time }}" placeholder="06:00" required>
+  </label>
+{% endcall %}
 {% endif %}
 {% endmacro %}

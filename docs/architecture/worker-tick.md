@@ -32,9 +32,9 @@ Item 1 runs in the `collector` thread, items 2–5 in the main thread (`llm_tick
    - One channel's error is rolled back inside its job, the others go on. `ChannelAccessLost` on a read → the subscription becomes `error` `SUB_ERR_PRIVATE` (commit, counted in `errors`); a private channel is then no longer read.
    - FloodWait up to `FLOOD_WAIT_INLINE_MAX` (30 s) is waited out inside the tick; longer → `FloodWaitTooLong` aborts the tick's collection (running jobs cancelled and rolled back, no new job starts, `telegram_flood_until = now + seconds + 5 s`, code `flood_wait`).
      Following ticks skip the Telegram part until then, with no connection and no requests (root Hard rules 5). LLM steps, digest and alerts run as usual.
-2. LLM steps `LLM_STEPS` in order: `channel_quick` → `extraction` → `forecast_link` → `metric_runs` → `digest` → `theses` → `outcome_hint` → `profile`, each in its own session and `try`.
+2. LLM steps `LLM_STEPS` in order: `channel_quick` → `extraction` → `forecast_link` → `metric_runs` → `digest` → `theses` → `outcome_hint` → `profile` → `channel_view`, each in its own session and `try`.
    No step takes posts or channels of idle channels, except `outcome_hint` (history as evidence); the list of selections: `docs/architecture/statuses.md`, section "Idle statuses".
-   Paid steps with a flag in `settings` (`forecast_link`, `theses`, `outcome_hint`) return 0 with the flag off, reading no data and calling no LLM.
+   Paid steps with a flag in `settings` (`forecast_link`, `theses`, `outcome_hint`, `channel_view`) return 0 with the flag off, reading no data and calling no LLM.
 3. `record_status` — writes the system state; the only writer: `telegram` and the collection error come from `CollectState`.
 4. Urgent alerts: `_send_alerts(status)` — `core/alerts.check_and_send` on the status just written, own session with `commit`.
    No status (writing failed) → skipped; any exception is logged, the tick doesn't fail. Only the names of sent events are logged.
@@ -58,12 +58,12 @@ Raising the `collect_concurrency` cap or adding sessions per loop → recount he
 ## Limits per tick
 - `EXTRACTION_BATCHES_PER_TICK` = 10 extraction batches (up to `BATCH_SIZE` = 8 posts each; stream `is_backfill=false` first, then history, the most recently added channel first).
 - `METRIC_RUN_BATCHES_PER_TICK` = 10 metric backfill batches (for all runs together).
-- `quick_analysis_step` and `profile_step` — 5 channels each (`max_channels`); `digest_step` — at most one digest; `theses_step` — one digest and one LLM call.
+- `quick_analysis_step` and `profile_step` — 5 channels each (`max_channels`); `digest_step` — at most one digest; `theses_step` — one digest and one LLM call; `channel_view_step` — one channel (weekly slot, `docs/architecture/channel-profile.md`).
 - `forecast_link_step` — up to `FORECAST_LINK_CALLS_PER_TICK` = 2 calls of `FORECAST_LINK_BATCH` = 15 forecasts; `outcome_hint_step` — one question (at most `outcome_hints_per_day` in a sliding 24 h).
 
 ## `run_llm_steps`
 `run_llm_steps(settings, session_factory, steps=None, heartbeat=touch_heartbeat, should_stop=lambda: False)` returns `LLMStepsResult` (`results`, `auth_failed`, `last_error`); `should_stop()` true → no next step.
-- Before the steps, in its own session, each step's model is checked (`registry.model_ready`). Route by `STEP_ROUTES`: `channel_quick`, `extraction`, `forecast_link`, `metric_runs` → `metric_run`, `digest`, `theses`, `outcome_hint`, `profile`; no own model — `default`.
+- Before the steps, in its own session, each step's model is checked (`registry.model_ready`). Route by `STEP_ROUTES`: `channel_quick`, `extraction`, `forecast_link`, `metric_runs` → `metric_run`, `digest`, `theses`, `outcome_hint`, `profile`, `channel_view`; no own model — `default`.
 - Model not ready (no key, model or provider disabled) → only that step is skipped, the others run; `log.warning` once per process per (step, reason) pair (`_warned`).
 - The check itself failing (no database) → `log.exception`, all steps skipped. `DEEPSEEK_API_KEY` counts only as the fallback key of a `kind = deepseek` provider without a key in the database.
 - `LLMAuthError` — warning, `auth_failed=True`, the remaining steps of the tick are skipped; the next tick tries again.

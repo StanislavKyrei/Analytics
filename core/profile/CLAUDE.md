@@ -1,9 +1,11 @@
 # core/profile — channel quick analysis (on connect) and profile (active channel)
 
-Step selection, stored fields, stats: `docs/architecture/channel-profile.md`.
+Details: `docs/architecture/channel-profile.md`.
 
 ## Entry points
-`quick.py` (step `quick_analysis_step`, first in `LLM_STEPS`), `profile.py` (step `profile_step`, last; `build_profile`, also for `profile_rebuild` and the prompt trial, `store=False`), `stats.py` (`channel_stats`, SQL only).
+`quick.py` (`quick_analysis_step`, first in `LLM_STEPS`), `profile.py` (`profile_step`; `build_profile`, also
+for `profile_rebuild` and prompt trial, `store=False`), `stats.py` (`channel_stats`), `positions.py`, `trust.py`:
+SQL only. `view.py`: weekly view, last.
 
 ## Invariants
 - The answer is a hint: role only from `settings.roles`, topics from `load_topics`, examples from sample `post_id`s; the rest is dropped, long strings clipped.

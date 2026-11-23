@@ -1,0 +1,75 @@
+{% import "_ui.html" as ui %}
+{#- The "Взгляд автора" tab; context: `view` (`view_context`). The block swaps itself. -#}
+{% set w = view %}
+{% macro post_links(posts) -%}
+{% for post in posts %}{% if post.url %}<a href="{{ post.url }}" target="_blank" rel="noopener">{{ post.label }}</a>{% else %}{{ post.label }}{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}
+{%- endmacro %}
+{% macro view_body(v) -%}
+<p class="meta">
+  Период: {{ v.period_from|local_dt }} — {{ v.period_to|local_dt }} · модель {{ v.model }} · {{ v.cost_usd|usd }}
+  {%- if v.left_posts %} · Не вошло постов: {{ v.left_posts }}{% endif %}
+</p>
+<p class="text">{{ v.summary }}</p>
+{% if v.theses %}
+<h3>Тезисы</h3>
+<ul>
+  {% for t in v.theses %}
+  <li>{{ ui.badge(t.label, t.tone) }} {{ t.text }}
+    {%- if t.prev_text and t.prev_text != t.text %} <span class="meta">было: {{ t.prev_text }}</span>{% endif %}
+    {%- if t.posts %} <span class="meta">({{ post_links(t.posts) }})</span>{% endif %}</li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% if v.forecasts %}
+<h3>Прогнозы</h3>
+<ul>
+  {% for f in v.forecasts %}
+  <li>{{ f.text }}{% if f.posts %} <span class="meta">({{ post_links(f.posts) }})</span>{% endif %}</li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% if v.tone %}<p>Тон: {{ v.tone }}</p>{% endif %}
+{%- endmacro %}
+<div id="channel-view">
+  {% if w.message %}<p class="status ok">{{ w.message }}</p>{% endif %}
+  {% if w.error %}<p class="status fail">{{ w.error }}</p>{% endif %}
+  {% if w.attempt %}
+  <p class="status fail">Последняя попытка шага не удалась ({{ w.attempt.at|local_dt }}): {{ w.attempt.error }}</p>
+  {% endif %}
+  <div class="actions-row">
+    <form hx-post="/channels/{{ w.channel_id }}/view/rebuild" hx-target="#channel-view" hx-swap="outerHTML"
+          hx-indicator="#view-wait" hx-disabled-elt="find button"
+          hx-confirm="Обновить срез «Взгляд автора»? Это платный вызов LLM." class="inline">
+      <button type="submit" class="paid">Обновить срез <span class="price">≈ {{ w.estimate|usd }}</span></button>
+      <span id="view-wait" class="htmx-indicator">идёт расчёт…</span>
+    </form>
+  </div>
+  {% if w.latest %}
+  <h3>Срез от {{ w.latest.created_at|local_dt }}</h3>
+  {{ view_body(w.latest) }}
+  {% else %}
+  {{ ui.empty("Срезов пока нет") }}
+  {% endif %}
+  {% if w.history %}
+  <h3>Прошлые срезы</h3>
+  {% for v in w.history %}
+  <details>
+    <summary>Срез от {{ v.created_at|local_dt }}</summary>
+    {{ view_body(v) }}
+  </details>
+  {% endfor %}
+  {% endif %}
+  {% if w.prev_page is not none or w.next_page is not none %}
+  <p class="pager">
+    {% if w.prev_page is not none %}
+    <a class="button" href="/channels/{{ w.channel_id }}/view?page={{ w.prev_page }}" hx-get="/channels/{{ w.channel_id }}/view?page={{ w.prev_page }}"
+       hx-target="#channel-view" hx-swap="outerHTML">← Новее</a>
+    {% else %}<span></span>{% endif %}
+    <span class="meta">страница {{ w.page }}</span>
+    {% if w.next_page is not none %}
+    <a class="button" href="/channels/{{ w.channel_id }}/view?page={{ w.next_page }}" hx-get="/channels/{{ w.channel_id }}/view?page={{ w.next_page }}"
+       hx-target="#channel-view" hx-swap="outerHTML">Старее →</a>
+    {% else %}<span></span>{% endif %}
+  </p>
+  {% endif %}
+</div>

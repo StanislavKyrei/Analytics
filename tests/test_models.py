@@ -20,6 +20,7 @@ from core.db.models import (
     QUESTION_EDGE_STATUSES,
     Channel,
     ChannelInvite,
+    ChannelView,
     Digest,
     Draft,
     Extraction,
@@ -3008,5 +3009,122 @@ def test_migration_0024_downgrades_to_0023_and_back():
         with engine.begin() as conn:
             conn.execute(
                 text("INSERT INTO prompts (kind, version, text) VALUES ('outcome_hint', 2, 'p')")
+            )
+        engine.dispose()
+
+
+def _channel_view(db, channel, snapshot, **kwargs) -> ChannelView:
+    row = ChannelView(
+        channel_id=channel.id,
+        period_from=datetime(2026, 1, 1, tzinfo=UTC),
+        period_to=datetime(2026, 1, 8, tzinfo=UTC),
+        content={"summary": "s", "theses": []},
+        model="m",
+        snapshot_hash=snapshot.hash,
+        **kwargs,
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def test_channel_view_defaults_and_index(db):
+    view = _channel_view(db, _channel(db), _snapshot(db))
+    db.refresh(view)
+    assert view.cost_usd == 0
+    assert view.created_at.tzinfo is not None
+    assert view.content == {"summary": "s", "theses": []}
+    indexes = {i["name"]: i for i in inspect(db.get_bind()).get_indexes("channel_views")}
+    assert indexes["ix_channel_views_channel_created"]["column_names"] == [
+        "channel_id",
+        "created_at",
+    ]
+
+
+def test_channel_view_requires_channel(db):
+    snapshot = _snapshot(db)
+    db.add(
+        ChannelView(
+            channel_id=999999,
+            period_from=datetime(2026, 1, 1, tzinfo=UTC),
+            period_to=datetime(2026, 1, 8, tzinfo=UTC),
+            content={},
+            model="m",
+            snapshot_hash=snapshot.hash,
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_channel_view_requires_snapshot(db):
+    channel = _channel(db)
+    with pytest.raises(IntegrityError):
+        _channel_view(db, channel, PromptSnapshot(hash="missing", text="x"))
+
+
+def test_channel_view_keeps_channel_from_deletion(db):
+    channel = _channel(db)
+    _channel_view(db, channel, _snapshot(db))
+    db.delete(channel)
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_prompt_kind_accepts_channel_view(db):
+    prompt = _prompt(db, kind="channel_view")
+    assert prompt.kind == "channel_view"
+    assert "channel_view" in PROMPT_KINDS
+
+
+def test_migration_0028_downgrades_to_0027_and_back():
+    with temp_database() as url:
+        config = alembic_config(url)
+        command.upgrade(config, "head")
+        engine = create_engine(url)
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO prompt_snapshots (hash, text) VALUES ('h', 'p')"))
+            prompt_id = conn.execute(
+                text(
+                    "INSERT INTO prompts (kind, version, text) VALUES ('channel_view', 1, 'p') "
+                    "RETURNING id"
+                )
+            ).scalar()
+            conn.execute(text("UPDATE prompt_snapshots SET prompt_id = :p"), {"p": prompt_id})
+            conn.execute(
+                text("INSERT INTO prompts (kind, version, text) VALUES ('outcome_hint', 1, 'o')")
+            )
+            channel_id = conn.execute(
+                text("INSERT INTO channels (username) VALUES ('c') RETURNING id")
+            ).scalar()
+            conn.execute(
+                text(
+                    "INSERT INTO channel_views "
+                    "(channel_id, period_from, period_to, content, model, snapshot_hash) "
+                    "VALUES (:c, now(), now(), '{}'::jsonb, 'm', 'h')"
+                ),
+                {"c": channel_id},
+            )
+
+        command.downgrade(config, "0027")
+        assert "channel_views" not in inspect(engine).get_table_names()
+        with engine.connect() as conn:
+            view = conn.execute(text("SELECT count(*) FROM prompts WHERE kind = 'channel_view'"))
+            assert view.scalar() == 0
+            hint = conn.execute(text("SELECT count(*) FROM prompts WHERE kind = 'outcome_hint'"))
+            assert hint.scalar() == 1
+            # the snapshot keeps its text and loses the link
+            assert conn.execute(text("SELECT prompt_id FROM prompt_snapshots")).scalar() is None
+            assert conn.execute(text("SELECT text FROM prompt_snapshots")).scalar() == "p"
+        with pytest.raises(IntegrityError, match="ck_prompts_kind"), engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO prompts (kind, version, text) VALUES ('channel_view', 2, 'p')")
+            )
+
+        command.upgrade(config, "head")
+        assert "channel_views" in inspect(engine).get_table_names()
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO prompts (kind, version, text) VALUES ('channel_view', 2, 'p')")
             )
         engine.dispose()

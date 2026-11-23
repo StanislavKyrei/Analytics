@@ -488,8 +488,8 @@ def test_step_budget_error_propagates_and_keeps_done_channels(ready):
 # --- worker -----------------------------------------------------------------------------------
 
 
-def test_worker_has_profile_step_last(db, monkeypatch):
-    assert worker_main.LLM_STEPS[-1][0] == "profile"
+def test_worker_has_profile_step_before_channel_view(db, monkeypatch):
+    assert [name for name, _ in worker_main.LLM_STEPS][-2:] == ["profile", "channel_view"]
     calls = []
     monkeypatch.setattr(worker_main, "profile_step", lambda s: calls.append(s) or 3)
 

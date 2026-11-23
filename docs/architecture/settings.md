@@ -20,6 +20,8 @@ The default lives in the reader's code: a key may be missing. Initial values com
 | `theses_enabled` | paid worker step `theses` is on (bool) | `False` (no migration; the author turns it on) |
 | `forecast_link_enabled` | paid worker step `forecast_link` is on (bool) | `False` (same) |
 | `outcome_hint_enabled` | paid worker step `outcome_hint` is on (bool) | `False` (same) |
+| `channel_view_enabled` | paid worker step `channel_view` (weekly author's view) is on (bool) | `False` (same) |
+| `channel_view_schedule` | weekly slot of the author's view: `{"weekday": 1..7 (ISO, 1 = Monday), "time": "HH:MM"}` in `APP_TZ` | `DEFAULT_SCHEDULE` `{"weekday": 1, "time": "06:00"}` (no migration; junk → default) |
 | `outcome_hints_per_day` | questions that get an outcome hint per sliding 24 h (number ≥ 0; anything else → default) | 10 (`HINTS_PER_DAY_DEFAULT`; no migration) |
 | `poll_interval_minutes` | how often an `active` channel is polled, minutes | 20 (`DEFAULT_POLL_INTERVAL_MINUTES`; also for a non-number or ≤ 0); below 5 → 5 (`MIN_POLL_INTERVAL_MINUTES`) |
 | `collect_concurrency` | channels read at once in a collection pass | 3 (`DEFAULT_COLLECT_CONCURRENCY`; also for a non-integer); clamped to 1–5 (`MAX_COLLECT_CONCURRENCY`) |
@@ -31,6 +33,7 @@ The default lives in the reader's code: a key may be missing. Initial values com
 | `subscribe_per_hour` | channels with a subscription call (`channels.subscription_at`) in the last hour, at most | 20 (`DEFAULT_SUBSCRIBE_PER_HOUR`; same) |
 | `worker_status` | state after a tick; fields: `docs/architecture/system-state.md` | none (`None`) |
 | `digest_attempts` | build attempts of the current digest slot (`DIGEST_ATTEMPTS_KEY`) | none (`None`) |
+| `channel_view_attempts` | failed author's view attempts of the current weekly slot: `{"slot": ISO, "channels": {"<id>": {count, last_at, error}}}` (`VIEW_ATTEMPTS_KEY`) | none (`None`) |
 | `env_import` | mark of the one-time import of Telegram variables from `.env`: `{"done_at": ISO, "imported": [labels without values]}` | none (`None`) |
 | `notify_routes` | notification routes `{"urgent": target id \| null, "digest": target id \| null}`; only a `kind='notify'` target | `{"urgent": null, "digest": null}` |
 | `alerts_state` | urgent notification state `{event: {"state": "bad"\|"ok", "sig": str, "sent_at": ISO\|null}}` | `{}` |
@@ -54,6 +57,7 @@ Writes `save_*` are `/settings` sections in `web/routes/settings.py` (Admin page
 | `forecast_link_enabled` | `forecast_link_step` (`core/questions/link.py`, `FORECAST_LINK_ENABLED_KEY`), `web/routes/settings.py` | `save_steps` |
 | `outcome_hint_enabled` | `outcome_hint_step` (`core/questions/hints.py`, `OUTCOME_HINT_ENABLED_KEY`), `web/routes/settings.py` | `save_steps` |
 | `outcome_hints_per_day` | `outcome_hint_step` (`HINTS_PER_DAY_KEY`; counts questions with `hint_at` in the last 24 h) | — |
+| `channel_view_enabled`, `channel_view_schedule` | `channel_view_step`, `view_schedule` (`core/profile/view.py`, `VIEW_ENABLED_KEY`, `VIEW_SCHEDULE_KEY`), `web/routes/settings.py` (both) | `save_steps` (`channel_view_enabled`), `save_channel_view` (`channel_view_schedule`) |
 | `poll_interval_minutes` | `poll_interval` (`core/collector/channels.py`), `web/routes/settings.py` | `save_collection` |
 | `recheck_interval_hours`, `recheck_window_days` | `recheck_interval`, `recheck_window` (`core/collector/worker_tasks.py`) | — |
 | `collect_concurrency` | `collect_concurrency` (`core/collector/channels.py`), `web/routes/settings.py` | `save_collection` |
@@ -62,6 +66,7 @@ Writes `save_*` are `/settings` sections in `web/routes/settings.py` (Admin page
 | `subscribe_per_tick`, `subscribe_per_hour` | `subscription_limits` for `due_subscription_ids` (`core/collector/subscriptions.py`, `SUBSCRIBE_PER_TICK_KEY`, `SUBSCRIBE_PER_HOUR_KEY`) | — |
 | `worker_status` | `build_status` (keeps the previous `last_error`), `system_state` (`web/routes/settings.py`), `worker_banner` (`web/templating.py`) | `write_status` (`core/worker_status.py`, `SETTING_KEY`) from `record_status` (`worker/main.py`) |
 | `digest_attempts` | `_slot_attempts` (`core/digest/schedule.py`) | `digest_step` writes and resets it; `docs/architecture/digests.md` |
+| `channel_view_attempts` | `_slot_channels` (`core/profile/view.py`) | `channel_view_step` adds and removes channel entries; `docs/architecture/channel-profile.md` |
 | `env_import` | `import_from_env` (`core/env_import.py`, at worker start), `web/routes/dev.py` | `import_from_env`; `docs/architecture/telegram.md` |
 | `notify_routes` | `notify_routes`, `notify_target` (`core/telegram_setup.py`) | `set_notify_route`; `docs/architecture/telegram.md` |
 | `alerts_state` | `check_and_send` (`core/alerts.py`, `ALERTS_STATE_KEY`) | `check_and_send`, only after a successful send; `docs/architecture/alerts.md` |
@@ -84,13 +89,15 @@ Writes `save_*` are `/settings` sections in `web/routes/settings.py` (Admin page
   LLM provider keys are in `llm_providers.api_key_enc`, Telegram secrets in `tg_accounts`/`tg_bots`, both encrypted (`core/secrets_box.py`, access via `core/telegram_setup.py`).
 
 ## Admin page `/settings` (`web/routes/settings.py`)
-- Sections `SECTIONS`: `limits`, `digest_times`, `confidence`, `roles`, `schools`, `sides`, `topics`, `steps`, `collection`; each is saved by `POST /settings/<section>` through `apply`.
+- Sections `SECTIONS`: `limits`, `digest_times`, `confidence`, `roles`, `schools`, `sides`, `topics`, `steps`, `collection`, `channel_view`; each is saved by `POST /settings/<section>` through `apply`.
 - `sides` (`Стороны`) — a list of lines like `schools` (`save_sides`); the channel card has `<select name="side_code">` from it, the empty value is `не задана`, next to it the free field `side`.
-- `steps` (`Платные шаги`) — rows of `STEP_TOGGLES` (`(settings key, label, purpose)`: `theses_enabled`, `forecast_link_enabled`, `outcome_hint_enabled`);
+- `steps` (`Платные шаги`) — rows of `STEP_TOGGLES` (`(settings key, label, purpose)`: `theses_enabled`, `forecast_link_enabled`, `outcome_hint_enabled`, `channel_view_enabled`);
   checked boxes come as the list `enabled` (`save_steps`), an unchecked key is written `False`; the row shows the step's spend this month, `spent_by_purpose` by its purpose.
 - `topics` — a table; existing topics come as parallel lists `code`/`title`/`hint` (matched by code), a new one as `new_code`/`new_title`/`new_hint`.
 - `collection` (`Сбор из Telegram`, `save_collection`, `parse_collection`): `poll` → `poll_interval_minutes` (integer 5–`MAX_POLL_INTERVAL_MINUTES` = 1440),
   `concurrency` → `collect_concurrency` (integer 1–`MAX_COLLECT_CONCURRENCY`), `pause` → `request_pause_seconds` (number `MIN_REQUEST_PAUSE_SECONDS` = 0.5 – `MAX_REQUEST_PAUSE_SECONDS` = 30).
   The form shows what the readers return (`poll_interval`, `collect_concurrency`, `request_pause`), so a stored out-of-range value appears as the value in effect; the readers accept wider values than the form.
+- `channel_view` (`Взгляд автора: расписание`, `POST /settings/channel-view`, `save_channel_view`, `parse_channel_view`): `<select name="weekday">` of `WEEKDAYS` (1 = `Пн` … 7 = `Вс`) and `time` (`HH:MM`, normalised to two-digit hours)
+  → `channel_view_schedule` `{"weekday", "time"}`; a bad day or time → 400, nothing written. The form shows `view_schedule`, so junk appears as `DEFAULT_SCHEDULE`.
 - No price or peak-hour forms here (they are in the model card on `/llm`), but `web/routes/llm.py` uses `parse_prices`, `parse_peak_hours`, `PRICE_FIELDS`, `fmt_num` from this file — do not delete them.
 - The recent calls table (`CALLS_LIMIT`, 50) has a model column (`llm_usage.model`).

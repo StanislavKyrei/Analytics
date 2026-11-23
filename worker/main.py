@@ -30,6 +30,7 @@ from core.llm_gateway.registry import llm_routes, model_ready
 from core.metrics.runs import metric_runs_step
 from core.profile.profile import profile_step
 from core.profile.quick import quick_analysis_step
+from core.profile.view import channel_view_step
 from core.prompts import sync_prompts_at_startup
 from core.questions.hints import outcome_hint_step
 from core.questions.link import forecast_link_step
@@ -139,6 +140,10 @@ def _profile(session: Session) -> int:
     return profile_step(session)
 
 
+def _channel_view(session: Session) -> int:
+    return channel_view_step(session)
+
+
 # LLM steps in the order of a tick: (name, function(session) -> number of processed items).
 LLM_STEPS: list[tuple[str, Callable[[Session], int]]] = [
     ("channel_quick", _channel_quick),
@@ -149,6 +154,7 @@ LLM_STEPS: list[tuple[str, Callable[[Session], int]]] = [
     ("theses", _theses),
     ("outcome_hint", _outcome_hint),
     ("profile", _profile),
+    ("channel_view", _channel_view),
 ]
 
 # Route (`settings.llm_routes` key) of the model of each LLM step; a missing step uses `default`.
@@ -161,6 +167,7 @@ STEP_ROUTES = {
     "theses": "theses",
     "outcome_hint": "outcome_hint",
     "profile": "profile",
+    "channel_view": "channel_view",
 }
 
 _warned: set[tuple[str, str]] = set()  # (step, reason) pairs already logged in this process
